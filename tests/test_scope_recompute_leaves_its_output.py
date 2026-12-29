@@ -33,15 +33,15 @@ from ivy_lsp.infra.config import reset_config
 from ivy_lsp.lsp.offline_index_loader import populate_from_offline_index
 from ivy_lsp.mcp.model_builder import merge_stored_requirement_graphs
 from tests.helpers.mcp_helpers import extract_text
-from tests.test_index_builder_include_graph import (
-    _FILES,
+from tests.helpers.two_protocols import (
     STDLIB,
-    _build,
-    _context,
-    _server_resolver,
-    _use_stdlib,
+    TWO_PROTOCOL_FILES,
+    build_indexes,
+    loaded_context,
+    server_resolver,
+    use_stdlib,
+    write_ivy_files,
 )
-from tests.test_index_builder_include_graph import _write as _write_files
 
 pytestmark = pytest.mark.unit
 
@@ -344,11 +344,15 @@ class TestADroppedTestsCachedAnswersGo:
 def built(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """Two protocols' stored indexes, each with a test that holds ``q_dep``."""
     root = tmp_path.resolve() / "workspace"
-    _write_files(
-        root, {**_FILES, "protocol-testing/q/q_tests/q_test.ivy": "include q_dep\n"}
+    write_ivy_files(
+        root,
+        {
+            **TWO_PROTOCOL_FILES,
+            "protocol-testing/q/q_tests/q_test.ivy": "include q_dep\n",
+        },
     )
-    _use_stdlib(monkeypatch, root / STDLIB)
-    _build(root, "q", "p")
+    use_stdlib(monkeypatch, root / STDLIB)
+    build_indexes(root, "q", "p")
     return root
 
 
@@ -370,9 +374,9 @@ class TestStoredGraphs:
     def test_a_stored_start_leaves_the_scopes_a_fresh_index_gives(
         self, built: Path
     ) -> None:
-        context = _context(built)
+        context = loaded_context(built)
         merge = merge_stored_requirement_graphs(
-            context.protocol_indexes, str(built), tier1_available()
+            context.protocol_indexes, str(built), tier1_available
         )
         assert merge.graph is not None, merge.skipped
         # A scope the stored files no longer give: the stored graph was built
@@ -388,7 +392,7 @@ class TestStoredGraphs:
                 kind="harness",
             )
         )
-        resolvers = [_server_resolver(built), _server_resolver(built)]
+        resolvers = [server_resolver(built), server_resolver(built)]
         stored = WorkspaceIndexer(str(built), FallbackOnlyParser(), resolvers[0])
         populate_from_offline_index(context, stored, requirement_graph=merge.graph)
         fresh = WorkspaceIndexer(str(built), FallbackOnlyParser(), resolvers[1])
@@ -405,7 +409,7 @@ class TestStoredGraphs:
     ) -> None:
         """The MCP process's merge runs no recompute and keeps every stored scope."""
         merge = merge_stored_requirement_graphs(
-            _context(built).protocol_indexes, str(built), tier1_available()
+            loaded_context(built).protocol_indexes, str(built), tier1_available
         )
         assert merge.graph is not None, merge.skipped
         q_dep = _protocol_file(built, "q", "q_dep.ivy")

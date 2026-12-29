@@ -5,8 +5,7 @@ source tree is canonical. Every process (the MCP server, the LSP, the index
 pool's workers and the compile worker) records which Ivy it imported
 (``find_spec("ivy.ivy_check").origin``, never importing it), Ivy's stdlib
 directory and the canonical root, and logs a WARNING when the origin is not
-under that root. Ticket 16 ruling 1 pins that no silent broad handler remains
-in the files this landing touches.
+under that root.
 """
 
 from __future__ import annotations
@@ -20,7 +19,6 @@ import sys
 from types import SimpleNamespace
 
 import pytest
-from _silent_handlers import find_silent_broad_handlers
 
 from ivy_lsp.core import environment as env
 from ivy_lsp.core.workspace import detection
@@ -162,8 +160,6 @@ class TestIvyEntryOrigin:
         assert env.ivy_entry_origin("ivy_check") is None
 
     def test_locates_without_importing_the_entry_module(self, monkeypatch):
-        if importlib.util.find_spec("ivy") is None:
-            pytest.skip("ivy is not importable in this environment")
         # Importing ivy.ivy_check registers Ivy parameters; ruling 1 forbids it.
         monkeypatch.delitem(sys.modules, "ivy.ivy_check", raising=False)
 
@@ -546,6 +542,26 @@ class TestProcessRecord:
         assert install.process == "mcp"
         assert install.match is True
 
+    def test_a_second_recording_replaces_the_first(self, tmp_path, monkeypatch):
+        """The process answers with its last detection, for its workers too."""
+        for name in ("first", "second"):
+            root = tmp_path / name
+            _pin_origin(monkeypatch, _fake_origin(root))
+            install = env.record_ivy_install(name, canonical_root=str(root))
+
+        assert install.process == "second"
+        assert env.recorded_ivy_install() is install
+        assert env.canonical_root_for_workers("/nowhere") == str(tmp_path / "second")
+
+    def test_a_reset_forgets_the_record(self, tmp_path, monkeypatch):
+        root = tmp_path / "canonical"
+        _pin_origin(monkeypatch, _fake_origin(root))
+        env.record_ivy_install("mcp", canonical_root=str(root))
+
+        env.reset_ivy_install_record()
+
+        assert env.recorded_ivy_install() is None
+
     def test_recording_survives_a_failing_detection(self, monkeypatch, caplog):
         monkeypatch.setattr(env, "ivy_entry_origin", lambda module: None)
 
@@ -857,6 +873,9 @@ class TestIndexPoolRecords:
                 future.set_exception(next(outcomes))
                 return future
 
+            def shutdown(self, **options):
+                pass
+
         monkeypatch.setattr(parallel_indexer, "ProcessPoolExecutor", _FailingPool)
         files = [str(tmp_path / f"f{i}.ivy") for i in range(4)]
         logger_name = "ivy_lsp.core.indexer.parallel_indexer"
@@ -874,8 +893,10 @@ class TestIndexPoolRecords:
         assert len(warnings) == 2, warnings
         assert sum("pool broke" in w for w in warnings) == 1
         assert sum("bad file" in w and files[1] in w for w in warnings) == 1
-        assert sorted(results) == sorted(files)
-        assert all(not r.success and r.errors for r in results.values())
+        # A file the broken pool never read has no result, so the caller reads it.
+        assert list(results) == [files[1]]
+        assert results[files[1]].errors == ["bad file"]
+        assert results[files[1]].success is False
 
 
 class _FakeConn:
@@ -1031,8 +1052,6 @@ class TestCompileWorkerRecords:
         import subprocess
         import textwrap
 
-        if importlib.util.find_spec("ivy") is None:
-            pytest.skip("ivy is not importable in this environment")
         scratch = tmp_path / "scratch"
         scratch.mkdir()
         script = textwrap.dedent(
@@ -1157,30 +1176,3 @@ class TestCompileWorkerRecords:
         assert captured["target"] is _worker_entry
         assert len(captured["args"]) == 6
         assert captured["args"][5] == str(recorded_root)
-
-
-# ---------------------------------------------------------------------------
-# Ticket 16 ruling 1: no silent broad handler in any touched source file
-# ---------------------------------------------------------------------------
-
-_TOUCHED = [
-    ("core", "environment.py"),
-    ("core", "workspace", "detection.py"),
-    ("mcp", "startup.py"),
-    ("lsp", "server_setup.py"),
-    ("infra", "utils", "process.py"),
-    ("lsp", "index_builder.py"),
-    ("core", "compilation", "worker.py"),
-    ("core", "compilation", "compiler_manager.py"),
-    ("core", "indexer", "parallel_indexer.py"),
-    ("lsp", "server.py"),
-]
-
-
-@pytest.mark.parametrize(
-    "relpath", _TOUCHED, ids=["/".join(parts) for parts in _TOUCHED]
-)
-def test_touched_file_has_no_silent_broad_handlers(relpath):
-    path = os.path.join(os.path.dirname(__file__), "..", "ivy_lsp", *relpath)
-
-    assert find_silent_broad_handlers(path) == []

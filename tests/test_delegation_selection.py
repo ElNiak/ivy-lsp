@@ -37,6 +37,8 @@ from ivy_lsp.infra.observability.session import (
 from ivy_lsp.mcp import client as sidecar_client
 from ivy_lsp.mcp import server as server_mod
 from ivy_lsp.mcp.tools import _try_sidecar_delegation, safe_tool
+from tests.helpers.fake_urlopen import URLOPEN
+from tests.helpers.sidecar_health import serve_health
 
 pytestmark = pytest.mark.unit
 
@@ -146,6 +148,7 @@ async def _delegate(caller: ActiveWorkspace | None, *, ctx_none: bool = False):
             {"query": "q"},
             120.0,
             ctx=None if ctx_none else _Caller(caller),
+            call_id="test-call-4",
         )
     return result, send
 
@@ -221,7 +224,7 @@ def _host_ctx(selection: ActiveWorkspace | None, *, restored: bool = True):
         active_workspace=selection if selection is not None else _NONE,
         selection_restored=restored,
     )
-    server = SimpleNamespace(_workspace_context=workspace_context)
+    server = SimpleNamespace(workspace_context=workspace_context)
 
     class HostCtx:
         root = "/tmp/test-workspace"
@@ -271,7 +274,7 @@ async def test_health_reads_the_selection_live_at_each_answer():
     ctx = _host_ctx(_BGP)
     assert (await _health_body(ctx))["selection"]["group"] == "bgp"
 
-    ctx._lsp_server_ref._workspace_context.active_workspace = _APT
+    ctx._lsp_server_ref.workspace_context.active_workspace = _APT
 
     assert (await _health_body(ctx))["selection"]["group"] == "apt"
 
@@ -319,15 +322,13 @@ async def test_the_monitor_keeps_the_hosts_selection_with_the_port(monkeypatch, 
     owner = 4242 if own else None
     stated = {"group": "bgp", "layers": ["bgp", "bgp_tests"]}
 
-    async def fetch(port):
-        return {
-            "workspace_root": root,
-            "claude_code_pid": owner,
-            "session_id": _HOST,
-            "selection": stated,
-        }
-
-    monkeypatch.setattr(sidecar_client, "_fetch_health", fetch)
+    body = {
+        "workspace_root": root,
+        "claude_code_pid": owner,
+        "session_id": _HOST,
+        "selection": stated,
+    }
+    serve_health(monkeypatch, lambda _port: body)
     if own:
         monkeypatch.setattr(sidecar_client, "read_session_slot", lambda _h, _p: _PORT)
     else:
@@ -361,10 +362,7 @@ async def test_a_host_that_states_no_usable_selection_is_kept_as_not_stated(
     if selection != "missing":
         body["selection"] = selection
 
-    async def fetch(port):
-        return body
-
-    monkeypatch.setattr(sidecar_client, "_fetch_health", fetch)
+    serve_health(monkeypatch, lambda _port: body)
     monkeypatch.setattr(sidecar_client, "read_port_file", lambda **_kw: _PORT)
 
     route = await server_mod._qualifying_route("hash", root, None, None)
@@ -508,20 +506,14 @@ async def test_a_selection_recorded_for_another_port_is_not_stated():
 
 
 @pytest.mark.asyncio
-async def test_the_comparison_makes_no_request(monkeypatch):
+async def test_the_comparison_makes_no_request():
     _hold(_BGP)
-    fetches = []
 
-    async def fetch(port):
-        fetches.append(port)
-        return None
+    with patch(URLOPEN) as network:
+        await _delegate(_BGP)
+        await _delegate(_APT)
 
-    monkeypatch.setattr(sidecar_client, "_fetch_health", fetch)
-
-    await _delegate(_BGP)
-    await _delegate(_APT)
-
-    assert fetches == []
+    network.assert_not_called()
 
 
 @pytest.mark.asyncio

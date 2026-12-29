@@ -1,0 +1,11 @@
+#!/bin/sh
+# git hook. Lets the guarded branch move only to content that has passed the full tests.
+# git calls it for every reference and in several phases; only "prepared" can refuse.
+[ "$1" = prepared ] || exit 0
+branch=$(git config commitguard.branch) || exit 0
+new=
+while read -r _ value name; do
+    [ "$name" = "refs/heads/$branch" ] && new=$value
+done
+[ -n "$new" ] || exit 0
+exec python3 -I "$(dirname "$0")/commit_guard.py" reference-transaction "$new"

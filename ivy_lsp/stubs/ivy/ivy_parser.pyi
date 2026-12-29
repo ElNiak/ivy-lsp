@@ -9,6 +9,7 @@ parent_object: Optional[Any]
 global_attribute: Optional[Any]
 common_attribute: Optional[Any]
 importer: Optional[Callable[[str], Any]]
+label_counter: int
 
 class Redefining(Exception): ...
 

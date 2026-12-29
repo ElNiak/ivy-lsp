@@ -9,11 +9,10 @@ call returns a pattern's templates filled in for a protocol, writing no file.
 from __future__ import annotations
 
 import enum
-import logging
 import os
 import re
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, Iterable, List, Optional, Set
 
 from ivy_lsp.core.analysis.impl_block_parser import analyze_impl_blocks
 from ivy_lsp.core.patterns import (
@@ -21,7 +20,6 @@ from ivy_lsp.core.patterns import (
     EXPORT_RE,
     FUNCTION_RE,
     IMPLEMENT_BLOCK_RE,
-    IMPORT_RE,
     INCLUDE_RE,
     INSTANCE_RE,
     MODULE_DECL_RE,
@@ -29,8 +27,9 @@ from ivy_lsp.core.patterns import (
     OBJECT_RE,
     RELATION_RE,
 )
+from ivy_lsp.infra.observability import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 def _line_of(source: str, match: re.Match) -> int:  # type: ignore[type-arg]
@@ -43,7 +42,7 @@ def _line_of(source: str, match: re.Match) -> int:  # type: ignore[type-arg]
 # ---------------------------------------------------------------------------
 
 # Declaration-level patterns (OBJECT_RE, MODULE_DECL_RE, INSTANCE_RE, ACTION_RE,
-# MONITOR_BLOCK_RE, EXPORT_RE, IMPORT_RE, INCLUDE_RE, RELATION_RE, FUNCTION_RE)
+# MONITOR_BLOCK_RE, EXPORT_RE, INCLUDE_RE, RELATION_RE, FUNCTION_RE)
 # come from `ivy_lsp.core.patterns` -- imported above. Only the idiom-shaped
 # patterns below stay here: this module detects *design idioms*, not grammar, and
 # those shapes capture things the canonical declaration patterns deliberately do
@@ -665,26 +664,21 @@ def detect_all_patterns(
 
 def analyze_protocol(
     protocol_dir: str,
-    ivy_files: Optional[List[str]] = None,
+    ivy_files: Iterable[str],
 ) -> PatternValidationResult:
-    """Analyze all .ivy files in a protocol directory for patterns.
+    """Analyze a protocol's .ivy files for patterns.
 
     Args:
-        protocol_dir: Absolute path to the protocol directory.
-        ivy_files: Optional list of .ivy file paths. If None, discovers files.
+        protocol_dir: Absolute path to the protocol directory; its name is the
+            protocol's.
+        ivy_files: Absolute paths of the files to read. The caller finds them, so
+            that a folder no search reads is not read here either.
 
     Returns:
         PatternValidationResult with all detected patterns and validation issues.
     """
     protocol = os.path.basename(protocol_dir)
     result = PatternValidationResult(protocol=protocol)
-
-    if ivy_files is None:
-        ivy_files = []
-        for dirpath, _, files in os.walk(protocol_dir):
-            for f in files:
-                if f.endswith(".ivy"):
-                    ivy_files.append(os.path.join(dirpath, f))
 
     for fpath in ivy_files:
         try:

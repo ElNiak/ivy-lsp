@@ -9,23 +9,39 @@ into a parent/child hierarchy via :func:`_reconstruct_hierarchy`.
 from __future__ import annotations
 
 import functools
-import logging
 import os
 import re
 from bisect import bisect_right
 from dataclasses import replace
-from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Dict,
+    Iterator,
+    List,
+    Mapping,
+    Optional,
+    Set,
+    Tuple,
+)
 
 from lsprotocol.types import SymbolKind
 
 from ivy_lsp.core.parsing.fallback_scanner import _read_dotted_name
+from ivy_lsp.core.parsing.object_scopes import DeclarationScopes
 from ivy_lsp.core.parsing.symbols import IvySymbol, SymbolReference
-from ivy_lsp.core.parsing.token_stream import tokenize_ivy
+from ivy_lsp.core.parsing.token_stream import reserved_words, tokenize_ivy
 from ivy_lsp.core.patterns import IVY_NUMBERED_LABEL_RE, MIXER_NAME_RE
+from ivy_lsp.infra.observability import get_logger
 from ivy_lsp.infra.utils.name_utils import get_last_component
 from ivy_lsp.infra.utils.position_utils import ivy_location_to_range
 
-logger = logging.getLogger(__name__)
+if TYPE_CHECKING:
+    # Imported where it is used, so this module loads no more modules than it did.
+    from ivy_lsp.core.semantic.method_calls import Receiver
+
+logger = get_logger(__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -42,6 +58,19 @@ def ast_to_symbols(ivy_obj: Any, filename: str, source: str) -> List[IvySymbol]:
         source: The full source text (needed for line-length lookups, and
             lexed once for the lines of its ``action``/``method`` keywords).
 
+    An action's row, a module's, a monitor's and the action Ivy makes of a
+    monitor's body keep the names of every object around them, which Ivy's
+    parser leaves off inside a ``...`` continuation (:class:`DeclarationScopes`).
+
+    A module copy's rows (``instance tdata : arr(pos,byte)``) sit on the
+    copy's ``instance`` line, where Ivy places them, whether the module is the
+    file's own or an included file's (:func:`_place_at_instantiation`). A
+    copy's declarations that Ivy locates at the ``instance`` line keep Ivy's
+    names: that line is the copy's, not a declaration's own, so no object
+    around it is put back, as :meth:`DeclarationScopes.qualified_declaration`
+    keeps a copy's name. The action Ivy makes of a copy's monitor body has no
+    location of its own and is read as any monitor body is.
+
     Returns:
         A list of top-level ``IvySymbol`` instances with nested children.
     """
@@ -50,18 +79,32 @@ def ast_to_symbols(ivy_obj: Any, filename: str, source: str) -> List[IvySymbol]:
 
     flat_symbols: List[IvySymbol] = []
     abs_filename = os.path.abspath(filename) if filename else filename
+    real_path = _memoised_realpath()
+    real_filename = real_path(filename) if filename else filename
     declaration_lines = _ActionDeclarationLines(source, filename)
+    declaration_scopes = DeclarationScopes(source, filename)
     monitors = _monitors_by_body_name(ivy_obj.decls)
+    variants = _variant_bases(ivy_obj.decls)
+    module_attributes = _module_attribute_places(ivy_obj.decls)
     for decl in ivy_obj.decls:
         try:
             if is_from_included_file(decl, abs_filename):
                 continue
-            syms = _convert_decl(decl, filename, source, declaration_lines, monitors)
+            syms = _convert_decl(
+                decl, filename, source, declaration_lines, monitors, variants
+            )
             _anchor_unlocated_symbols(syms, decl, abs_filename, source)
-            flat_symbols.extend(syms)
+            _mark_expansions(syms, decl, module_attributes)
+            if _place_at_instantiation(syms, decl, real_filename, source, real_path):
+                flat_symbols.extend(syms)
+                continue
+            flat_symbols.extend(
+                _with_enclosing_objects(sym, declaration_scopes) for sym in syms
+            )
         except Exception:
             logger.warning(
-                "Failed to convert declaration %s in %s; symbol will be missing from outline",
+                "Failed to convert declaration %s in %s; symbol will be "
+                "missing from outline",
                 type(decl).__name__,
                 filename,
                 exc_info=True,
@@ -102,6 +145,10 @@ def library_declarations(
     # Over every declaration: a monitor's body and its MixinDecl can fall in
     # different groups, since the body has no location of its own.
     monitors = _monitors_by_body_name(ivy_obj.decls)
+    # Read as :func:`ast_to_symbols` reads it, so a library variant's type row
+    # stores the keyword a protocol variant's does.
+    variants = _variant_bases(ivy_obj.decls)
+    module_attributes = _module_attribute_places(ivy_obj.decls)
     groups: Dict[str, List[Any]] = {}
     for decl in ivy_obj.decls:
         try:
@@ -120,6 +167,7 @@ def library_declarations(
             )
 
     placed: Dict[str, List[IvySymbol]] = {}
+    real_path = _memoised_realpath()
     for owner, decls in groups.items():
         source = read_source(owner)
         if source is None:
@@ -128,9 +176,12 @@ def library_declarations(
         flat: List[IvySymbol] = []
         for decl in decls:
             try:
-                syms = _convert_decl(decl, owner, source, declaration_lines, monitors)
+                syms = _convert_decl(
+                    decl, owner, source, declaration_lines, monitors, variants
+                )
                 _anchor_unlocated_symbols(syms, decl, owner, source)
-                _place_at_instantiation(syms, decl, owner, source)
+                _mark_expansions(syms, decl, module_attributes)
+                _place_at_instantiation(syms, decl, owner, source, real_path)
                 flat.extend(syms)
             except Exception:
                 logger.warning(
@@ -144,31 +195,151 @@ def library_declarations(
 
 
 def _place_at_instantiation(
-    syms: List[IvySymbol], decl: Any, owner: str, source: str
-) -> None:
+    syms: List[IvySymbol],
+    decl: Any,
+    owner: str,
+    source: str,
+    real_path: Callable[[str], str],
+) -> bool:
     """Put a declaration Ivy placed by instantiating a module on that line.
 
     Ivy gives such a declaration the instantiating statement's location, with
-    a ``reference`` to the module body (``vector[t].append`` at
-    ``collections.ivy:160``, ``instantiate array(domain,range)``). The
-    converters may read another line for it (an action with no ``defines()``
-    location falls to the first ``action append`` in the file's text, the
-    module body's), so the statement's line is set on its symbols. A
-    declaration written in the library carries no reference and keeps its
-    line.
+    a ``reference`` to the module body (``instance tdata : arr(pos,byte)`` in
+    a protocol file, ``vector[t].append`` at ``collections.ivy:160``,
+    ``instantiate array(domain,range)``). The converters may read another line
+    for it (an action with no ``defines()`` location falls to the first
+    ``action append`` in the file's text: the module body's, or any earlier
+    declaration of that name), so the statement's line
+    (:func:`_instantiation_range`) is set on its symbols. Both the parser
+    path's rows of a file (:func:`ast_to_symbols`) and the library's
+    (:func:`library_declarations`) are placed so. A declaration written in the
+    file carries no reference and keeps its line.
+
+    Args:
+        syms: The symbols converted from *decl*.
+        decl: One of Ivy's declarations.
+        owner: The real path of the file being converted.
+        source: That file's text.
+        real_path: ``os.path.realpath``, memoised for the pass
+            (:func:`_memoised_realpath`).
+
+    Returns:
+        Whether *syms* were placed: :func:`ast_to_symbols` keeps such rows'
+        names as Ivy gives them.
+    """
+    placed = _instantiation_range(decl, owner, source, real_path)
+    if placed is None:
+        return False
+    for sym in syms:
+        sym.range = placed
+    return True
+
+
+def _mark_expansions(
+    syms: List[IvySymbol], decl: Any, module_attributes: Set[Tuple[str, int]]
+) -> None:
+    """Mark the rows of a declaration that Ivy copied from a module.
+
+    Every location in a copy holds a ``reference`` to the module's body, so the first
+    one tells: the declaration's own, or that of a part of it for a kind Ivy gives none
+    (a relation, a type, an object, a definition). A copied attribute's holds none: it
+    is the place of the module's attribute.
+
+    A name with brackets is left unmarked: a member of ``vector[t]``, which an
+    ``autoinstance`` and no ``instance`` or ``instantiate`` statement asks for, and the
+    action made of a monitor's body (``set[after2]``).
+
+    Args:
+        syms: The symbols converted from *decl*.
+        decl: One of Ivy's declarations.
+        module_attributes: Where the modules' own attributes stand
+            (:func:`_module_attribute_places`).
+    """
+    first = getattr(decl, "lineno", None)
+    if first is None:
+        first, _ = next(_located_descendants(decl, ""), (None, False))
+    copied = getattr(first, "reference", None) is not None
+    if not copied and _attribute_place(decl) not in module_attributes:
+        return
+    for sym in syms:
+        sym.expansion = "[" not in sym.name
+
+
+def _attribute_place(decl: Any) -> Optional[Tuple[str, int]]:
+    """Return the file and line of an ``attribute`` statement; None for another."""
+    import ivy.ivy_ast as ia
+
+    if not isinstance(decl, ia.AttributeDecl) or not decl.args:
+        return None
+    lineno = getattr(decl.args[0], "lineno", None)
+    return None if lineno is None else (lineno.filename, lineno.line)
+
+
+def _module_attribute_places(decls: Any) -> Set[Tuple[str, int]]:
+    """Return the file and line of each ``attribute`` a module's body holds.
+
+    A module inside a module needs no look: a copy of what a copied module holds has
+    a ``reference``.
+    """
+    import ivy.ivy_ast as ia
+
+    modules = (d.args[0] for d in decls if isinstance(d, ia.ModuleDecl) and d.args)
+    places = (_attribute_place(decl) for m in modules for decl in m.args[1].decls)
+    return {place for place in places if place is not None}
+
+
+def _memoised_realpath() -> Callable[[str], str]:
+    """Return ``os.path.realpath`` answering each name once, for one pass.
+
+    Ivy's locations in one parse name a handful of files, while every
+    declaration of a module copy asks for its location's real path. The memo
+    lives as long as the pass that made it, so a link changed later is read
+    afresh.
+    """
+    known: Dict[str, str] = {}
+
+    def real_path(name: str) -> str:
+        found = known.get(name)
+        if found is None:
+            found = known[name] = os.path.realpath(name)
+        return found
+
+    return real_path
+
+
+def _instantiation_range(
+    decl: Any, owner: str, source: str, real_path: Callable[[str], str]
+) -> Optional[Tuple[int, int, int, int]]:
+    """Return the range of the line that instantiates *decl* in *owner*, or None.
+
+    The one placement rule of a module copy's declaration: its rows
+    (:func:`_place_at_instantiation`) and the ``source_line`` of a call in its
+    body (:func:`_extract_refs_from_decl`) both read it. A nested copy (a
+    module that instantiates a module) carries the outermost instantiating
+    line of *owner*, as Ivy gives it.
+
+    Args:
+        decl: One of Ivy's declarations.
+        owner: The real path of the file being converted.
+        source: That file's text.
+        real_path: ``os.path.realpath``, memoised for the pass
+            (:func:`_memoised_realpath`).
+
+    Returns:
+        The 0-based range of the whole line Ivy's location names, when that
+        location carries a ``reference`` to a module's body and names *owner*;
+        None for a declaration written where it stands, for a location in
+        another file, or for one that names no line.
     """
     lineno = getattr(decl, "lineno", None)
     if lineno is None or getattr(lineno, "reference", None) is None:
-        return
+        return None
     name = getattr(lineno, "filename", None)
-    if not name or os.path.realpath(name) != owner:
-        return
+    if not name or real_path(name) != owner:
+        return None
     rng = ivy_location_to_range(lineno, source)
     placed = (rng.start.line, rng.start.character, rng.end.line, rng.end.character)
-    if placed == _NO_RANGE:
-        return
-    for sym in syms:
-        sym.range = placed
+    return None if placed == _NO_RANGE else placed
 
 
 def _library_owner(decl: Any, library_real: str) -> Optional[str]:
@@ -301,6 +472,19 @@ def _located_descendants(decl: Any, abs_filename: str) -> Iterator[Tuple[Any, bo
 # ---------------------------------------------------------------------------
 
 
+def _with_enclosing_objects(sym: IvySymbol, scopes: DeclarationScopes) -> IvySymbol:
+    """Give an action-kind or a module's row the objects' names its parse left off.
+
+    A row whose outer object has no row in the file stays at the top level with
+    its dotted name, as any such row does.
+    """
+    named = sym.kind == SymbolKind.Method or sym.decl_keyword == "module"
+    if not named or not sym.range:
+        return sym
+    name = scopes.qualified(sym.name, sym.range[0] + 1)
+    return sym if name == sym.name else replace(sym, name=name)
+
+
 def _reconstruct_hierarchy(flat_symbols: List[IvySymbol]) -> List[IvySymbol]:
     """Nest dot-prefixed symbols under their parent.
 
@@ -394,11 +578,14 @@ def _convert_decl(
     source: str,
     declaration_lines: Optional[_ActionDeclarationLines] = None,
     monitors: Optional[Dict[str, Tuple[Any, str]]] = None,
+    variants: Optional[Dict[str, str]] = None,
 ) -> List[IvySymbol]:
     """Dispatch a single declaration to the appropriate handler.
 
     *monitors* is :func:`_monitors_by_body_name` of the declaration list *decl*
     belongs to; without it a monitor's body stores the kind its name carries.
+    *variants* is :func:`_variant_bases` of that list; without it a variant's
+    type row stores ``type``.
 
     Returns a (possibly empty) list of flat ``IvySymbol`` instances.
     """
@@ -409,7 +596,7 @@ def _convert_decl(
     if isinstance(decl, ia.ActionDecl):
         return _convert_action(decl, filename, source, declaration_lines, monitors)
     if isinstance(decl, ia.TypeDecl):
-        return _convert_type(decl, filename, source)
+        return _convert_type(decl, filename, source, variants)
     if isinstance(decl, ia.DefinitionDecl):
         return _convert_definition(decl, filename, source)
     if isinstance(decl, ia.PropertyDecl):
@@ -447,7 +634,12 @@ def _convert_decl(
     # ConstructorDecl inherit from ConstantDecl).
     if isinstance(decl, ia.DestructorDecl):
         return _convert_constant(
-            decl, filename, source, SymbolKind.Field, keyword="destructor"
+            decl,
+            filename,
+            source,
+            SymbolKind.Field,
+            keyword="destructor",
+            records_sort=True,
         )
     if isinstance(decl, ia.ConstructorDecl):
         return _convert_constant(
@@ -458,6 +650,8 @@ def _convert_decl(
     if isinstance(decl, ia.InstantiateDecl):
         return _convert_instantiate(decl, filename, source)
     if isinstance(decl, ia.VariantDecl):
+        # The variant's row is the one the TypeDecl before it gives its type,
+        # which reads its keyword and base from *variants*: this adds no row.
         return []
     if isinstance(decl, ia.MixinDecl):
         return _convert_mixin(decl, filename, source)
@@ -479,11 +673,27 @@ def _convert_decl(
 # ---------------------------------------------------------------------------
 
 
-def _convert_type(decl: Any, filename: str, source: str) -> List[IvySymbol]:
-    """Convert a TypeDecl to one IvySymbol (SymbolKind.Class).
+def _convert_type(
+    decl: Any,
+    filename: str,
+    source: str,
+    variants: Optional[Dict[str, str]] = None,
+) -> List[IvySymbol]:
+    """Convert a TypeDecl to its type's row (SymbolKind.Class) and its fields' rows.
 
-    For enum types (``type sk = {a, b}``), includes a detail string
-    listing the variant names.
+    For enum types (``type sk = {a, b}``), the type's detail lists the enum's
+    members. The type a ``variant V of B`` declares (a name of *variants*) stores
+    keyword ``variant`` and detail ``of B``. A struct's fields follow the type's
+    row, one row each (:func:`_struct_field_rows`).
+
+    Args:
+        decl: The TypeDecl.
+        filename: The originating file path.
+        source: The file's text.
+        variants: :func:`_variant_bases` of the parse's declarations.
+
+    Returns:
+        The type's row, then its fields' rows; none when it defines no name.
     """
     defs = decl.defines()
     if not defs:
@@ -491,8 +701,10 @@ def _convert_type(decl: Any, filename: str, source: str) -> List[IvySymbol]:
 
     name = defs[0][0]
     loc = defs[0][1] if len(defs[0]) >= 2 else None
-    rng = _loc_to_tuple(loc, source, name=name, keyword="type")
-    detail = _extract_enum_detail(decl)
+    base = variants.get(name) if variants else None
+    keyword = "type" if base is None else "variant"
+    rng = _loc_to_tuple(loc, source, name=name, keyword=keyword)
+    detail = _extract_enum_detail(decl) if base is None else f"of {base}"
 
     return [
         IvySymbol(
@@ -501,9 +713,84 @@ def _convert_type(decl: Any, filename: str, source: str) -> List[IvySymbol]:
             range=rng,
             detail=detail,
             file_path=filename,
-            decl_keyword="type",
-        )
+            decl_keyword=keyword,
+        ),
+        *_struct_field_rows(decl, filename, source),
     ]
+
+
+def _struct_field_rows(decl: Any, filename: str, source: str) -> List[IvySymbol]:
+    """Return a row for each field of a TypeDecl whose sort is a struct.
+
+    Ivy's parse makes no declaration of a struct's field: each is an atom of the
+    TypeDef's ``StructSort``, named as Ivy names the field (``o.f`` for a field
+    of ``type this`` in ``object o``; ``f``, beside the type, for a top-level
+    ``type r = struct {f : t}``), with its sort and its own line (a module copy's
+    on its ``instance`` line). A field's line holds no keyword, so its row stores
+    ``field``; its detail is its sort (``: t``).
+
+    Args:
+        decl: The TypeDecl.
+        filename: The originating file path.
+        source: The file's text.
+
+    Returns:
+        The fields' rows in the order they are written; none for another sort.
+    """
+    import ivy.ivy_ast as ia
+
+    try:
+        type_def = decl.args[0]
+        sort = type_def.args[1] if len(type_def.args) >= 2 else None
+    except (IndexError, AttributeError):
+        logger.debug("Could not read the sort of %s", type(decl).__name__)
+        return []
+    if not isinstance(sort, ia.StructSort):
+        return []
+    return [
+        IvySymbol(
+            name=atom.rep,
+            kind=SymbolKind.Field,
+            range=_loc_to_tuple(getattr(atom, "lineno", None), source),
+            detail=_extract_constant_detail(atom),
+            file_path=filename,
+            decl_keyword="field",
+        )
+        for atom in sort.args
+    ]
+
+
+def _variant_bases(decls: Any) -> Dict[str, str]:
+    """Map each variant one parse declares to its base sort, by Ivy's names.
+
+    The parser emits ``variant V of B = struct {…}`` as a TypeDecl, which gives
+    ``V`` its row, followed by a VariantDecl with no location of its own whose
+    ``VariantDef`` names the variant first and the base second, as Ivy's compiler
+    reads it (``ivy_compiler.py:1249-1254``). Only the name ties the two, so
+    :func:`_convert_type` reads this map. A module copy's variant is read as any
+    other (``mc.inner`` of ``mc : m(t)``).
+
+    Args:
+        decls: The declaration list of one parse.
+
+    Returns:
+        ``{variant name: base sort name}``.
+    """
+    import ivy.ivy_ast as ia
+
+    bases: Dict[str, str] = {}
+    for decl in decls:
+        if not isinstance(decl, ia.VariantDecl):
+            continue
+        for definition in decl.args:
+            try:
+                variant, base = definition.args[0].rep, definition.args[1].rep
+            except (IndexError, AttributeError):
+                logger.debug("Could not read the variant and base of a VariantDecl")
+                continue
+            if isinstance(variant, str) and isinstance(base, str):
+                bases[variant] = base
+    return bases
 
 
 def _extract_enum_detail(decl: Any) -> Optional[str]:
@@ -581,7 +868,7 @@ _ACTION_QUALIFIERS = frozenset({"EXPORT", "IMPORT"})
 
 
 class _ActionDeclarationLines:
-    """The lines of one file's ``action``/``method`` keywords, by the leaf each declares.
+    """The lines of a file's ``action``/``method`` keywords, by the leaf each declares.
 
     Read from one ``tokenize_ivy`` pass, made at the first lookup, so a file
     with no action to place costs no lexer pass. A lexer error ends the token
@@ -684,12 +971,7 @@ def _convert_action(
     leaf_name = get_last_component(name)
     if declaration_lines is None:
         declaration_lines = _ActionDeclarationLines(source, filename)
-    line = _declaration_line(decl, loc, name, leaf_name, declaration_lines)
-    if line is None:
-        rng = _loc_to_tuple(loc, source, name=leaf_name, keyword="action")
-    else:
-        text = source.split("\n")[line - 1]
-        rng = (line - 1, 0, line - 1, len(text))
+    line, rng = _action_row_place(decl, loc, name, leaf_name, source, declaration_lines)
     detail = _extract_action_detail(decl)
 
     mixer = MIXER_NAME_RE.search(name)
@@ -718,6 +1000,45 @@ def _convert_action(
     ]
 
 
+def _action_row_place(
+    decl: Any,
+    loc: Any,
+    name: str,
+    leaf_name: str,
+    source: str,
+    declaration_lines: _ActionDeclarationLines,
+) -> Tuple[Optional[int], Tuple[int, int, int, int]]:
+    """Return where an action's row sits: its keyword's line and its range.
+
+    The row sits on the line :func:`_declaration_line` finds, else on the line
+    :func:`_loc_to_tuple` gives. A module copy's action finds no keyword line
+    here, and the range it gets (that fallback, which can name the module
+    body's line or an earlier declaration's) is not where it stays:
+    :func:`_place_at_instantiation` overwrites it with the instantiating line,
+    and a call's ``source_line`` never reads it, as
+    :func:`_extract_refs_from_decl` reads :func:`_instantiation_range` first.
+    For any other action a call reference's ``source_line`` is read here, so it
+    is always its action's row line.
+
+    Args:
+        decl: The ActionDecl.
+        loc: The location ``defines()`` gives its name, or None.
+        name: Its qualified name.
+        leaf_name: Its name after the last dot.
+        source: The file's text.
+        declaration_lines: The file's ``action`` keyword lines.
+
+    Returns:
+        The 1-based line of the declaring keyword (None when none matches) and
+        the row's 0-based range.
+    """
+    line = _declaration_line(decl, loc, name, leaf_name, declaration_lines)
+    if line is None:
+        return None, _loc_to_tuple(loc, source, name=leaf_name, keyword="action")
+    text = source.split("\n")[line - 1]
+    return line, (line - 1, 0, line - 1, len(text))
+
+
 def _declaration_line(
     decl: Any,
     loc: Any,
@@ -731,9 +1052,11 @@ def _declaration_line(
     and takes the nearest ``action``/``method`` keyword at or above it whose
     name ends in *leaf_name*. None keeps the line :func:`_loc_to_tuple` gives:
     for a mixer (``a[after1]``), which already sits on its ``before``,
-    ``after`` or ``implement`` line; for an instance expansion, whose location
-    carries Ivy's ``reference`` to the module body and which another module of
-    the same file could otherwise claim; and when no keyword matches.
+    ``after`` or ``implement`` line; and when no keyword matches. None is also
+    the answer for an instance expansion, whose location carries Ivy's
+    ``reference`` to the module body: no keyword of the file is its own, and
+    its row is placed on its ``instance`` line instead
+    (:func:`_place_at_instantiation`).
     """
     if MIXER_NAME_RE.search(name):
         return None
@@ -829,6 +1152,27 @@ def _extract_constant_detail(atom: Any) -> Optional[str]:
 # ---------------------------------------------------------------------------
 
 
+def _defined_symbols(decl: Any) -> List[Tuple[str, Any, Any]]:
+    """Give each name a ConstantDecl declares, with its location and its symbol.
+
+    One keyword can declare several (``individual a, b : t``). Ivy's own operators
+    (``relation (X:t < Y:t)``) are no names, and Ivy leaves them out of ``defines()``.
+    """
+    import ivy.ivy_ast as ia
+
+    if isinstance(decl, ia.ParameterDecl):
+        # A parameter with a default wraps its symbol: ``Definition(q, true)``.
+        symbols = [decl.mysym()]
+    else:
+        symbols = list(decl.args)
+    defined = {define[0]: define[1] for define in decl.defines()}
+    return [
+        (symbol.rep, defined[symbol.rep], symbol)
+        for symbol in symbols
+        if symbol.rep in defined
+    ]
+
+
 def _convert_constant_or_relation(
     decl: Any, filename: str, source: str
 ) -> List[IvySymbol]:
@@ -840,60 +1184,49 @@ def _convert_constant_or_relation(
     instance sits on the ``instance`` line), the shape stands in: ``relation``
     for a boolean sort with arguments, ``function`` for any other sort with
     arguments, ``individual`` with none. A ``parameter`` has a class of its own.
+    A further name of an ``individual`` or ``var`` list, on a line of its own, takes
+    the keyword before it. Ivy makes a declaration of each name of a ``relation`` or
+    ``function`` list, so there the shape stands in.
     """
     import ivy.ivy_ast as ia
 
-    defs = decl.defines()
-    if not defs:
-        return []
-
-    name = defs[0][0]
-    loc = defs[0][1] if len(defs[0]) >= 2 else None
     is_parameter = isinstance(decl, ia.ParameterDecl)
+    rows = []
+    written = None
+    for name, loc, symbol in _defined_symbols(decl):
+        # Detect relation: a symbol that has args and bool sort
+        has_args = len(getattr(symbol, "args", None) or ()) > 0
+        is_relation = has_args and str(getattr(symbol, "sort", None)) == "bool"
 
-    # Detect relation: ConstantDecl whose atom has args and bool sort
-    kind = SymbolKind.Variable
-    detail: Optional[str] = None
-    has_args = False
-    try:
-        # A parameter with a default wraps its symbol: ``Definition(q, true)``.
-        arg0 = decl.mysym() if is_parameter else decl.args[0]
-        has_args = hasattr(arg0, "args") and len(arg0.args) > 0
-        sort = getattr(arg0, "sort", None)
-        if has_args and str(sort) == "bool":
-            kind = SymbolKind.Function
-        # Extract sort info for the detail string
-        detail = _extract_constant_detail(arg0)
-    except (IndexError, AttributeError):
-        logger.debug("Could not determine relation kind for %s", type(decl).__name__)
-
-    kw = "relation" if kind == SymbolKind.Function else "function"
-    rng = _loc_to_tuple(loc, source, name=name, keyword=kw)
-
-    if is_parameter:
-        decl_keyword = "parameter"
-    else:
-        if kind == SymbolKind.Function:
-            by_shape = "relation"
-        elif has_args:
-            by_shape = "function"
+        if is_parameter:
+            decl_keyword = "parameter"
         else:
-            by_shape = "individual"
-        written = _keyword_as_written(
-            source, loc, filename, name, _CONSTANT_DECL_KEYWORDS
-        )
-        decl_keyword = written or by_shape
+            if is_relation:
+                by_shape = "relation"
+            elif has_args:
+                by_shape = "function"
+            else:
+                by_shape = "individual"
+            written = (
+                _keyword_as_written(
+                    source, loc, filename, name, _CONSTANT_DECL_KEYWORDS
+                )
+                or written
+            )
+            decl_keyword = written or by_shape
 
-    return [
-        IvySymbol(
-            name=name,
-            kind=kind,
-            range=rng,
-            detail=detail,
-            file_path=filename,
-            decl_keyword=decl_keyword,
+        kw = "relation" if is_relation else "function"
+        rows.append(
+            IvySymbol(
+                name=name,
+                kind=SymbolKind.Function if is_relation else SymbolKind.Variable,
+                range=_loc_to_tuple(loc, source, name=name, keyword=kw),
+                detail=_extract_constant_detail(symbol),
+                file_path=filename,
+                decl_keyword=decl_keyword,
+            )
         )
-    ]
+    return rows
 
 
 def _convert_constant(
@@ -902,27 +1235,36 @@ def _convert_constant(
     source: str,
     kind: SymbolKind,
     keyword: str,
+    records_sort: bool = False,
 ) -> List[IvySymbol]:
     """Convert a ConstantDecl subclass (Destructor, Constructor).
 
-    *keyword* is the one keyword the subclass is written with.
+    A struct's fields are not declarations of Ivy's parse: :func:`_convert_type`
+    gives their rows.
+
+    Args:
+        decl: The declaration.
+        filename: The originating file path.
+        source: The file's text.
+        kind: The row's kind.
+        keyword: The one keyword the subclass is written with.
+        records_sort: Whether the row's detail is the declaration's parameters
+            and sort (a destructor's ``(X:o) : t``), as
+            :func:`_extract_constant_detail` renders them.
+
+    Returns:
+        A row for each name the declaration defines.
     """
-    defs = decl.defines()
-    if not defs:
-        return []
-
-    name = defs[0][0]
-    loc = defs[0][1] if len(defs[0]) >= 2 else None
-    rng = _loc_to_tuple(loc, source)
-
     return [
         IvySymbol(
             name=name,
             kind=kind,
-            range=rng,
+            range=_loc_to_tuple(loc, source),
+            detail=_extract_constant_detail(symbol) if records_sort else None,
             file_path=filename,
             decl_keyword=keyword,
         )
+        for name, loc, symbol in _defined_symbols(decl)
     ]
 
 
@@ -1115,24 +1457,18 @@ def _convert_definition(decl: Any, filename: str, source: str) -> List[IvySymbol
 
 
 def _convert_derived(decl: Any, filename: str, source: str) -> List[IvySymbol]:
-    """Convert a DerivedDecl to SymbolKind.Function."""
-    defs = decl.defines()
-    if not defs:
-        return []
-
-    name = defs[0][0]
-    loc = defs[0][1] if len(defs[0]) >= 2 else None
-    leaf_name = get_last_component(name)
-    rng = _loc_to_tuple(loc, source, name=leaf_name, keyword="derived")
-
+    """Convert a DerivedDecl to SymbolKind.Function, a row for each name."""
     return [
         IvySymbol(
             name=name,
             kind=SymbolKind.Function,
-            range=rng,
+            range=_loc_to_tuple(
+                loc, source, name=get_last_component(name), keyword="derived"
+            ),
             file_path=filename,
             decl_keyword="derived",
         )
+        for name, loc in decl.defines()
     ]
 
 
@@ -1225,23 +1561,16 @@ def _convert_theorem(decl: Any, filename: str, source: str) -> List[IvySymbol]:
 
 
 def _convert_instantiate(decl: Any, filename: str, source: str) -> List[IvySymbol]:
-    """Convert an InstantiateDecl to SymbolKind.Variable."""
-    defs = decl.defines()
-    if not defs:
-        return []
-
-    name = defs[0][0]
-    loc = defs[0][1] if len(defs[0]) >= 2 else None
-    rng = _loc_to_tuple(loc, source, name=name, keyword="instance")
-
+    """Convert an InstantiateDecl to SymbolKind.Variable, a row for each name."""
     return [
         IvySymbol(
             name=name,
             kind=SymbolKind.Variable,
-            range=rng,
+            range=_loc_to_tuple(loc, source, name=name, keyword="instance"),
             file_path=filename,
             decl_keyword="instance",
         )
+        for name, loc in decl.defines()
     ]
 
 
@@ -1790,7 +2119,26 @@ def _statement_keyword(
 def extract_references_from_ast(
     ivy_obj: Any, filename: str, source: str
 ) -> List[SymbolReference]:
-    """Extract symbol references (calls, instances, monitors) from a parsed Ivy AST.
+    """Extract the call references of a parsed Ivy AST.
+
+    A reference is made for every name a body applies or names that Ivy may
+    compile as a call: a ``call`` statement's callee and every inline call (see
+    :func:`_extract_calls_from_body`). Each is a candidate whatever the name
+    holds; the semantic model keeps only those that name an action. A name the
+    parser renamed (``fml:``/``loc:``), an operator, a numeral, a string, a
+    ``while`` condition, a formula's label and native code are skipped, except
+    a method call through a renamed value whose sort is known (``s.append(c)``,
+    ``s`` a formal or a local, ``var`` or ``local``): its reference keeps the
+    name as written (``s.append``) and carries its ``receiver``, as the regex
+    path's does.
+
+    A call in an action's body is that action's, with its row's line: for a
+    module copy's action, the copy's ``instance`` line. Ivy's
+    parser makes a monitor's or an ``implement``'s body an action of a generated
+    name (``a.b[before12]``) that a MixinDecl pairs with the action it attaches
+    to; a call in such a body is a call by that action, with no line. A
+    generated name no MixinDecl pairs makes no reference. The parser has already
+    prefixed every name declared or called inside an object.
 
     Args:
         ivy_obj: The result of ``ivy_parser.parse()`` (has ``.decls``).
@@ -1800,17 +2148,31 @@ def extract_references_from_ast(
     Returns:
         A list of ``SymbolReference`` instances.
     """
-    if ivy_obj is None or not hasattr(ivy_obj, "decls"):
+    if ivy_obj is None or not getattr(ivy_obj, "decls", None):
         return []
 
     references: List[SymbolReference] = []
     abs_filename = os.path.abspath(filename) if filename else filename
+    real_path = _memoised_realpath()
+    real_filename = real_path(filename) if filename else filename
+    monitors = _monitors_by_body_name(ivy_obj.decls)
+    declaration_lines = _ActionDeclarationLines(source, filename)
+    written_lines = _WrittenLines(source, filename)
 
     for decl in ivy_obj.decls:
         try:
             if is_from_included_file(decl, abs_filename):
                 continue
-            refs = _extract_refs_from_decl(decl, filename)
+            refs = _extract_refs_from_decl(
+                decl,
+                filename,
+                source,
+                monitors,
+                declaration_lines,
+                written_lines,
+                real_filename,
+                real_path,
+            )
             references.extend(refs)
         except Exception:
             logger.debug(
@@ -1823,84 +2185,99 @@ def extract_references_from_ast(
     return references
 
 
-def _extract_refs_from_decl(decl: Any, filename: str) -> List[SymbolReference]:
-    """Extract references from a single AST declaration."""
+def _extract_refs_from_decl(
+    decl: Any,
+    filename: str,
+    source: str,
+    monitors: Dict[str, Tuple[Any, str]],
+    declaration_lines: _ActionDeclarationLines,
+    written_lines: _WrittenLines,
+    owner: str,
+    real_path: Callable[[str], str],
+) -> List[SymbolReference]:
+    """Extract the call references of one AST declaration: an ActionDecl's body.
+
+    A call's ``source_line`` is its action's row line, read as the row's is: a
+    module copy's from its instantiating line (:func:`_instantiation_range`),
+    any other action's from :func:`_action_row_place`.
+
+    Args:
+        decl: One declaration of the file's own.
+        filename: The originating file path.
+        source: The full source text.
+        monitors: :func:`_monitors_by_body_name` of the parse's declarations.
+        declaration_lines: The file's ``action`` keyword lines.
+        written_lines: Reads the line a node's text is written on.
+        owner: The real path of *filename*.
+        real_path: ``os.path.realpath``, memoised for the pass
+            (:func:`_memoised_realpath`).
+
+    Returns:
+        One candidate reference for each name the body applies or names that
+        Ivy may compile as a call (:func:`_extract_calls_from_body`; never a
+        bare renamed name, a label, a string, native code or a ``while``
+        condition), a method call through a formal or a local with its
+        receiver; none for any other declaration, nor for a generated name no
+        MixinDecl pairs.
+    """
     import ivy.ivy_ast as ia
 
-    refs: List[SymbolReference] = []
+    if not isinstance(decl, ia.ActionDecl):
+        return []
+    defs = decl.defines()
+    if not defs:
+        return []
+    name = defs[0][0]
+    # ActionDecl.args[0] is ActionDef.  The body is either
+    # in ActionDef.body (newer Ivy) or ActionDef.args[1] (the RHS).
+    try:
+        action_def = decl.args[0]
+        body = getattr(action_def, "body", None)
+        if body is None and len(getattr(action_def, "args", [])) >= 2:
+            body = action_def.args[1]
+    except (IndexError, AttributeError):
+        return []
+    if body is None:
+        return []
+    calls: List[Tuple[str, int, Optional[Receiver]]] = []
+    _extract_calls_from_body(
+        body, calls, 0, _formal_receivers(action_def), written_lines
+    )
+    if not calls:
+        return []
 
-    # 3a: CALLS from ActionDecl bodies
-    if isinstance(decl, ia.ActionDecl):
-        defs = decl.defines()
-        if defs:
-            action_name = defs[0][0]
-            # ActionDecl.args[0] is ActionDef.  The body is either
-            # in ActionDef.body (newer Ivy) or ActionDef.args[1] (the RHS).
-            try:
-                action_def = decl.args[0]
-                body = getattr(action_def, "body", None)
-                if body is None and len(getattr(action_def, "args", [])) >= 2:
-                    body = action_def.args[1]
-                if body is not None:
-                    _extract_calls_from_body(body, action_name, filename, refs)
-            except (IndexError, AttributeError):
-                pass
-
-    # 3b: USES from InstantiateDecl
-    if isinstance(decl, ia.InstantiateDecl):
-        defs = decl.defines()
-        if defs:
-            inst_name = defs[0][0]
-            try:
-                # args[0] is the instantiation expression (AppExpr or similar)
-                app = decl.args[0]
-                module_name = _atom_name(app) or getattr(app, "relname", None)
-                if module_name:
-                    lineno = getattr(decl, "lineno", None)
-                    line = _get_line_number(lineno)
-                    refs.append(
-                        SymbolReference(
-                            source_name=inst_name,
-                            target_name=str(module_name),
-                            kind="instance",
-                            line=line,
-                            file_path=filename,
-                        )
-                    )
-            except (IndexError, AttributeError):
-                pass
-
-    # 3c: MONITORS from MixinDecl
-    # MixinDecl.args[0] is MixinBeforeDef/MixinAfterDef, which has:
-    #   args[0] = mixer Atom (e.g. connect[before2])
-    #   args[1] = mixee Atom (e.g. connect)
-    if isinstance(decl, ia.MixinDecl):
-        try:
-            mixin_def = decl.args[0] if decl.args else None
-            if mixin_def is not None:
-                mixin_args = getattr(mixin_def, "args", [])
-                mixer_atom = mixin_args[0] if len(mixin_args) >= 1 else None
-                mixee_atom = mixin_args[1] if len(mixin_args) >= 2 else None
-
-                mixer_name = _atom_name(mixer_atom) if mixer_atom else None
-                mixee_name = _atom_name(mixee_atom) if mixee_atom else None
-
-                if mixer_name and mixee_name:
-                    lineno = getattr(decl, "lineno", None)
-                    line = _get_line_number(lineno)
-                    refs.append(
-                        SymbolReference(
-                            source_name=str(mixer_name),
-                            target_name=str(mixee_name),
-                            kind="monitor",
-                            line=line,
-                            file_path=filename,
-                        )
-                    )
-        except (IndexError, AttributeError):
-            pass
-
-    return refs
+    if MIXER_NAME_RE.search(name):
+        monitor = monitors.get(name)
+        if monitor is None:
+            logger.debug(
+                "No MixinDecl pairs %s in %s; its calls make no reference",
+                name,
+                filename,
+            )
+            return []
+        # A monitor's or an ``implement``'s body: a call by the action it attaches
+        # to, never by the generated name.
+        source_name, source_line = monitor[1], None
+    else:
+        rng = _instantiation_range(decl, owner, source, real_path)
+        if rng is None:
+            loc = defs[0][1] if len(defs[0]) >= 2 else None
+            _, rng = _action_row_place(
+                decl, loc, name, get_last_component(name), source, declaration_lines
+            )
+        source_name, source_line = name, rng[0]
+    return [
+        SymbolReference(
+            source_name=source_name,
+            target_name=callee,
+            kind="call",
+            line=line,
+            file_path=filename,
+            source_line=source_line,
+            receiver=receiver,
+        )
+        for callee, line, receiver in calls
+    ]
 
 
 def _get_line_number(lineno: Any) -> int:
@@ -1915,60 +2292,402 @@ def _get_line_number(lineno: Any) -> int:
     return 0
 
 
+# A name a body may apply or name: dotted identifier parts. Never an operator
+# (``=``, ``+``), a numeral, or a quoted string (Ivy's lexer reads ``"…"`` as a
+# symbol, so a string constant is an App or Atom whose rep starts with ``"``).
+_CALL_CANDIDATE_RE = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*")
+
+# Ivy's parser renames a body's parameters and returns to ``fml:<name>``, and a
+# local (``var`` or ``local``), a ``some`` binder or a thunk to ``loc:<name>``.
+# Ivy never reads such a bare name as a call, but a method call through one
+# (``fml:s.append``) is a call to the member of the value's sort
+# (``ivy_compiler.py:162-200``).
+_RENAMED_PREFIXES = ("fml:", "loc:")
+
+
+def _formal_receivers(action_def: Any) -> Dict[str, Optional[Receiver]]:
+    """The receiver of each formal of an action, by its renamed name.
+
+    A formal's sort is Ivy's resolved name as the parse gives it, read as the
+    regex path reads it from the action's row detail
+    (:func:`_extract_action_detail`): parameters, then returns, the first of a
+    repeated name winning; a sort that is no dotted name is unknown.
+
+    Args:
+        action_def: An ``ActionDef`` (``formal_params``, ``formal_returns``).
+
+    Returns:
+        Each formal's receiver (None when its sort is unknown), by its renamed
+        name (``fml:s``).
+    """
+    from ivy_lsp.core.semantic.method_calls import Receiver, as_sort
+
+    receivers: Dict[str, Optional[Receiver]] = {}
+    formals = [
+        *(getattr(action_def, "formal_params", None) or ()),
+        *(getattr(action_def, "formal_returns", None) or ()),
+    ]
+    for formal in formals:
+        rep = getattr(formal, "rep", None)
+        if not isinstance(rep, str) or rep in receivers:
+            continue
+        written = getattr(formal, "sort", None)
+        sort = as_sort(str(written)) if written else None
+        receivers[rep] = None if sort is None else Receiver(sort=sort)
+    return receivers
+
+
+def _renamed_call(
+    rep: str, receivers: Mapping[str, Optional[Receiver]]
+) -> Optional[Tuple[str, Receiver]]:
+    """A method call through a renamed value whose sort is known, or None.
+
+    Args:
+        rep: An ``App``'s or an ``Atom``'s name as the parse gives it.
+        receivers: The receivers in scope, by renamed name.
+
+    Returns:
+        The name as written (``s.append`` for ``fml:s.append``) and its
+        receiver; None for a name Ivy did not rename, a bare renamed name
+        (``fml:c``), or a value whose sort is unknown.
+    """
+    prefix = next((p for p in _RENAMED_PREFIXES if rep.startswith(p)), None)
+    if prefix is None:
+        return None
+    written = rep[len(prefix) :]
+    first, dot, _ = written.partition(".")
+    if not dot or not _CALL_CANDIDATE_RE.fullmatch(written):
+        return None
+    receiver = receivers.get(prefix + first)
+    return None if receiver is None else (written, receiver)
+
+
+class _WrittenLines:
+    """The code of the line an Ivy location names, in the file whose text it is.
+
+    A module copy's node is located on its ``instance`` line with a
+    ``reference`` to the module's text (:func:`_place_at_instantiation`); that
+    reference, followed to its end, names the line the text is written on. The
+    converted file's lines are its *source*; another file's are read once.
+    """
+
+    def __init__(self, source: str, filename: str) -> None:
+        """Read the converted file's *source*; other files when first named."""
+        self._source = source
+        self._filename = filename
+        self._others: Dict[str, Tuple[str, ...]] = {}
+
+    def __call__(self, loc: Any) -> Optional[str]:
+        """The line's code without its comment, or None when it is not read.
+
+        Args:
+            loc: An Ivy location, or None.
+
+        Returns:
+            The code, or None for no location, a line outside its file, or a
+            file that cannot be read.
+        """
+        while getattr(loc, "reference", None) is not None:
+            loc = loc.reference
+        location_file = getattr(loc, "filename", None)
+        if not location_file or _same_file(location_file, self._filename):
+            return _code_on_line(self._source, loc, self._filename)
+        lines = self._others.get(location_file)
+        if lines is None:
+            try:
+                with open(location_file, encoding="utf-8") as fh:
+                    lines = tuple(fh.read().split("\n"))
+            except (OSError, UnicodeDecodeError):
+                lines = ()
+            self._others[location_file] = lines
+        line_number = getattr(loc, "line", None)
+        if not isinstance(line_number, int) or not 0 < line_number <= len(lines):
+            return None
+        return lines[line_number - 1].split("#", 1)[0]
+
+
+def _first_call(written: str, node: Any, written_lines: Optional[_WrittenLines]) -> str:
+    """The first call of a chained method call through a value, as the text has it.
+
+    Ivy's parser joins a chain ``v.m(x).n(y)`` into one name and one argument
+    list (``compose_atoms``, ``ivy_ast.py:1884-1891``: ``v.m.n`` with ``x, y``),
+    the shape of a field chain ``v.f.n(x, y)``; Ivy's compiler tells them apart
+    only by what ``m`` is (``compile_field_reference_rec``). The regex path reads
+    the text, where the call's ``(`` ends the name, so this reads the names of
+    the line the node's text is written on with the regex path's own reader
+    (``reference_extraction.written_names``, which joins a bracketed first part
+    with its tail, ``(v).m`` as ``v.m``), on the line's code as written, its
+    comment cut: when no name written there is *written* whole and some dotted
+    one followed by an argument list is a prefix of it, the longest such prefix
+    is the first call. A dotted prefix with no argument list is no call: in
+    ``(v).f .n(y)`` the name ``v.f`` is a part of the field chain ``v.f.n``,
+    which stays whole. Ivy compiles the rest on that call's return
+    value, which no ruling types. A chain written across lines keeps its whole
+    name, as does a field chain.
+
+    Args:
+        written: A renamed value's dotted name as written (``hdr.extend.extend``).
+        node: Its ``App`` or ``Atom``.
+        written_lines: Reads the line a location names; None reads none.
+
+    Returns:
+        The first call's name (``hdr.extend``), else *written*.
+    """
+    if written.count(".") < 2 or written_lines is None:
+        return written
+    code = written_lines(getattr(node, "lineno", None))
+    if not code:
+        return written
+    from ivy_lsp.core.parsing.reference_extraction import written_names
+
+    words = list(written_names(code, 0, len(code), reserved_words()))
+    if any(word.name == written for word in words):
+        return written
+    calls = [
+        word.name
+        for word in words
+        if "." in word.name
+        and written.startswith(word.name + ".")
+        and code[word.end :].lstrip().startswith("(")
+    ]
+    return max(calls, key=len) if calls else written
+
+
+def _initialised_receiver(
+    value: Any, receivers: Mapping[str, Optional[Receiver]]
+) -> Optional[Receiver]:
+    """The receiver of a local whose initialiser is *value* (``var w := A(…)``).
+
+    The local takes the sort of the one call, field read or state-variable read
+    *value* is: an ``App`` or an ``Atom`` with a dotted name, never one inside
+    another term. A name Ivy did not rename gives ``returned_by`` that name, Ivy's
+    resolved one; a method call through a formal or a local whose receiver is a
+    sort (written, or carried over by a copy) gives the name as written with that
+    value's receiver. A formal or a local copied whole (``var w := p``, the bare
+    renamed ``fml:p`` with no argument) gives its own receiver, whatever gives it,
+    as Ivy gives the copy its source's sort. Anything else is unknown, a member
+    read through a local whose sort is inferred among them, as on the regex path.
+
+    Args:
+        value: The initialiser's right side.
+        receivers: The receivers in scope where it is read, by renamed name.
+
+    Returns:
+        The local's receiver, or None when its sort is unknown.
+    """
+    import ivy.ivy_ast as ia
+
+    from ivy_lsp.core.semantic.method_calls import Receiver
+
+    rep = getattr(value, "rep", None)
+    if not isinstance(value, (ia.App, ia.Atom)) or not isinstance(rep, str):
+        return None
+    if rep.startswith(_RENAMED_PREFIXES):
+        if "." not in rep and not getattr(value, "args", None):
+            return receivers.get(rep)
+        call = _renamed_call(rep, receivers)
+        if call is None or call[1].returned_by is not None:
+            return None
+        return Receiver(returned_by=call[0], returned_receiver=call[1])
+    if _CALL_CANDIDATE_RE.fullmatch(rep):
+        return Receiver(returned_by=rep)
+    return None
+
+
+def _bound_receiver(
+    binding: Any, receivers: Mapping[str, Optional[Receiver]]
+) -> Tuple[Optional[str], Optional[Receiver]]:
+    """The name a ``LocalAction`` binds and its receiver.
+
+    A binding is the local's ``App`` (``var v : S``) or an ``AssignAction``
+    whose left side it is (``var v := A(…)``, ``var v : S := A(…)``). A
+    written sort is the local's, Ivy's resolved name; one that is no dotted
+    name is unknown. With none, the initialiser decides
+    (:func:`_initialised_receiver`).
+
+    Args:
+        binding: One of a ``LocalAction``'s arguments before its body.
+        receivers: The receivers in scope where the binding is read.
+
+    Returns:
+        The renamed name (``loc:v``), or None when the binding names none, and
+        its receiver, or None when its sort is unknown.
+    """
+    import ivy.ivy_actions as iact
+
+    from ivy_lsp.core.semantic.method_calls import Receiver, as_sort
+
+    local, value = binding, None
+    if isinstance(binding, iact.AssignAction) and binding.args:
+        local = binding.args[0]
+        value = binding.args[1] if len(binding.args) > 1 else None
+    rep = getattr(local, "rep", None)
+    if not isinstance(rep, str):
+        return None, None
+    written = getattr(local, "sort", None)
+    if written:
+        sort = as_sort(str(written))
+        return rep, None if sort is None else Receiver(sort=sort)
+    if value is None:
+        return rep, None
+    return rep, _initialised_receiver(value, receivers)
+
+
+def _without_binders(
+    some: Any, receivers: Mapping[str, Optional[Receiver]]
+) -> Mapping[str, Optional[Receiver]]:
+    """*receivers* with a ``some``'s binders hidden: their sorts are never read.
+
+    The regex path skips every name a ``some`` binder starts, so the binder hides
+    a local of its name (``var`` or ``local``) where it is bound, and a call
+    through it is no candidate.
+
+    Args:
+        some: A ``Some`` or a ``SomeExpr`` (``params()`` are its binders).
+        receivers: The receivers in scope outside it.
+
+    Returns:
+        *receivers* with each binder's renamed name unknown.
+    """
+    binders = [getattr(p, "rep", None) for p in some.params()]
+    hidden = [rep for rep in binders if isinstance(rep, str)]
+    if not hidden:
+        return receivers
+    return {**receivers, **dict.fromkeys(hidden)}
+
+
 def _extract_calls_from_body(
-    body: Any, action_name: str, filename: str, refs: List[SymbolReference]
+    body: Any,
+    calls: List[Tuple[str, int, Optional[Receiver]]],
+    line: int = 0,
+    receivers: Optional[Mapping[str, Optional[Receiver]]] = None,
+    written_lines: Optional[_WrittenLines] = None,
 ) -> None:
-    """Recursively extract call references from an action body AST node."""
+    """Recursively collect every name an action body applies or names.
+
+    Ivy compiles every action named inside a body as a call: a ``call``
+    statement's callee, and an inline call (an assignment's right side, a
+    ``var`` initialiser, a nested application, a ``call``'s arguments, a
+    condition, a requirement, an action named without parentheses). This
+    extractor cannot tell an action from a function or an individual, so every
+    ``App`` or ``Atom`` whose name is a dotted identifier is a candidate; the
+    semantic model keeps only the candidates that name an action. Skipped: an
+    operator, a numeral, a quoted string, a bare name the parser renamed
+    (``fml:``/``loc:``), a ``while`` loop's condition, invariants and
+    ``decreases`` clauses (Ivy refuses a call there), a formula's label, native
+    code (``<<< … >>>``, whose back-quoted names Ivy never compiles as calls),
+    and the method name of a ``MethodCall`` (only its receiver and the method's
+    arguments are walked).
+
+    A dotted renamed name is a method call through a formal or a local
+    (``fml:s.append``). It is a candidate when that value's sort is known, a
+    formal's or a local's (``var`` or ``local``), the local's bound by its
+    ``LocalAction`` for the action's body (:func:`_bound_receiver`); it keeps
+    the name as written (``s.append``) with its receiver; a chained call through
+    it (``s.append(c).append(c)``, one name in Ivy's parse) keeps its first
+    call's name, as the text writes it (:func:`_first_call`). Through a value
+    whose sort is unknown, such as a ``some`` binder's, it is skipped, as the
+    regex path skips it. A ``while some`` binder is hidden in the loop's body
+    too, as the regex path hides there each binder it reads (its module
+    docstring lists those it does not).
+
+    Args:
+        body: An action body, or a node inside one.
+        calls: Receives ``(name, 0-based line, receiver)`` for each candidate,
+            the receiver None for a name Ivy did not rename.
+        line: The 0-based line of the nearest enclosing node that has one; a
+            node with no line of its own takes it.
+        receivers: The receivers in scope, by renamed name (``fml:s``,
+            ``loc:v``); None for none.
+        written_lines: Reads the line a node's text is written on, for a
+            chained call; None keeps every name whole.
+    """
     if body is None:
         return
 
     try:
         import ivy.ivy_actions as iact
+        import ivy.ivy_ast as ia
     except ImportError:
         return
 
-    # CallAction: explicit call
-    if isinstance(body, getattr(iact, "CallAction", type(None))):
-        try:
-            callee = body.args[0]
-            callee_name = _atom_name(callee) or getattr(callee, "relname", None)
-            if callee_name:
-                lineno = getattr(body, "lineno", None)
-                line = _get_line_number(lineno)
-                refs.append(
-                    SymbolReference(
-                        source_name=action_name,
-                        target_name=str(callee_name),
-                        kind="call",
-                        line=line,
-                        file_path=filename,
-                    )
-                )
-        except (IndexError, AttributeError):
-            pass
+    if receivers is None:
+        receivers = {}
 
-    # AssignAction: check RHS for applications (function calls)
-    if isinstance(body, getattr(iact, "AssignAction", type(None))):
-        try:
-            # RHS is args[1] typically
-            if len(body.args) >= 2:
-                rhs = body.args[1]
-                rhs_name = _atom_name(rhs) or getattr(rhs, "relname", None)
-                if rhs_name and hasattr(rhs, "args") and rhs.args:
-                    lineno = getattr(body, "lineno", None)
-                    line = _get_line_number(lineno)
-                    refs.append(
-                        SymbolReference(
-                            source_name=action_name,
-                            target_name=str(rhs_name),
-                            kind="call",
-                            line=line,
-                            file_path=filename,
-                        )
-                    )
-        except (IndexError, AttributeError):
-            pass
+    lineno = getattr(body, "lineno", None)
+    if lineno is not None:
+        line = _get_line_number(lineno)
 
-    # Recurse into compound actions (Sequence, IfAction, WhileAction, etc.)
+    if isinstance(body, iact.NativeAction):
+        # Native code: Ivy passes a back-quoted name to the native text as a
+        # term, never as a call (``compile_native_arg``).
+        return
+
+    if isinstance(body, iact.WhileAction):
+        # Only the loop's body: never its condition, invariants or decreases.
+        # A ``while some`` binder is bound in the body, where the parser renames
+        # it as in an ``if some``'s then-block; its sort is never read.
+        condition, loop_body = body.args[0], body.args[1]
+        if isinstance(condition, ia.Some):
+            receivers = _without_binders(condition, receivers)
+        _extract_calls_from_body(loop_body, calls, line, receivers, written_lines)
+        return
+
+    if isinstance(body, ia.MethodCall):
+        # The receiver and the method's arguments, never the method's own name.
+        receiver, method = body.args[0], body.args[1]
+        _extract_calls_from_body(receiver, calls, line, receivers, written_lines)
+        for arg in getattr(method, "args", []):
+            _extract_calls_from_body(arg, calls, line, receivers, written_lines)
+        return
+
+    if isinstance(body, ia.LabeledFormula):
+        # A requirement's label (``[lbl]``, or the parser's ``asrt1``) names the
+        # formula, never an action; only the formula is walked.
+        _extract_calls_from_body(body.formula, calls, line, receivers, written_lines)
+        return
+
+    if isinstance(body, iact.LocalAction) and body.args:
+        # Each binding is read where it is written, its initialiser before the
+        # name is bound; the names it binds are known in the body alone.
+        bound = dict(receivers)
+        for binding in body.args[:-1]:
+            _extract_calls_from_body(binding, calls, line, receivers, written_lines)
+            name, bound_receiver = _bound_receiver(binding, receivers)
+            if name is not None:
+                bound[name] = bound_receiver
+        _extract_calls_from_body(body.args[-1], calls, line, bound, written_lines)
+        return
+
+    if (
+        isinstance(body, iact.IfAction)
+        and len(body.args) >= 2
+        and isinstance(body.args[0], ia.Some)
+    ):
+        # An ``if some`` binder is bound through the condition and the
+        # then-block, never the else-block.
+        condition, then_block, *else_block = body.args
+        hidden = _without_binders(condition, receivers)
+        _extract_calls_from_body(condition, calls, line, hidden, written_lines)
+        _extract_calls_from_body(then_block, calls, line, hidden, written_lines)
+        for arg in else_block:
+            _extract_calls_from_body(arg, calls, line, receivers, written_lines)
+        return
+
+    if isinstance(body, (ia.Some, ia.SomeExpr)):
+        receivers = _without_binders(body, receivers)
+
+    if isinstance(body, (ia.App, ia.Atom)):
+        rep = body.rep
+        if isinstance(rep, str):
+            if rep.startswith(_RENAMED_PREFIXES):
+                call = _renamed_call(rep, receivers)
+                if call is not None:
+                    name = _first_call(call[0], body, written_lines)
+                    calls.append((name, line, call[1]))
+            elif _CALL_CANDIDATE_RE.fullmatch(rep):
+                calls.append((rep, line, None))
+
+    # Recurse into compound actions (Sequence, IfAction, etc.) and into terms.
     for arg in getattr(body, "args", []):
-        _extract_calls_from_body(arg, action_name, filename, refs)
+        _extract_calls_from_body(arg, calls, line, receivers, written_lines)

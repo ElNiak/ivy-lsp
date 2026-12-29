@@ -8,6 +8,7 @@ build/
 .ruff_cache/
 .venv/
 .venv-3.11/
+.venv-guard
 .DS_Store
 pytest-of-elniak/
 tmp*/
@@ -26,3 +27,7 @@ tests/MANUAL_QA_REPORT.md
 REVIEW.md
 .ivy-cache/
 .pre-commit-cache/
+
+# Scratch Ivy files at the root, never tracked
+/empty.ivy
+/test.ivy

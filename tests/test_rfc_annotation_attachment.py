@@ -23,12 +23,8 @@ file) is a section header and credits nothing (ticket 24).
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import pytest
-from _silent_handlers import find_silent_broad_handlers
 
-from ivy_lsp.core.semantic import rfc_annotations  # noqa: E402
 from ivy_lsp.core.semantic.rfc_annotations import (  # noqa: E402
     parse_file_rfc_annotations,
 )
@@ -148,9 +144,3 @@ class TestPositionsAreStillReported:
         assert len(anns) == 1
         assert anns[0].line == 2
         assert anns[0].file == "f.ivy"
-
-
-def test_rfc_annotations_has_no_silent_broad_handlers():
-    """Ticket 16 ruling 1 for the file this module's fix touches."""
-    path = Path(rfc_annotations.__file__).resolve()
-    assert find_silent_broad_handlers(str(path)) == []

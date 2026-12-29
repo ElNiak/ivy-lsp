@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from ivy_lsp.core.analysis.requirement_graph import RequirementGraph
+from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel
 from ivy_lsp.core.semantic.model import SemanticModel
 from ivy_lsp.core.semantic.nodes import RfcRequirement
 from ivy_lsp.core.semantic.rfc_annotations import load_requirement_manifest
@@ -136,7 +136,7 @@ def _stored_index(root: Path, version: int) -> None:
         note=_NOTE,
         witness="structural",
     )
-    graph = RequirementGraph()
+    graph = ScopedRequirementModel()
     graph.add_rfc_requirement(req)
     model = SemanticModel()
     model.add_node(req)

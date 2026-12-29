@@ -2,16 +2,12 @@
 
 import asyncio
 import os
-import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest  # noqa: F401
 
-IVY_ROOT = Path(__file__).resolve().parent.parent
-if str(IVY_ROOT) not in sys.path:
-    sys.path.insert(0, str(IVY_ROOT))
-
-from ivy_lsp.core.analysis.requirement_graph import (  # noqa: E402
+from ivy_lsp.core.analysis.requirement_graph import (
     ActionNode,
     EdgeType,
     PropertyNode,
@@ -19,94 +15,34 @@ from ivy_lsp.core.analysis.requirement_graph import (  # noqa: E402
     StateVarNode,
     node_id,
 )
-from ivy_lsp.core.analysis.test_scope import (  # noqa: E402
-    ScopedRequirementModel,
-    TestScope,
-)
-from ivy_lsp.core.semantic.nodes import RfcRequirement  # noqa: E402
-from ivy_lsp.lsp.visualization import (  # noqa: E402
+from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel, TestScope
+from ivy_lsp.core.semantic.nodes import RfcRequirement
+from ivy_lsp.lsp.visualization import (
     _get_requirement_graph,
-    _resolve_scope,
     _serialize_requirement,
     handle_action_requirements,
     handle_model_summary_table,
     register,
 )
-from ivy_lsp.lsp.viz_coverage import handle_coverage_gaps  # noqa: E402
-from ivy_lsp.lsp.viz_graphs import (  # noqa: E402
+from ivy_lsp.lsp.viz_coverage import handle_coverage_gaps
+from ivy_lsp.lsp.viz_graphs import (
     handle_action_dependency_graph,
     handle_layered_overview,
     handle_state_machine_view,
 )
-from ivy_lsp.lsp.viz_suggestions import handle_smart_suggestions  # noqa: E402
-from ivy_lsp.mcp.tools._helpers import ScopeRead  # noqa: E402
+from ivy_lsp.lsp.viz_suggestions import handle_smart_suggestions
+from ivy_lsp.mcp.tools._helpers import ScopeRead
+from tests.helpers.graph_views import (
+    GraphServer,
+    shared_state_graph,
+    state_machine_graph,
+    two_action_graph,
+)
+from tests.helpers.state_writes import add_write
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-
-
-def _build_graph() -> ScopedRequirementModel:
-    """Build a small graph for testing."""
-    graph = ScopedRequirementModel()
-    # Add requirements FIRST — add_file_requirements() calls remove_file()
-    # internally, which deletes all nodes from that filepath.  Actions and
-    # state vars must be added AFTER so they are not wiped out.
-    r1 = RequirementNode(
-        id="/test/quic.ivy:12",
-        kind="require",
-        formula_text="conn_state(C) = open",
-        line=12,
-        col=0,
-        file="/test/quic.ivy",
-        monitor_action="send_pkt",
-        mixin_kind="before",
-        bracket_tags=["rfc9000:4.1"],
-    )
-    r2 = RequirementNode(
-        id="/test/quic.ivy:15",
-        kind="ensure",
-        formula_text="sent(C, P)",
-        line=15,
-        col=0,
-        file="/test/quic.ivy",
-        monitor_action="send_pkt",
-        mixin_kind="after",
-    )
-    graph.add_file_requirements("/test/quic.ivy", [r1, r2])
-    graph.add_action(
-        ActionNode(
-            id="/send_pkt",
-            name="send_pkt",
-            qualified_name="quic.send_pkt",
-            file="/test/quic.ivy",
-            line=10,
-            protocol="",
-        )
-    )
-    graph.add_action(
-        ActionNode(
-            id="/recv_pkt",
-            name="recv_pkt",
-            qualified_name="quic.recv_pkt",
-            file="/test/quic.ivy",
-            line=20,
-            protocol="",
-        )
-    )
-    graph.add_state_var(
-        StateVarNode(
-            id="/sent",
-            name="sent",
-            qualified_name="quic.sent",
-            file="/test/quic.ivy",
-            line=5,
-            is_relation=True,
-            protocol="",
-        )
-    )
-    graph.add_edge(r1.id, EdgeType.READS, "/sent")
-    return graph
 
 
 QUIC_FRAME = "/ws/protocol-testing/quic/quic_stack/quic_frame.ivy"
@@ -136,6 +72,42 @@ def _same_named_files_graph() -> ScopedRequirementModel:
     return graph
 
 
+def _two_protocols_with_state_variables() -> ScopedRequirementModel:
+    """An action and a state variable in quic, one of each in apt, one in no file."""
+    graph = ScopedRequirementModel()
+    for name, module, file in (
+        ("ack", "quic", QUIC_FRAME),
+        ("strike", "apt", SYSTEM_MODEL_FRAME),
+    ):
+        graph.add_action(
+            ActionNode(
+                id=f"/{name}",
+                name=name,
+                qualified_name=f"{module}.{name}",
+                file=file,
+                line=4,
+                protocol="",
+            )
+        )
+    for name, module, file in (
+        ("window", "quic", QUIC_FRAME),
+        ("stage", "apt", SYSTEM_MODEL_FRAME),
+        ("ghost", "none", ""),
+    ):
+        graph.add_state_var(
+            StateVarNode(
+                id=f"/{name}",
+                name=name,
+                qualified_name=f"{module}.{name}",
+                file=file,
+                line=2,
+                is_relation=False,
+                protocol="",
+            )
+        )
+    return graph
+
+
 def _graph_reached_through_a_link(tmp_path: Path) -> tuple[ScopedRequirementModel, str]:
     """A graph whose action's file is named through a symlinked directory.
 
@@ -162,12 +134,6 @@ def _graph_reached_through_a_link(tmp_path: Path) -> tuple[ScopedRequirementMode
     return graph, os.path.realpath(real_dir / "quic_frame.ivy")
 
 
-class _FakeServer:
-    def __init__(self, graph=None):
-        self.indexer = type("I", (), {"requirement_graph": graph})() if graph else None
-        self.initializing = False
-
-
 # ---------------------------------------------------------------------------
 # _get_requirement_graph
 # ---------------------------------------------------------------------------
@@ -175,12 +141,12 @@ class _FakeServer:
 
 class TestGetRequirementGraph:
     def test_returns_graph_when_available(self):
-        graph = _build_graph()
-        server = _FakeServer(graph)
+        graph = two_action_graph()
+        server = GraphServer(graph)
         assert _get_requirement_graph(server) is graph
 
     def test_returns_none_when_no_indexer(self):
-        server = _FakeServer(None)
+        server = GraphServer(None)
         assert _get_requirement_graph(server) is None
 
 
@@ -191,7 +157,7 @@ class TestGetRequirementGraph:
 
 class TestSerializeRequirement:
     def test_serializes_requirement(self):
-        graph = _build_graph()
+        graph = two_action_graph()
         req = list(graph.requirements.values())[0]
         result = _serialize_requirement(req, graph)
         assert result["id"] == req.id
@@ -210,14 +176,14 @@ class TestSerializeRequirement:
 
 class TestHandleActionRequirements:
     def test_returns_empty_when_no_graph(self):
-        server = _FakeServer(None)
+        server = GraphServer(None)
         result = handle_action_requirements(server, {})
         assert result["actions"] == []
         assert result["modelReady"] is False
 
     def test_returns_all_actions_when_no_filter(self):
-        graph = _build_graph()
-        server = _FakeServer(graph)
+        graph = two_action_graph()
+        server = GraphServer(graph)
         result = handle_action_requirements(server, {})
         assert result["modelReady"] is True
         assert len(result["actions"]) == 2
@@ -226,8 +192,8 @@ class TestHandleActionRequirements:
         assert "recv_pkt" in names
 
     def test_filters_by_action_name(self):
-        graph = _build_graph()
-        server = _FakeServer(graph)
+        graph = two_action_graph()
+        server = GraphServer(graph)
         result = handle_action_requirements(server, {"actionName": "send_pkt"})
         assert len(result["actions"]) == 1
         action = result["actions"][0]
@@ -238,8 +204,8 @@ class TestHandleActionRequirements:
         assert action["monitors"]["after"][0]["kind"] == "ensure"
 
     def test_counts_are_correct(self):
-        graph = _build_graph()
-        server = _FakeServer(graph)
+        graph = two_action_graph()
+        server = GraphServer(graph)
         result = handle_action_requirements(server, {"actionName": "send_pkt"})
         action = result["actions"][0]
         assert action["counts"]["require"] == 1
@@ -247,30 +213,30 @@ class TestHandleActionRequirements:
         assert action["counts"]["total"] == 2
 
     def test_rfc_tags_aggregated(self):
-        graph = _build_graph()
-        server = _FakeServer(graph)
+        graph = two_action_graph()
+        server = GraphServer(graph)
         result = handle_action_requirements(server, {"actionName": "send_pkt"})
         action = result["actions"][0]
         assert "rfc9000:4.1" in action["rfcTags"]
 
     def test_a_same_named_file_in_another_directory_is_not_kept(self):
-        server = _FakeServer(_same_named_files_graph())
+        server = GraphServer(_same_named_files_graph())
         result = handle_action_requirements(server, {"filePath": QUIC_FRAME})
         assert result["actions"] == []
 
     def test_a_bare_file_name_keeps_nothing(self):
-        server = _FakeServer(_same_named_files_graph())
+        server = GraphServer(_same_named_files_graph())
         result = handle_action_requirements(server, {"filePath": "quic_frame.ivy"})
         assert result["actions"] == []
 
     def test_the_named_files_own_actions_are_kept(self):
-        server = _FakeServer(_same_named_files_graph())
+        server = GraphServer(_same_named_files_graph())
         result = handle_action_requirements(server, {"filePath": SYSTEM_MODEL_FRAME})
         assert [a["actionName"] for a in result["actions"]] == ["frame_ack"]
 
     def test_a_file_named_through_a_symlinked_directory_still_matches(self, tmp_path):
         graph, real_file = _graph_reached_through_a_link(tmp_path)
-        result = handle_action_requirements(_FakeServer(graph), {"filePath": real_file})
+        result = handle_action_requirements(GraphServer(graph), {"filePath": real_file})
         assert [a["actionName"] for a in result["actions"]] == ["frame_ack"]
 
     def test_a_stack_file_held_by_tests_of_two_roles_has_no_direction(self):
@@ -308,7 +274,7 @@ class TestHandleActionRequirements:
             )
 
         result = handle_action_requirements(
-            _FakeServer(graph), {"filePath": QUIC_FRAME}
+            GraphServer(graph), {"filePath": QUIC_FRAME}
         )
 
         assert [a["actionName"] for a in result["actions"]] == ["frame_stream"]
@@ -323,21 +289,21 @@ class TestHandleActionRequirements:
 
 class TestHandleModelSummaryTable:
     def test_returns_empty_when_no_graph(self):
-        server = _FakeServer(None)
+        server = GraphServer(None)
         result = handle_model_summary_table(server, {})
         assert result["rows"] == []
         assert result["totals"]["actions"] == 0
         assert result["totals"]["requirements"] == 0
 
     def test_returns_row_per_action(self):
-        graph = _build_graph()
-        server = _FakeServer(graph)
+        graph = two_action_graph()
+        server = GraphServer(graph)
         result = handle_model_summary_table(server, {})
         assert len(result["rows"]) == 2
 
     def test_row_has_correct_counts(self):
-        graph = _build_graph()
-        server = _FakeServer(graph)
+        graph = two_action_graph()
+        server = GraphServer(graph)
         result = handle_model_summary_table(server, {})
         send_row = next(r for r in result["rows"] if r["actionName"] == "send_pkt")
         # r1 is kind="require" mixin_kind="before" -> beforeRequireCount=1
@@ -347,8 +313,8 @@ class TestHandleModelSummaryTable:
         assert send_row["totalRequirements"] == 2
 
     def test_recv_pkt_row_has_zero_counts(self):
-        graph = _build_graph()
-        server = _FakeServer(graph)
+        graph = two_action_graph()
+        server = GraphServer(graph)
         result = handle_model_summary_table(server, {})
         recv_row = next(r for r in result["rows"] if r["actionName"] == "recv_pkt")
         assert recv_row["beforeRequireCount"] == 0
@@ -356,16 +322,16 @@ class TestHandleModelSummaryTable:
         assert recv_row["totalRequirements"] == 0
 
     def test_totals_are_aggregated(self):
-        graph = _build_graph()
-        server = _FakeServer(graph)
+        graph = two_action_graph()
+        server = GraphServer(graph)
         result = handle_model_summary_table(server, {})
         assert result["totals"]["actions"] == 2
         # Only send_pkt has 2 requirements; recv_pkt has 0
         assert result["totals"]["requirements"] == 2
 
     def test_rfc_coverage_in_row(self):
-        graph = _build_graph()
-        # The row credits manifest ids only; _build_graph() loads none.
+        graph = two_action_graph()
+        # The row credits manifest ids only; two_action_graph() loads none.
         graph.add_rfc_requirement(
             RfcRequirement(
                 id="rfc9000:4.1",
@@ -375,7 +341,7 @@ class TestHandleModelSummaryTable:
                 level="MUST",
             )
         )
-        server = _FakeServer(graph)
+        server = GraphServer(graph)
         result = handle_model_summary_table(server, {})
         send_row = next(r for r in result["rows"] if r["actionName"] == "send_pkt")
         # r1 has bracket_tags=["rfc9000:4.1"], r2 has no tags
@@ -384,24 +350,24 @@ class TestHandleModelSummaryTable:
 
     def test_state_vars_read_aggregated(self):
         """State vars read across all requirements for an action are counted."""
-        graph = _build_graph()
-        server = _FakeServer(graph)
+        graph = two_action_graph()
+        server = GraphServer(graph)
         result = handle_model_summary_table(server, {})
         send_row = next(r for r in result["rows"] if r["actionName"] == "send_pkt")
-        # r1 READS "sent" (edge added in _build_graph)
+        # r1 READS "sent" (edge added in two_action_graph)
         assert send_row["stateVarsRead"] >= 1
 
     def test_scope_info_present(self):
-        graph = _build_graph()
-        server = _FakeServer(graph)
+        graph = two_action_graph()
+        server = GraphServer(graph)
         result = handle_model_summary_table(server, {})
         assert "scopeInfo" in result
         assert "testFile" in result["scopeInfo"]
         assert "scoped" in result["scopeInfo"]
 
     def test_row_contains_expected_fields(self):
-        graph = _build_graph()
-        server = _FakeServer(graph)
+        graph = two_action_graph()
+        server = GraphServer(graph)
         result = handle_model_summary_table(server, {})
         row = result["rows"][0]
         expected_fields = {
@@ -438,7 +404,7 @@ class TestStateVarsWrittenPerAction:
             kind="require",
             formula_text="x > 0",
             line=10,
-            col=0,
+            start_col=0,
             file="/test/file_a.ivy",
             monitor_action="action_a",
             mixin_kind="before",
@@ -448,24 +414,16 @@ class TestStateVarsWrittenPerAction:
             kind="require",
             formula_text="y > 0",
             line=20,
-            col=0,
+            start_col=0,
             file="/test/file_b.ivy",
             monitor_action="action_b",
             mixin_kind="before",
         )
 
-        # Writes in file_a (belongs to action_a)
-        writes_a = [("var_x", "/test/file_a.ivy", 15)]
-        # Writes in file_b (belongs to action_b)
-        writes_b = [
-            ("var_y", "/test/file_b.ivy", 25),
-            ("var_z", "/test/file_b.ivy", 26),
-        ]
+        graph.add_file_requirements("/test/file_a.ivy", [r1])
+        graph.add_file_requirements("/test/file_b.ivy", [r2])
 
-        graph.add_file_requirements("/test/file_a.ivy", [r1], writes_a)
-        graph.add_file_requirements("/test/file_b.ivy", [r2], writes_b)
-
-        graph.add_action_if_absent(
+        graph.add_action(
             ActionNode(
                 id="/action_a",
                 name="action_a",
@@ -475,7 +433,7 @@ class TestStateVarsWrittenPerAction:
                 protocol="",
             )
         )
-        graph.add_action_if_absent(
+        graph.add_action(
             ActionNode(
                 id="/action_b",
                 name="action_b",
@@ -486,18 +444,22 @@ class TestStateVarsWrittenPerAction:
             )
         )
 
-        for var_name, fp, line in writes_a + writes_b:
-            if node_id("", var_name) not in graph.state_vars:
-                graph.add_state_var(
-                    StateVarNode(
-                        id=node_id("", var_name),
-                        name=var_name,
-                        qualified_name=var_name,
-                        file=fp,
-                        line=line,
-                        protocol="",
-                    )
+        for var_name, action, fp, line in (
+            ("var_x", "/action_a", "/test/file_a.ivy", 15),
+            ("var_y", "/action_b", "/test/file_b.ivy", 25),
+            ("var_z", "/action_b", "/test/file_b.ivy", 26),
+        ):
+            graph.add_state_var(
+                StateVarNode(
+                    id=node_id("", var_name),
+                    name=var_name,
+                    qualified_name=var_name,
+                    file=fp,
+                    line=line,
+                    protocol="",
                 )
+            )
+            add_write(graph, action, node_id("", var_name), fp, line)
 
         snap = graph.snapshot()
 
@@ -533,7 +495,7 @@ def _build_graph_with_gaps() -> ScopedRequirementModel:
         kind="require",
         formula_text="conn_state(C) = open",
         line=12,
-        col=0,
+        start_col=0,
         file="/test/quic.ivy",
         monitor_action="send_pkt",
         mixin_kind="before",
@@ -582,7 +544,7 @@ def _build_graph_with_gaps() -> ScopedRequirementModel:
     graph.add_edge(r1.id, EdgeType.READS, "/conn_state")
 
     # pkt_count is written but never read by any requirement
-    graph.add_edge("/test/quic.ivy:20:write:pkt_count", EdgeType.WRITES, "/pkt_count")
+    add_write(graph, "/send_pkt", "/pkt_count", "/test/quic.ivy", 20)
 
     return graph
 
@@ -597,7 +559,7 @@ def _build_graph_with_orphan() -> ScopedRequirementModel:
         kind="require",
         formula_text="conn_state(C) = open",
         line=12,
-        col=0,
+        start_col=0,
         file="/test/quic.ivy",
         monitor_action="send_pkt",
         mixin_kind="before",
@@ -607,7 +569,7 @@ def _build_graph_with_orphan() -> ScopedRequirementModel:
         kind="ensure",
         formula_text="ack_sent(C)",
         line=30,
-        col=0,
+        start_col=0,
         file="/test/quic.ivy",
         monitor_action="nonexistent_action",
         mixin_kind="after",
@@ -667,7 +629,7 @@ def _build_graph_with_rfc_coverage() -> ScopedRequirementModel:
         kind="require",
         formula_text="conn_state(C) = open",
         line=12,
-        col=0,
+        start_col=0,
         file="/test/quic.ivy",
         monitor_action="send_pkt",
         mixin_kind="before",
@@ -725,15 +687,13 @@ def _build_scoped_gaps_graph() -> ScopedRequirementModel:
     * ``var_out`` (outside), read and written by nothing.
     """
     graph = ScopedRequirementModel()
-    # Requirements FIRST (add_file_requirements calls remove_file internally),
-    # and the outside file before the inside one, whose call adds a write site
-    # filed under the outside file.
+    # Requirements FIRST (add_file_requirements calls remove_file internally).
     r_out = RequirementNode(
         id=f"{GAPS_OUTSIDE}:5",
         kind="require",
         formula_text="read_out = 0",
         line=5,
-        col=0,
+        start_col=0,
         file=GAPS_OUTSIDE,
         monitor_action="missing_out",
         mixin_kind="before",
@@ -744,14 +704,13 @@ def _build_scoped_gaps_graph() -> ScopedRequirementModel:
         kind="require",
         formula_text="read_in = 0",
         line=7,
-        col=0,
+        start_col=0,
         file=GAPS_INSIDE,
         monitor_action="missing_in",
         mixin_kind="before",
     )
-    graph.add_file_requirements(
-        GAPS_INSIDE, [r_in], writes=[("written_out", GAPS_OUTSIDE, 30)]
-    )
+    graph.add_file_requirements(GAPS_INSIDE, [r_in])
+    add_write(graph, "/act_out", "/written_out", GAPS_OUTSIDE, 30)
     graph.add_action(
         ActionNode(
             id="/act_in",
@@ -815,21 +774,24 @@ def _orphan_ids(result: dict) -> set:
 
 class TestHandleCoverageGaps:
     def test_returns_empty_when_no_graph(self):
-        server = _FakeServer(None)
+        server = GraphServer(None)
         result = handle_coverage_gaps(server, {})
         assert result["unguardedStateVars"] == []
-        assert result["orphanRequirements"] == []
         assert result["uncoveredRfcRequirements"] == []
         assert result["summary"]["totalStateVars"] == 0
         assert result["summary"]["unguardedCount"] == 0
+        assert result["summary"]["unguardedExpansionCount"] == 0
         assert result["summary"]["totalRfcReqs"] == 0
         assert result["summary"]["uncoveredRfcCount"] == 0
-        assert result["summary"]["orphanReqCount"] == 0
+        # Nothing was judged, so no orphan list and no count, and a warning.
+        assert "orphanRequirements" not in result
+        assert "orphanReqCount" not in result["summary"]
+        assert any("not judged" in w for w in result["warnings"])
 
     def test_detects_unguarded_state_var(self):
         """A state var that is written but not read by any requirement is unguarded."""
         graph = _build_graph_with_gaps()
-        server = _FakeServer(graph)
+        server = GraphServer(graph)
         result = handle_coverage_gaps(server, {})
         unguarded_names = [v["name"] for v in result["unguardedStateVars"]]
         assert "pkt_count" in unguarded_names
@@ -838,7 +800,7 @@ class TestHandleCoverageGaps:
     def test_unguarded_var_has_expected_fields(self):
         """Each unguarded state var entry has all expected fields."""
         graph = _build_graph_with_gaps()
-        server = _FakeServer(graph)
+        server = GraphServer(graph)
         result = handle_coverage_gaps(server, {})
         pkt_count_entry = next(
             v for v in result["unguardedStateVars"] if v["name"] == "pkt_count"
@@ -864,7 +826,7 @@ class TestHandleCoverageGaps:
                 protocol="",
             )
         )
-        server = _FakeServer(graph)
+        server = GraphServer(graph)
         result = handle_coverage_gaps(server, {})
         idle_entry = next(
             v for v in result["unguardedStateVars"] if v["name"] == "idle_flag"
@@ -875,7 +837,7 @@ class TestHandleCoverageGaps:
     def test_detects_orphan_requirements(self):
         """Requirements whose monitor_action matches no known action are orphans."""
         graph = _build_graph_with_orphan()
-        server = _FakeServer(graph)
+        server = GraphServer(graph)
         result = handle_coverage_gaps(server, {})
         orphan_ids = [o["id"] for o in result["orphanRequirements"]]
         assert "/test/quic.ivy:30" in orphan_ids
@@ -885,7 +847,7 @@ class TestHandleCoverageGaps:
     def test_orphan_has_expected_fields(self):
         """Each orphan entry has id, kind, formulaText, file, line, reason."""
         graph = _build_graph_with_orphan()
-        server = _FakeServer(graph)
+        server = GraphServer(graph)
         result = handle_coverage_gaps(server, {})
         orphan = result["orphanRequirements"][0]
         assert orphan["kind"] == "ensure"
@@ -897,7 +859,7 @@ class TestHandleCoverageGaps:
     def test_rfc_coverage_tracking(self):
         """Uncovered RFC requirements are detected correctly."""
         graph = _build_graph_with_rfc_coverage()
-        server = _FakeServer(graph)
+        server = GraphServer(graph)
         result = handle_coverage_gaps(server, {})
         uncovered_ids = [r["id"] for r in result["uncoveredRfcRequirements"]]
         # rfc9000:4.1 is covered by r1
@@ -909,7 +871,7 @@ class TestHandleCoverageGaps:
     def test_rfc_uncovered_entry_has_expected_fields(self):
         """Each uncovered RFC entry has id, rfc, section, level, text."""
         graph = _build_graph_with_rfc_coverage()
-        server = _FakeServer(graph)
+        server = GraphServer(graph)
         result = handle_coverage_gaps(server, {})
         entry = next(
             r for r in result["uncoveredRfcRequirements"] if r["id"] == "rfc9000:8.1"
@@ -922,7 +884,7 @@ class TestHandleCoverageGaps:
     def test_summary_counts_are_correct(self):
         """Summary aggregates totalActions, totalRequirements, totalStateVars, etc."""
         graph = _build_graph_with_gaps()
-        server = _FakeServer(graph)
+        server = GraphServer(graph)
         result = handle_coverage_gaps(server, {})
         s = result["summary"]
         assert s["totalActions"] == 1
@@ -934,7 +896,7 @@ class TestHandleCoverageGaps:
     def test_summary_rfc_counts(self):
         """Summary reflects correct RFC coverage counts."""
         graph = _build_graph_with_rfc_coverage()
-        server = _FakeServer(graph)
+        server = GraphServer(graph)
         result = handle_coverage_gaps(server, {})
         s = result["summary"]
         assert s["totalRfcReqs"] == 3
@@ -944,7 +906,7 @@ class TestHandleCoverageGaps:
     def test_scope_info_present(self):
         """Result includes scopeInfo."""
         graph = _build_graph_with_gaps()
-        server = _FakeServer(graph)
+        server = GraphServer(graph)
         result = handle_coverage_gaps(server, {})
         assert "scopeInfo" in result
         assert "testFile" in result["scopeInfo"]
@@ -952,7 +914,7 @@ class TestHandleCoverageGaps:
 
     def test_a_registered_test_is_answered_with_its_scope_info(self):
         result = handle_coverage_gaps(
-            _FakeServer(_build_scoped_gaps_graph()), {"testFile": GAPS_TEST}
+            GraphServer(_build_scoped_gaps_graph()), {"testFile": GAPS_TEST}
         )
 
         assert "error" not in result
@@ -965,7 +927,7 @@ class TestHandleCoverageGaps:
             assert key in result
 
     def test_the_editor_route_narrows_every_list_to_the_test_scope(self):
-        server = _FakeServer(_build_scoped_gaps_graph())
+        server = GraphServer(_build_scoped_gaps_graph())
 
         at_test = handle_coverage_gaps(server, {"testFile": GAPS_TEST})
         whole = handle_coverage_gaps(server, {})
@@ -990,7 +952,7 @@ class TestHandleCoverageGaps:
         ) == (2, 2, 4)
 
     def test_a_requirement_outside_the_test_scope_guards_nothing_in_it(self):
-        server = _FakeServer(_build_scoped_gaps_graph())
+        server = GraphServer(_build_scoped_gaps_graph())
 
         at_test = handle_coverage_gaps(server, {"testFile": GAPS_TEST})
         whole = handle_coverage_gaps(server, {})
@@ -1000,7 +962,7 @@ class TestHandleCoverageGaps:
         assert "read_in" not in _unguarded(at_test)
 
     def test_a_write_site_outside_the_test_scope_writes_nothing_in_it(self):
-        server = _FakeServer(_build_scoped_gaps_graph())
+        server = GraphServer(_build_scoped_gaps_graph())
 
         at_test = _unguarded(handle_coverage_gaps(server, {"testFile": GAPS_TEST}))
         whole = _unguarded(handle_coverage_gaps(server, {}))
@@ -1016,7 +978,7 @@ class TestHandleCoverageGaps:
         read = _read_holding(GAPS_TEST, GAPS_INSIDE)
 
         result = handle_coverage_gaps(
-            _FakeServer(_build_scoped_gaps_graph()), {}, read=read
+            GraphServer(_build_scoped_gaps_graph()), {}, read=read
         )
 
         unguarded = _unguarded(result)
@@ -1030,7 +992,7 @@ class TestHandleCoverageGaps:
         assert graph.get_active_scope() is not None
 
         result = handle_coverage_gaps(
-            _FakeServer(graph), {}, read=_read_holding(GAPS_OUTSIDE, read_as="file")
+            GraphServer(graph), {}, read=_read_holding(GAPS_OUTSIDE, read_as="file")
         )
 
         assert set(_unguarded(result)) == {"var_out"}
@@ -1039,14 +1001,14 @@ class TestHandleCoverageGaps:
 
     def test_a_reading_names_no_scope_info_when_no_graph_is_ready(self):
         result = handle_coverage_gaps(
-            _FakeServer(None), {}, read=_read_holding(GAPS_INSIDE)
+            GraphServer(None), {}, read=_read_holding(GAPS_INSIDE)
         )
 
         assert result["unguardedStateVars"] == []
         assert "scopeInfo" not in result
 
     def test_no_pattern_coverage_on_either_route(self):
-        server = _FakeServer(_build_scoped_gaps_graph())
+        server = GraphServer(_build_scoped_gaps_graph())
 
         assert "patternCoverage" not in handle_coverage_gaps(server, {})
         assert "patternCoverage" not in handle_coverage_gaps(
@@ -1057,7 +1019,7 @@ class TestHandleCoverageGaps:
         )
 
     def test_a_graph_with_no_state_variable_says_why_none_is_unguarded(self):
-        result = handle_coverage_gaps(_FakeServer(_build_graph_with_orphan()), {})
+        result = handle_coverage_gaps(GraphServer(_build_graph_with_orphan()), {})
 
         assert result["unguardedStateVars"] == []
         (warning,) = result["warnings"]
@@ -1065,14 +1027,14 @@ class TestHandleCoverageGaps:
         assert "unguardedStateVars" in warning
 
     def test_a_graph_with_state_variables_carries_no_such_warning(self):
-        result = handle_coverage_gaps(_FakeServer(_build_graph_with_gaps()), {})
+        result = handle_coverage_gaps(GraphServer(_build_graph_with_gaps()), {})
 
         assert not any("no state variables" in w for w in result.get("warnings", []))
 
     def test_an_item_with_no_file_is_kept_only_by_the_whole_model(self):
         graph = _build_scoped_gaps_graph()
         graph.add_state_var(_state_var("nowhere", "", 0))
-        server = _FakeServer(graph)
+        server = GraphServer(graph)
 
         whole = handle_coverage_gaps(server, {})
         narrowed = handle_coverage_gaps(
@@ -1083,7 +1045,7 @@ class TestHandleCoverageGaps:
         assert "nowhere" not in _unguarded(narrowed)
 
     def test_the_counts_are_the_narrowed_lists_lengths(self):
-        server = _FakeServer(_build_scoped_gaps_graph())
+        server = GraphServer(_build_scoped_gaps_graph())
 
         for result in (
             handle_coverage_gaps(server, {"testFile": GAPS_TEST}),
@@ -1106,7 +1068,7 @@ class TestHandleCoverageGaps:
         )
         graph.add_property(prop)
         graph.add_edge(prop.id, EdgeType.READS, "/prop_read")
-        server = _FakeServer(graph)
+        server = GraphServer(graph)
 
         at_test = handle_coverage_gaps(server, {"testFile": GAPS_TEST})
         whole = handle_coverage_gaps(server, {})
@@ -1114,20 +1076,7 @@ class TestHandleCoverageGaps:
         assert "prop_read" in _unguarded(at_test)
         assert "prop_read" not in _unguarded(whole)
 
-    def test_a_write_with_no_site_file_writes_nothing_at_a_test_scope(self):
-        """A WRITES source id with no ``:write:`` marker names no file to hold."""
-        graph = _build_scoped_gaps_graph()
-        graph.add_state_var(_state_var("unsited", GAPS_INSIDE, 7))
-        graph.add_edge("unsited_writer", EdgeType.WRITES, "/unsited")
-        server = _FakeServer(graph)
-
-        at_test = _unguarded(handle_coverage_gaps(server, {"testFile": GAPS_TEST}))
-        whole = _unguarded(handle_coverage_gaps(server, {}))
-
-        assert at_test["unsited"]["isWritten"] is False
-        assert whole["unsited"]["isWritten"] is True
-
-    def test_an_orphan_is_judged_against_every_action_in_the_graph(self):
+    def test_an_orphan_is_judged_against_every_action_the_model_declares(self):
         """A held requirement on an action declared outside the scope is no orphan."""
         graph = _build_scoped_gaps_graph()
         # add_requirement, not add_file_requirements, which would first remove
@@ -1138,14 +1087,14 @@ class TestHandleCoverageGaps:
                 kind="require",
                 formula_text="act_out_ok",
                 line=9,
-                col=0,
+                start_col=0,
                 file=GAPS_INSIDE,
                 monitor_action="act_out",
                 mixin_kind="before",
             )
         )
 
-        result = handle_coverage_gaps(_FakeServer(graph), {"testFile": GAPS_TEST})
+        result = handle_coverage_gaps(GraphServer(graph), {"testFile": GAPS_TEST})
 
         # act_out is declared only in gaps_outside.ivy; missing_in nowhere.
         assert _orphan_ids(result) == {f"{GAPS_INSIDE}:7"}
@@ -1155,7 +1104,7 @@ class TestHandleCoverageGaps:
         # The test file itself declares nothing, while the graph holds
         # requirements and state variables.
         result = handle_coverage_gaps(
-            _FakeServer(_build_scoped_gaps_graph()),
+            GraphServer(_build_scoped_gaps_graph()),
             {},
             read=_read_holding(GAPS_TEST, read_as="file"),
         )
@@ -1163,71 +1112,35 @@ class TestHandleCoverageGaps:
         assert result["summary"]["totalStateVars"] == 0
         assert not any("no state variables" in w for w in result.get("warnings", []))
 
+    @pytest.mark.parametrize("own_file", [GAPS_INSIDE, GAPS_OUTSIDE])
+    def test_instance_expansions_stand_after_the_models_own_variables(self, own_file):
+        """They are marked, named in full and counted apart, in every view."""
+        graph = ScopedRequirementModel()
+        for name in ("a.cnt", "z.cnt"):
+            graph.add_state_var(
+                replace(
+                    _state_var(name, GAPS_INSIDE, 1),
+                    name="cnt",
+                    qualified_name=name,
+                    expansion=True,
+                )
+            )
+        graph.add_state_var(_state_var("own", own_file, 9))
 
-# ---------------------------------------------------------------------------
-# Helpers for action dependency graph tests
-# ---------------------------------------------------------------------------
+        result = handle_coverage_gaps(GraphServer(graph), {})
 
+        assert [
+            (v["qualifiedName"], v["expansion"]) for v in result["unguardedStateVars"]
+        ] == [("m.own", False), ("a.cnt", True), ("z.cnt", True)]
+        assert result["summary"]["unguardedCount"] == 3
+        assert result["summary"]["unguardedExpansionCount"] == 2
 
-def _build_graph_with_shared_state() -> ScopedRequirementModel:
-    """Build a graph where two actions share a state variable."""
-    graph = ScopedRequirementModel()
-    # Requirements FIRST (add_file_requirements calls remove_file internally)
-    r1 = RequirementNode(
-        id="/test/quic.ivy:15",
-        kind="ensure",
-        formula_text="conn_state(C) = sending",
-        line=15,
-        col=0,
-        file="/test/quic.ivy",
-        monitor_action="send_pkt",
-        mixin_kind="after",
-    )
-    r2 = RequirementNode(
-        id="/test/quic.ivy:25",
-        kind="require",
-        formula_text="conn_state(C) = open",
-        line=25,
-        col=0,
-        file="/test/quic.ivy",
-        monitor_action="recv_pkt",
-        mixin_kind="before",
-    )
-    graph.add_file_requirements("/test/quic.ivy", [r1, r2])
-    graph.add_action(
-        ActionNode(
-            id="/send_pkt",
-            name="send_pkt",
-            qualified_name="quic.send_pkt",
-            file="/test/quic.ivy",
-            line=10,
-            protocol="",
-        )
-    )
-    graph.add_action(
-        ActionNode(
-            id="/recv_pkt",
-            name="recv_pkt",
-            qualified_name="quic.recv_pkt",
-            file="/test/quic.ivy",
-            line=20,
-            protocol="",
-        )
-    )
-    graph.add_state_var(
-        StateVarNode(
-            id="/conn_state",
-            name="conn_state",
-            qualified_name="quic.conn_state",
-            file="/test/quic.ivy",
-            line=3,
-            is_relation=False,
-            protocol="",
-        )
-    )
-    graph.add_edge(r1.id, EdgeType.WRITES, "/conn_state")
-    graph.add_edge(r2.id, EdgeType.READS, "/conn_state")
-    return graph
+        # A filter that keeps one file's entries counts those alone.
+        kept = handle_coverage_gaps(
+            GraphServer(graph), {"protocolFilter": "gaps_outside"}
+        )["summary"]
+        assert kept["unguardedExpansionCount"] == 0
+        assert kept["unguardedCount"] == (own_file == GAPS_OUTSIDE)
 
 
 # ---------------------------------------------------------------------------
@@ -1237,23 +1150,23 @@ def _build_graph_with_shared_state() -> ScopedRequirementModel:
 
 class TestHandleActionDependencyGraph:
     def test_returns_empty_when_no_graph(self):
-        server = _FakeServer(None)
+        server = GraphServer(None)
         result = handle_action_dependency_graph(server, {})
         assert result["nodes"] == []
         assert result["edges"] == []
 
     def test_returns_action_nodes(self):
-        graph = _build_graph_with_shared_state()
-        server = _FakeServer(graph)
+        graph = shared_state_graph()
+        server = GraphServer(graph)
         result = handle_action_dependency_graph(server, {})
         node_ids = {n["id"] for n in result["nodes"]}
         assert "/send_pkt" in node_ids
         assert "/recv_pkt" in node_ids
 
     def test_action_node_has_expected_fields(self):
-        """Each action node should have id, label, type, file, line, requirementCount."""
-        graph = _build_graph_with_shared_state()
-        server = _FakeServer(graph)
+        """Each action node has id, label, type, file, line and requirementCount."""
+        graph = shared_state_graph()
+        server = GraphServer(graph)
         result = handle_action_dependency_graph(server, {})
         action_nodes = [n for n in result["nodes"] if n["type"] == "action"]
         assert len(action_nodes) >= 2
@@ -1267,9 +1180,9 @@ class TestHandleActionDependencyGraph:
             assert "requirementCount" in node
 
     def test_shared_state_creates_edge(self):
-        """send_pkt WRITES conn_state, recv_pkt READS conn_state -> edge from send_pkt to recv_pkt."""
-        graph = _build_graph_with_shared_state()
-        server = _FakeServer(graph)
+        """send_pkt writes conn_state, recv_pkt reads it: edge from writer to reader."""
+        graph = shared_state_graph()
+        server = GraphServer(graph)
         result = handle_action_dependency_graph(server, {})
         edges = result["edges"]
         assert len(edges) >= 1
@@ -1279,8 +1192,8 @@ class TestHandleActionDependencyGraph:
 
     def test_edge_has_label_and_type(self):
         """Edges via shared state should carry label (var name) and type."""
-        graph = _build_graph_with_shared_state()
-        server = _FakeServer(graph)
+        graph = shared_state_graph()
+        server = GraphServer(graph)
         result = handle_action_dependency_graph(server, {})
         edges = result["edges"]
         assert len(edges) >= 1
@@ -1298,7 +1211,7 @@ class TestHandleActionDependencyGraph:
             kind="ensure",
             formula_text="var_x := 1",
             line=12,
-            col=0,
+            start_col=0,
             file="/test/quic.ivy",
             monitor_action="act_a",
             mixin_kind="after",
@@ -1308,7 +1221,7 @@ class TestHandleActionDependencyGraph:
             kind="require",
             formula_text="var_x > 0",
             line=13,
-            col=0,
+            start_col=0,
             file="/test/quic.ivy",
             monitor_action="act_a",
             mixin_kind="before",
@@ -1335,24 +1248,24 @@ class TestHandleActionDependencyGraph:
                 protocol="",
             )
         )
-        graph.add_edge(r1.id, EdgeType.WRITES, "/var_x")
+        graph.add_edge("/act_a", EdgeType.WRITES, "/var_x")
         graph.add_edge(r2.id, EdgeType.READS, "/var_x")
-        server = _FakeServer(graph)
+        server = GraphServer(graph)
         result = handle_action_dependency_graph(server, {})
         for edge in result["edges"]:
             assert edge["source"] != edge["target"], "Self-edges should not exist"
 
     def test_includes_state_var_nodes_when_requested(self):
-        graph = _build_graph_with_shared_state()
-        server = _FakeServer(graph)
+        graph = shared_state_graph()
+        server = GraphServer(graph)
         result = handle_action_dependency_graph(server, {"includeStateVars": True})
         types = {n["type"] for n in result["nodes"]}
         assert "stateVar" in types
 
     def test_state_var_nodes_have_expected_fields(self):
         """State var nodes include id, label, type, file, line."""
-        graph = _build_graph_with_shared_state()
-        server = _FakeServer(graph)
+        graph = shared_state_graph()
+        server = GraphServer(graph)
         result = handle_action_dependency_graph(server, {"includeStateVars": True})
         sv_nodes = [n for n in result["nodes"] if n["type"] == "stateVar"]
         assert len(sv_nodes) >= 1
@@ -1365,23 +1278,23 @@ class TestHandleActionDependencyGraph:
 
     def test_state_var_edges_when_included(self):
         """When includeStateVars is True, edges include writes and reads types."""
-        graph = _build_graph_with_shared_state()
-        server = _FakeServer(graph)
+        graph = shared_state_graph()
+        server = GraphServer(graph)
         result = handle_action_dependency_graph(server, {"includeStateVars": True})
         edge_types = {e["type"] for e in result["edges"]}
         assert "writes" in edge_types
         assert "reads" in edge_types
 
     def test_does_not_include_state_var_nodes_by_default(self):
-        graph = _build_graph_with_shared_state()
-        server = _FakeServer(graph)
+        graph = shared_state_graph()
+        server = GraphServer(graph)
         result = handle_action_dependency_graph(server, {})
         types = {n["type"] for n in result["nodes"]}
         assert "stateVar" not in types
 
     def test_scope_info_present(self):
-        graph = _build_graph_with_shared_state()
-        server = _FakeServer(graph)
+        graph = shared_state_graph()
+        server = GraphServer(graph)
         result = handle_action_dependency_graph(server, {})
         assert "scopeInfo" in result
         assert "testFile" in result["scopeInfo"]
@@ -1389,8 +1302,8 @@ class TestHandleActionDependencyGraph:
 
     def test_requirement_count_on_action_nodes(self):
         """RequirementCount reflects the number of requirements for each action."""
-        graph = _build_graph_with_shared_state()
-        server = _FakeServer(graph)
+        graph = shared_state_graph()
+        server = GraphServer(graph)
         result = handle_action_dependency_graph(server, {})
         send_node = next(n for n in result["nodes"] if n["id"] == "/send_pkt")
         recv_node = next(n for n in result["nodes"] if n["id"] == "/recv_pkt")
@@ -1400,129 +1313,29 @@ class TestHandleActionDependencyGraph:
 
 
 # ---------------------------------------------------------------------------
-# Helpers for state machine view tests
-# ---------------------------------------------------------------------------
-
-
-def _build_graph_for_state_machine() -> ScopedRequirementModel:
-    """Build a graph suitable for state machine view testing.
-
-    Contains:
-    - Two actions: send_pkt (writes conn_state), recv_pkt (reads conn_state)
-    - One state var: conn_state
-    - A require guard on recv_pkt (conn_state = open)
-    - An assume guard on recv_pkt (conn_state ~= closed)
-    - A property (invariant) that reads conn_state
-    """
-    graph = ScopedRequirementModel()
-
-    # Requirements FIRST (add_file_requirements calls remove_file internally)
-    r1 = RequirementNode(
-        id="/test/quic.ivy:15",
-        kind="ensure",
-        formula_text="conn_state(C) := sending",
-        line=15,
-        col=0,
-        file="/test/quic.ivy",
-        monitor_action="send_pkt",
-        mixin_kind="after",
-    )
-    r2 = RequirementNode(
-        id="/test/quic.ivy:25",
-        kind="require",
-        formula_text="conn_state(C) = open",
-        line=25,
-        col=0,
-        file="/test/quic.ivy",
-        monitor_action="recv_pkt",
-        mixin_kind="before",
-    )
-    r3 = RequirementNode(
-        id="/test/quic.ivy:26",
-        kind="assume",
-        formula_text="conn_state(C) ~= closed",
-        line=26,
-        col=0,
-        file="/test/quic.ivy",
-        monitor_action="recv_pkt",
-        mixin_kind="before",
-    )
-    graph.add_file_requirements("/test/quic.ivy", [r1, r2, r3])
-
-    graph.add_action(
-        ActionNode(
-            id="/send_pkt",
-            name="send_pkt",
-            qualified_name="quic.send_pkt",
-            file="/test/quic.ivy",
-            line=10,
-            protocol="",
-        )
-    )
-    graph.add_action(
-        ActionNode(
-            id="/recv_pkt",
-            name="recv_pkt",
-            qualified_name="quic.recv_pkt",
-            file="/test/quic.ivy",
-            line=20,
-            protocol="",
-        )
-    )
-    graph.add_state_var(
-        StateVarNode(
-            id="/conn_state",
-            name="conn_state",
-            qualified_name="quic.conn_state",
-            file="/test/quic.ivy",
-            line=3,
-            is_relation=False,
-            protocol="",
-        )
-    )
-    graph.add_edge(r1.id, EdgeType.WRITES, "/conn_state")
-    graph.add_edge(r2.id, EdgeType.READS, "/conn_state")
-    graph.add_edge(r3.id, EdgeType.READS, "/conn_state")
-
-    # Property (invariant) that reads conn_state
-    prop = PropertyNode(
-        id="/test/quic.ivy:50",
-        kind="invariant",
-        name="conn_valid",
-        formula_text="forall C. conn_state(C) ~= invalid",
-        file="/test/quic.ivy",
-        line=50,
-    )
-    graph.add_property(prop)
-    graph.add_edge(prop.id, EdgeType.READS, "/conn_state")
-
-    return graph
-
-
-# ---------------------------------------------------------------------------
 # handle_state_machine_view
 # ---------------------------------------------------------------------------
 
 
 class TestHandleStateMachineView:
     def test_returns_empty_when_no_graph(self):
-        server = _FakeServer(None)
+        server = GraphServer(None)
         result = handle_state_machine_view(server, {})
         assert result["nodes"] == []
         assert result["transitions"] == []
         assert "scopeInfo" in result
 
     def test_state_vars_become_nodes(self):
-        graph = _build_graph_for_state_machine()
-        server = _FakeServer(graph)
+        graph = state_machine_graph()
+        server = GraphServer(graph)
         result = handle_state_machine_view(server, {})
         state_nodes = [n for n in result["nodes"] if n["type"] == "state"]
         node_ids = {n["id"] for n in state_nodes}
         assert "/conn_state" in node_ids
 
     def test_state_node_has_expected_fields(self):
-        graph = _build_graph_for_state_machine()
-        server = _FakeServer(graph)
+        graph = state_machine_graph()
+        server = GraphServer(graph)
         result = handle_state_machine_view(server, {})
         state_nodes = [n for n in result["nodes"] if n["type"] == "state"]
         assert len(state_nodes) >= 1
@@ -1535,8 +1348,8 @@ class TestHandleStateMachineView:
 
     def test_invariant_nodes_from_properties(self):
         """Properties that read active state vars appear as invariant nodes."""
-        graph = _build_graph_for_state_machine()
-        server = _FakeServer(graph)
+        graph = state_machine_graph()
+        server = GraphServer(graph)
         result = handle_state_machine_view(server, {})
         inv_nodes = [n for n in result["nodes"] if n["type"] == "invariant"]
         assert len(inv_nodes) >= 1
@@ -1547,8 +1360,8 @@ class TestHandleStateMachineView:
 
     def test_actions_become_transitions(self):
         """Actions that read/write state vars become transitions."""
-        graph = _build_graph_for_state_machine()
-        server = _FakeServer(graph)
+        graph = state_machine_graph()
+        server = GraphServer(graph)
         result = handle_state_machine_view(server, {})
         transitions = result["transitions"]
         action_names = {t["action"] for t in transitions}
@@ -1556,8 +1369,8 @@ class TestHandleStateMachineView:
         assert "send_pkt" in action_names or "recv_pkt" in action_names
 
     def test_transition_has_expected_fields(self):
-        graph = _build_graph_for_state_machine()
-        server = _FakeServer(graph)
+        graph = state_machine_graph()
+        server = GraphServer(graph)
         result = handle_state_machine_view(server, {})
         assert len(result["transitions"]) >= 1
         t = result["transitions"][0]
@@ -1568,8 +1381,8 @@ class TestHandleStateMachineView:
 
     def test_guards_from_require_assume(self):
         """recv_pkt has require and assume guards on conn_state."""
-        graph = _build_graph_for_state_machine()
-        server = _FakeServer(graph)
+        graph = state_machine_graph()
+        server = GraphServer(graph)
         result = handle_state_machine_view(server, {})
         recv_transitions = [
             t for t in result["transitions"] if t["action"] == "recv_pkt"
@@ -1584,8 +1397,8 @@ class TestHandleStateMachineView:
 
     def test_send_pkt_has_no_guards(self):
         """send_pkt has only an ensure (not require/assume), so no guards."""
-        graph = _build_graph_for_state_machine()
-        server = _FakeServer(graph)
+        graph = state_machine_graph()
+        server = GraphServer(graph)
         result = handle_state_machine_view(server, {})
         send_transitions = [
             t for t in result["transitions"] if t["action"] == "send_pkt"
@@ -1595,7 +1408,7 @@ class TestHandleStateMachineView:
 
     def test_state_var_filter(self):
         """When stateVarFilter is set, only matching state vars appear."""
-        graph = _build_graph_for_state_machine()
+        graph = state_machine_graph()
         # Add a second state var that is also active
         graph.add_state_var(
             StateVarNode(
@@ -1613,7 +1426,7 @@ class TestHandleStateMachineView:
             kind="ensure",
             formula_text="pkt_num(C) := pkt_num(C) + 1",
             line=30,
-            col=0,
+            start_col=0,
             file="/test/quic.ivy",
             monitor_action="send_pkt",
             mixin_kind="after",
@@ -1624,18 +1437,23 @@ class TestHandleStateMachineView:
         graph.add_edge(
             r_extra.id, EdgeType.CONSTRAINS, node_id("", r_extra.monitor_action)
         )
-        graph.add_edge(r_extra.id, EdgeType.WRITES, "/pkt_num")
+        graph.add_edge("/send_pkt", EdgeType.WRITES, "/pkt_num")
 
-        server = _FakeServer(graph)
+        server = GraphServer(graph)
         result = handle_state_machine_view(server, {"stateVarFilter": "conn_state"})
         state_nodes = [n for n in result["nodes"] if n["type"] == "state"]
         state_names = {n["label"] for n in state_nodes}
         assert "conn_state" in state_names
         assert "pkt_num" not in state_names
+        # ``send_pkt`` writes both, and no move leads to the one left out.
+        moves = result["transitions"]
+        assert {t["action"] for t in moves} >= {"send_pkt"}
+        ends = {t[end] for t in moves for end in ("source", "target")}
+        assert ends == {n["id"] for n in state_nodes}
 
     def test_inactive_state_vars_excluded(self):
         """State vars not involved in any action monitor are excluded."""
-        graph = _build_graph_for_state_machine()
+        graph = state_machine_graph()
         # Add a state var with no edges
         graph.add_state_var(
             StateVarNode(
@@ -1648,14 +1466,14 @@ class TestHandleStateMachineView:
                 protocol="",
             )
         )
-        server = _FakeServer(graph)
+        server = GraphServer(graph)
         result = handle_state_machine_view(server, {})
         node_ids = {n["id"] for n in result["nodes"]}
         assert "/orphan_var" not in node_ids
 
     def test_scope_info_present(self):
-        graph = _build_graph_for_state_machine()
-        server = _FakeServer(graph)
+        graph = state_machine_graph()
+        server = GraphServer(graph)
         result = handle_state_machine_view(server, {})
         assert "scopeInfo" in result
         assert "testFile" in result["scopeInfo"]
@@ -1669,13 +1487,13 @@ class TestHandleStateMachineView:
 
 class TestHandleLayeredOverview:
     def test_returns_empty_when_no_graph(self):
-        server = _FakeServer(None)
+        server = GraphServer(None)
         result = handle_layered_overview(server, {})
         assert result["layers"] == []
 
     def test_groups_by_file(self):
-        graph = _build_graph()
-        server = _FakeServer(graph)
+        graph = two_action_graph()
+        server = GraphServer(graph)
         result = handle_layered_overview(server, {})
         assert len(result["layers"]) >= 1
         layer = result["layers"][0]
@@ -1685,10 +1503,54 @@ class TestHandleLayeredOverview:
         assert isinstance(layer["requirements"], int)
 
     def test_groups_by_module(self):
-        graph = _build_graph()
-        server = _FakeServer(graph)
+        graph = two_action_graph()
+        server = GraphServer(graph)
         result = handle_layered_overview(server, {"groupBy": "module"})
         assert len(result["layers"]) >= 1
+
+    @pytest.mark.parametrize("group_by", ["file", "module"])
+    @pytest.mark.parametrize("scoped_by", ["protocol", "test", "active_test"])
+    def test_a_scoped_view_lists_the_state_variables_of_its_files_alone(
+        self, scoped_by, group_by
+    ):
+        """As it lists the actions; a variable with no file is in no scope."""
+        graph = _two_protocols_with_state_variables()
+        params = {
+            "protocol": {"protocolFilter": "protocol-testing/quic/"},
+            "test": {"testFile": QUIC_FRAME},
+            "active_test": {},
+        }[scoped_by]
+        if scoped_by != "protocol":
+            graph.register_test_scope(
+                TestScope(
+                    test_file=QUIC_FRAME,
+                    include_closure=frozenset({QUIC_FRAME}),
+                    exported_actions=frozenset(),
+                    imported_actions=frozenset(),
+                    tester_role="unknown",
+                    kind="entry_point",
+                )
+            )
+        if scoped_by == "active_test":
+            graph.set_active_test(QUIC_FRAME)
+
+        result = handle_layered_overview(
+            GraphServer(graph), {**params, "groupBy": group_by}
+        )
+
+        assert [
+            (layer[group_by], layer["actions"], layer["stateVars"])
+            for layer in result["layers"]
+        ] == [(QUIC_FRAME if group_by == "file" else "quic", ["ack"], ["window"])]
+
+    def test_the_whole_view_lists_every_state_variable(self):
+        graph = _two_protocols_with_state_variables()
+        result = handle_layered_overview(GraphServer(graph), {})
+        assert sorted(v for la in result["layers"] for v in la["stateVars"]) == [
+            "ghost",
+            "stage",
+            "window",
+        ]
 
 
 # ---------------------------------------------------------------------------
@@ -1698,15 +1560,15 @@ class TestHandleLayeredOverview:
 
 class TestHandleSmartSuggestions:
     def test_returns_empty_when_no_graph(self):
-        server = _FakeServer(None)
+        server = GraphServer(None)
         result = handle_smart_suggestions(
             server, {"filePath": "/test/q.ivy", "line": 5}
         )
         assert result["suggestions"] == []
 
     def test_returns_suggestions_for_monitor_context(self):
-        graph = _build_graph()
-        server = _FakeServer(graph)
+        graph = two_action_graph()
+        server = GraphServer(graph)
         result = handle_smart_suggestions(
             server,
             {
@@ -1720,9 +1582,9 @@ class TestHandleSmartSuggestions:
 
     def test_workspace_level_returns_uncovered_actions(self):
         """Without actionName, should report actions with no requirements."""
-        graph = _build_graph()
-        server = _FakeServer(graph)
-        # recv_pkt has no CONSTRAINS edges in _build_graph
+        graph = two_action_graph()
+        server = GraphServer(graph)
+        # recv_pkt has no CONSTRAINS edges in two_action_graph
         result = handle_smart_suggestions(server, {})
         assert isinstance(result["suggestions"], list)
         uncovered = [
@@ -1756,22 +1618,22 @@ class TestHandleSmartSuggestions:
                 protocol="",
             )
         )
-        server = _FakeServer(graph)
+        server = GraphServer(graph)
         result = handle_smart_suggestions(server, {})
         unguarded = [s for s in result["suggestions"] if s["type"] == "unguarded_state"]
         assert any(s["name"] == "orphan_var" for s in unguarded)
 
     def test_pattern_hint_for_frame_file(self):
         """Pattern hints are added for frame/message files."""
-        graph = _build_graph()
-        server = _FakeServer(graph)
+        graph = two_action_graph()
+        server = GraphServer(graph)
         result = handle_smart_suggestions(server, {"filePath": "/test/quic_frame.ivy"})
         hints = [s for s in result["suggestions"] if s["type"] == "pattern_hint"]
         assert len(hints) >= 1
         assert "variant" in hints[0]["message"].lower()
 
     def test_the_pattern_hint_names_the_scaffold_call(self):
-        server = _FakeServer(_build_graph())
+        server = GraphServer(two_action_graph())
         result = handle_smart_suggestions(server, {"filePath": "/test/quic_frame.ivy"})
         hints = [
             s["message"] for s in result["suggestions"] if s["type"] == "pattern_hint"
@@ -1780,11 +1642,12 @@ class TestHandleSmartSuggestions:
             "This looks like a variant/message definition file. Scaffold its monitors "
             "and serdes with "
             'ivy_patterns(mode="scaffold", protocol="<protocol>", pattern="monitors") '
-            'and ivy_patterns(mode="scaffold", protocol="<protocol>", pattern="serdes").'
+            'and ivy_patterns(mode="scaffold", protocol="<protocol>", '
+            'pattern="serdes").'
         ]
 
     def test_a_same_named_file_in_another_directory_brings_no_suggestion(self):
-        server = _FakeServer(_same_named_files_graph())
+        server = GraphServer(_same_named_files_graph())
         result = handle_smart_suggestions(server, {"filePath": QUIC_FRAME})
         assert [s for s in result["suggestions"] if s["type"] != "pattern_hint"] == []
 
@@ -1810,14 +1673,14 @@ class TestHandleSmartSuggestions:
                 protocol="",
             )
         )
-        result = handle_smart_suggestions(_FakeServer(graph), {"filePath": conn})
+        result = handle_smart_suggestions(GraphServer(graph), {"filePath": conn})
         assert [(s["type"], s["name"], s["file"]) for s in result["suggestions"]] == [
             ("uncovered_action", "x", conn)
         ]
 
     def test_a_file_named_through_a_symlinked_directory_still_matches(self, tmp_path):
         graph, real_file = _graph_reached_through_a_link(tmp_path)
-        result = handle_smart_suggestions(_FakeServer(graph), {"filePath": real_file})
+        result = handle_smart_suggestions(GraphServer(graph), {"filePath": real_file})
         assert [
             s["name"] for s in result["suggestions"] if s["type"] != "pattern_hint"
         ] == ["frame_ack"]
@@ -1842,7 +1705,7 @@ def _graph_of_every_suggestion_type() -> ScopedRequirementModel:
             kind="require",
             formula_text="sent(C)",
             line=12,
-            col=0,
+            start_col=0,
             file=SUGGESTED_FRAME,
             monitor_action="send_pkt",
             mixin_kind="before",
@@ -1852,7 +1715,7 @@ def _graph_of_every_suggestion_type() -> ScopedRequirementModel:
             kind="require",
             formula_text="sent(C) & acked(C)",
             line=30,
-            col=0,
+            start_col=0,
             file=SUGGESTED_FRAME,
             monitor_action="ack_pkt",
             mixin_kind="before",
@@ -1885,7 +1748,7 @@ def _graph_of_every_suggestion_type() -> ScopedRequirementModel:
     graph.add_edge(reqs[0].id, EdgeType.READS, "/sent")
     graph.add_edge(reqs[1].id, EdgeType.READS, "/sent")
     graph.add_edge(reqs[1].id, EdgeType.READS, "/acked")
-    graph.add_edge(f"{SUGGESTED_FRAME}:14:write:count", EdgeType.WRITES, "/count")
+    graph.add_edge("/send_pkt", EdgeType.WRITES, "/count")
     return graph
 
 
@@ -1910,7 +1773,7 @@ class TestSmartSuggestionLines:
     """The Language Server request's suggestions carry their node's 0-based line."""
 
     def test_a_files_graph_items_carry_their_lines_and_a_pattern_hint_none(self):
-        server = _FakeServer(_graph_of_every_suggestion_type())
+        server = GraphServer(_graph_of_every_suggestion_type())
         result = handle_smart_suggestions(server, {"filePath": SUGGESTED_FRAME})
 
         located = {
@@ -1927,7 +1790,7 @@ class TestSmartSuggestionLines:
         assert "line" not in hints[0]
 
     def test_an_actions_state_var_and_missing_guard_carry_their_lines(self):
-        server = _FakeServer(_graph_of_every_suggestion_type())
+        server = GraphServer(_graph_of_every_suggestion_type())
         result = handle_smart_suggestions(
             server, {"filePath": SUGGESTED_FRAME, "actionName": "send_pkt"}
         )
@@ -1947,7 +1810,7 @@ class TestSmartSuggestionLines:
         self, cursor, expected
     ):
         # Line 0 is the file's first line, for the cursor and for an item alike.
-        server = _FakeServer(_uncovered_graph((20, 8, 0)))
+        server = GraphServer(_uncovered_graph((20, 8, 0)))
         result = handle_smart_suggestions(
             server, {"filePath": SUGGESTED_FRAME, "line": cursor}
         )
@@ -1957,7 +1820,7 @@ class TestSmartSuggestionLines:
         ] == expected
 
     def test_with_no_line_the_suggestions_keep_their_order(self):
-        server = _FakeServer(_uncovered_graph((20, 8, 0)))
+        server = GraphServer(_uncovered_graph((20, 8, 0)))
         result = handle_smart_suggestions(server, {"filePath": SUGGESTED_FRAME})
 
         assert [
@@ -1975,7 +1838,7 @@ class _FakeFeatureServer:
 
     def __init__(self):
         self._handlers = {}
-        self.indexer = type("I", (), {"requirement_graph": _build_graph()})()
+        self.indexer = type("I", (), {"requirement_graph": two_action_graph()})()
         self.initializing = False
 
     def feature(self, method_name):
@@ -2074,8 +1937,8 @@ class TestNumericParamValidation:
         Every node has degree 2, so the kept node is the lowest id, conn_state;
         every edge names a cut node, so none is kept (engine-landing 60 Q1).
         """
-        graph = _build_graph_with_shared_state()
-        server = _FakeServer(graph)
+        graph = shared_state_graph()
+        server = GraphServer(graph)
         baseline = handle_action_dependency_graph(server, {"includeStateVars": True})
         assert len(baseline["nodes"]) > 1, "Test graph needs >1 nodes"
         assert len(baseline["edges"]) > 1, "Test graph needs >1 edges"
@@ -2092,8 +1955,8 @@ class TestNumericParamValidation:
 
     def test_max_items_string_truncates_transitions(self):
         """MaxItems as '1' (string) should truncate to exactly 1 transition."""
-        graph = _build_graph_for_state_machine()
-        server = _FakeServer(graph)
+        graph = state_machine_graph()
+        server = GraphServer(graph)
         # First verify >1 transitions with default
         baseline = handle_state_machine_view(server, {})
         baseline_count = len(baseline["transitions"])
@@ -2107,8 +1970,8 @@ class TestNumericParamValidation:
 
     def test_max_items_invalid_string_uses_default_for_dependencies(self):
         """Non-numeric maxItems falls back to no maxItems: nodes and edges whole."""
-        graph = _build_graph_with_shared_state()
-        server = _FakeServer(graph)
+        graph = shared_state_graph()
+        server = GraphServer(graph)
         baseline = handle_action_dependency_graph(server, {"includeStateVars": True})
         result = handle_action_dependency_graph(
             server, {"includeStateVars": True, "maxItems": "not-a-number"}
@@ -2119,8 +1982,8 @@ class TestNumericParamValidation:
 
     def test_max_items_invalid_string_uses_default_for_state_machine(self):
         """Non-numeric maxItems falls back to no maxItems: every list whole."""
-        graph = _build_graph_for_state_machine()
-        server = _FakeServer(graph)
+        graph = state_machine_graph()
+        server = GraphServer(graph)
         baseline = handle_state_machine_view(server, {})
         result = handle_state_machine_view(server, {"maxItems": "not-a-number"})
         assert result["nodes"] == baseline["nodes"]

@@ -1,20 +1,20 @@
 """Search is a case-insensitive substring match, as in the source design."""
 
-import sys
-from pathlib import Path
-from unittest.mock import MagicMock
-
 import pytest
 
-IVY_ROOT = Path(__file__).resolve().parent.parent
-if str(IVY_ROOT) not in sys.path:
-    sys.path.insert(0, str(IVY_ROOT))
-
-from ivy_lsp.core.analysis.requirement_graph import RequirementGraph, RequirementNode
-from ivy_lsp.core.semantic.nodes import RfcRequirement
+from ivy_lsp.core.analysis.requirement_graph import RequirementGraph
 from ivy_lsp.mcp.context import ToolContext
 from ivy_lsp.mcp.server import create_mcp_app
-from ivy_lsp.mcp.tools.search import build_corpus, lexical_search, register_search_tools
+from ivy_lsp.mcp.tools.search import build_corpus, lexical_search
+from tests.helpers.search_tool import (
+    BGP_FILE,
+    ROOT,
+    SearchContext,
+    graph_without_manifests,
+    predicate,
+    registered_search,
+    two_protocol_graph,
+)
 
 RECORDS = [
     {
@@ -54,44 +54,6 @@ def test_an_empty_query_returns_nothing():
 # Corpus construction: the join that gives each predicate a description
 # ---------------------------------------------------------------------------
 
-ROOT = "/w"
-BGP_FILE = "/w/protocol-testing/bgp/bgp_stack/bgp_connection.ivy"
-QUIC_FILE = "/w/protocol-testing/quic/quic_stack/quic_frame.ivy"
-
-
-def _node(file, line, formula, tags, kind="require"):
-    return RequirementNode(
-        id=f"{file}:{line}",
-        kind=kind,
-        formula_text=formula,
-        line=line,
-        col=0,
-        file=file,
-        monitor_action="open_msg",
-        mixin_kind="before",
-        bracket_tags=list(tags),
-        extraction_tier="ast",
-    )
-
-
-def _graph():
-    """A two-protocol graph with one tagged and one untagged predicate."""
-    graph = RequirementGraph()
-    graph.add_rfc_requirement(
-        RfcRequirement(
-            id="rfc4271:4.2.2",
-            rfc="RFC4271",
-            section="4.2.2",
-            text="Hold Time MUST be zero or at least three seconds.",
-            level="MUST",
-        )
-    )
-    graph.add_requirement(_node(BGP_FILE, 12, "h = 0 | h >= 3", ["rfc4271:4.2.2"]))
-    graph.add_requirement(_node(BGP_FILE, 20, "marker = all_ones", []))
-    graph.add_requirement(_node(QUIC_FILE, 5, "pkt.len > 0", []))
-    graph.wire_coverage_edges()
-    return graph
-
 
 @pytest.mark.unit
 def test_the_corpus_joins_each_predicate_to_its_rfc_description():
@@ -101,7 +63,7 @@ def test_the_corpus_joins_each_predicate_to_its_rfc_description():
     every record would still carry a formula and the four brief tests above
     would stay green, because they never build a corpus.
     """
-    records = {r["id"]: r for r in build_corpus(_graph(), ROOT)}
+    records = {r["id"]: r for r in build_corpus(two_protocol_graph(), ROOT)}
 
     tagged = records["protocol-testing/bgp/bgp_stack/bgp_connection.ivy:13"]
     assert tagged["description"] == "Hold Time MUST be zero or at least three seconds."
@@ -121,7 +83,7 @@ def test_a_record_shows_its_line_one_based_in_both_line_and_id():
     line as ``line``; the graph node's own id is a key and is not touched.
     """
     graph = RequirementGraph()
-    graph.add_requirement(_node(BGP_FILE, 12, "h = 0 | h >= 3", []))
+    graph.add_requirement(predicate(BGP_FILE, 12, "h = 0 | h >= 3", []))
 
     (record,) = build_corpus(graph, ROOT)
 
@@ -142,7 +104,9 @@ def test_the_bare_protocol_layout_is_scoped_too():
     error to say so.
     """
     graph = RequirementGraph()
-    graph.add_requirement(_node("/w/bgp/bgp_stack/bgp_connection.ivy", 7, "h >= 3", []))
+    graph.add_requirement(
+        predicate("/w/bgp/bgp_stack/bgp_connection.ivy", 7, "h >= 3", [])
+    )
 
     records = build_corpus(graph, ROOT)
 
@@ -158,7 +122,7 @@ def test_record_ids_are_workspace_relative():
     the user's own name, or for "Documents", with every record in the
     corpus.
     """
-    records = build_corpus(_graph(), ROOT)
+    records = build_corpus(two_protocol_graph(), ROOT)
 
     assert all(not r["id"].startswith("/") for r in records)
     assert lexical_search(records, "/w") == []
@@ -168,47 +132,6 @@ def test_record_ids_are_workspace_relative():
 # ---------------------------------------------------------------------------
 # The tool: scoping, and "found nothing" vs "could not look"
 # ---------------------------------------------------------------------------
-
-
-class _StubCtx:
-    """Minimal ToolContext stand-in exposing only what ivy_search reads."""
-
-    def __init__(self, graph, root=ROOT, status=None):
-        self._graph = graph
-        self.root = root
-        self._status = status if status is not None else {"state": "ready"}
-
-    async def get_req_graph_or_none(self, timeout: float = 0.0):
-        return self._graph
-
-    def get_req_graph_status(self):
-        return dict(self._status)
-
-    def get_deep_index_window(self):
-        # The stdio MCP process's answer: it runs no deep index.
-        return None
-
-    def build_context_metadata(self):
-        return {}
-
-
-def _register_and_capture(ctx):
-    """Register the search tool on a mock MCP and return the tool function."""
-    mcp = MagicMock()
-    tool_fn = None
-
-    def capture_tool():
-        def decorator(fn):
-            nonlocal tool_fn
-            tool_fn = fn
-            return fn
-
-        return decorator
-
-    mcp.tool = capture_tool
-    register_search_tools(mcp, ctx)
-    assert tool_fn is not None, "ivy_search tool was not registered"
-    return tool_fn
 
 
 @pytest.mark.mcp
@@ -227,7 +150,7 @@ async def test_an_unreadable_corpus_is_an_error_not_an_empty_result():
     suite's autouse ``IVY_LSP_RAW_JSON=1``.
     """
     failed = {"state": "failed", "error": "Permanent: no ivy", "permanent": True}
-    tool_fn = _register_and_capture(_StubCtx(None, status=failed))
+    tool_fn = registered_search(SearchContext(None, status=failed))
 
     result = await tool_fn(q="hold timer")
 
@@ -239,16 +162,19 @@ async def test_an_unreadable_corpus_is_an_error_not_an_empty_result():
 
 
 @pytest.mark.mcp
-async def test_a_scoped_search_reports_the_corpus_it_actually_searched():
+async def test_a_scoped_search_reports_the_corpus_it_actually_searched(tmp_path):
     """corpus_size separates "no match" from "scoped down to nothing"."""
-    tool_fn = _register_and_capture(_StubCtx(_graph()))
+    (tmp_path / "protocol-testing" / "coap").mkdir(parents=True)
+    graph = two_protocol_graph()
+    tool_fn = registered_search(SearchContext(graph))
+    beside_coap = registered_search(SearchContext(graph, root=str(tmp_path)))
 
     real_miss = await tool_fn(q="zzz", protocol="bgp")
     assert real_miss["count"] == 0
     assert real_miss["corpus_size"] == 2
     assert "note" not in real_miss
 
-    empty_scope = await tool_fn(q="zzz", protocol="coap")
+    empty_scope = await beside_coap(q="zzz", protocol="coap")
     assert empty_scope["count"] == 0
     assert empty_scope["corpus_size"] == 0
     assert "coap" in empty_scope["note"]
@@ -271,8 +197,8 @@ async def test_an_untagged_scope_is_not_blamed_on_missing_manifests():
     protocol that the manifests failed sends them to restart infrastructure
     for nothing.
     """
-    loaded = _register_and_capture(_StubCtx(_graph()))
-    absent = _register_and_capture(_StubCtx(_graph_without_manifests()))
+    loaded = registered_search(SearchContext(two_protocol_graph()))
+    absent = registered_search(SearchContext(graph_without_manifests()))
 
     untagged = await loaded(q="zzz", protocol="quic")
     no_manifests = await absent(q="zzz")
@@ -288,20 +214,6 @@ async def test_an_untagged_scope_is_not_blamed_on_missing_manifests():
     assert "not a broken workspace" not in no_manifests["note"]
 
 
-def _graph_without_manifests():
-    """Tagged predicates, but no RFC requirements ever loaded.
-
-    ``model_builder.py:561-575`` loads manifests in a separate best-effort
-    step and wires COVERS only ``if graph.rfc_requirements``. So this is a
-    real, anticipated state -- not a contrived one.
-    """
-    graph = RequirementGraph()
-    graph.add_requirement(_node(BGP_FILE, 12, "h = 0 | h >= 3", ["rfc4271:4.2.2"]))
-    graph.add_requirement(_node(BGP_FILE, 20, "marker = all_ones", []))
-    graph.wire_coverage_edges()
-    return graph
-
-
 @pytest.mark.mcp
 async def test_a_corpus_with_no_descriptions_says_so_instead_of_reporting_a_miss():
     """A missing manifest empties the load-bearing field and moves nothing else.
@@ -312,7 +224,7 @@ async def test_a_corpus_with_no_descriptions_says_so_instead_of_reporting_a_miss
     would be telling the caller "real miss" for a search whose description
     half was matching against empty strings.
     """
-    tool_fn = _register_and_capture(_StubCtx(_graph_without_manifests()))
+    tool_fn = registered_search(SearchContext(graph_without_manifests()))
 
     blind = await tool_fn(q="Hold Time MUST be zero")
 
@@ -324,7 +236,7 @@ async def test_a_corpus_with_no_descriptions_says_so_instead_of_reporting_a_miss
     # The same query against a corpus whose manifests DID load finds it, and
     # reports no such note -- otherwise the assertions above would pass on a
     # tool that emitted the warning unconditionally.
-    sighted = await _register_and_capture(_StubCtx(_graph()))(
+    sighted = await registered_search(SearchContext(two_protocol_graph()))(
         q="Hold Time MUST be zero"
     )
     assert sighted["described_records"] == 1
@@ -339,7 +251,7 @@ async def test_results_come_back_in_corpus_order():
     A drift to ``sorted(matches, key=score)`` in the handler leaves every
     other test green, because they assert on counts and set membership.
     """
-    tool_fn = _register_and_capture(_StubCtx(_graph()))
+    tool_fn = registered_search(SearchContext(two_protocol_graph()))
 
     result = await tool_fn(q=".ivy")
 
@@ -352,14 +264,41 @@ async def test_results_come_back_in_corpus_order():
 
 @pytest.mark.mcp
 async def test_the_protocol_scope_is_case_insensitive():
-    tool_fn = _register_and_capture(_StubCtx(_graph()))
+    tool_fn = registered_search(SearchContext(two_protocol_graph()))
 
     assert (await tool_fn(q=".ivy", protocol="BGP"))["corpus_size"] == 2
 
 
 @pytest.mark.mcp
+@pytest.mark.parametrize("asked", ["gone", "GONE"])
+async def test_a_search_of_a_folder_that_is_not_searched_says_so(tmp_path, asked):
+    """Zero hits there would read as a fact about the protocol's model."""
+    for name in ("gone", "build", "coap"):
+        (tmp_path / "protocol-testing" / name).mkdir(parents=True)
+    ctx = SearchContext(two_protocol_graph(), root=str(tmp_path))
+    ctx.get_exclude_paths = lambda: ("protocol-testing/gone",)
+    tool_fn = registered_search(ctx)
+
+    excluded = await tool_fn(q="zzz", protocol=asked)
+    assert excluded["corpus_size"] == 0
+    assert excluded["warnings"] == [
+        "protocol-testing/gone/ is not searched: the project excludes "
+        "protocol-testing/gone"
+    ]
+
+    skipped = await tool_fn(q="zzz", protocol="build")
+    assert skipped["warnings"] == [
+        "protocol-testing/build/ is not searched: every search skips a folder "
+        "named build"
+    ]
+
+    assert "warnings" not in await tool_fn(q="zzz", protocol="coap")
+    assert "warnings" not in await tool_fn(q="zzz")
+
+
+@pytest.mark.mcp
 async def test_an_unscoped_search_covers_every_indexed_protocol():
-    tool_fn = _register_and_capture(_StubCtx(_graph()))
+    tool_fn = registered_search(SearchContext(two_protocol_graph()))
 
     result = await tool_fn(q=".ivy")
 
@@ -370,7 +309,7 @@ async def test_an_unscoped_search_covers_every_indexed_protocol():
 @pytest.mark.mcp
 async def test_a_blank_query_is_refused_rather_than_answered_with_zero():
     """A blank query searched nothing; reporting 0 hits would imply it did."""
-    tool_fn = _register_and_capture(_StubCtx(_graph()))
+    tool_fn = registered_search(SearchContext(two_protocol_graph()))
 
     result = await tool_fn(q="   ")
 
@@ -381,7 +320,7 @@ async def test_a_blank_query_is_refused_rather_than_answered_with_zero():
 @pytest.mark.mcp
 async def test_truncation_is_visible_in_the_result():
     """A capped result must not read as the complete set of matches."""
-    tool_fn = _register_and_capture(_StubCtx(_graph()))
+    tool_fn = registered_search(SearchContext(two_protocol_graph()))
 
     result = await tool_fn(q=".ivy", limit=1)
 
@@ -394,7 +333,7 @@ async def test_truncation_is_visible_in_the_result():
 @pytest.mark.mcp
 async def test_a_non_positive_limit_is_refused():
     """limit=0 would return nothing while reporting a healthy corpus."""
-    tool_fn = _register_and_capture(_StubCtx(_graph()))
+    tool_fn = registered_search(SearchContext(two_protocol_graph()))
 
     result = await tool_fn(q="hold", limit=0)
 
@@ -410,7 +349,7 @@ async def test_a_query_is_matched_literally_with_no_fuzzy_fallback():
     stem with it; any fuzzy, token-split, or stemmed matcher would return
     the hold-timer record here.
     """
-    tool_fn = _register_and_capture(_StubCtx(_graph()))
+    tool_fn = registered_search(SearchContext(two_protocol_graph()))
 
     assert (await tool_fn(q="holdtimer"))["count"] == 0
     assert (await tool_fn(q="timer hold"))["count"] == 0

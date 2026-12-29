@@ -34,14 +34,14 @@ def test_merge_from_adds_edges():
     source = SemanticModel()
     source.add_node(_FakeNode("a", "alpha"))
     source.add_node(_FakeNode("b", "beta"))
-    source.add_edge("a", SemanticEdgeType.INCLUDES, "b")
+    source.add_edge("a", SemanticEdgeType.CALLS, "b")
 
     target.merge_from(source)
 
     assert target.edge_count() == 1
     outgoing = target.get_outgoing("a")
     assert len(outgoing) == 1
-    assert outgoing[0] == (SemanticEdgeType.INCLUDES, "b")
+    assert outgoing[0] == (SemanticEdgeType.CALLS, "b")
 
 
 def test_merge_from_two_protocols():
@@ -49,7 +49,7 @@ def test_merge_from_two_protocols():
     quic_model = SemanticModel()
     quic_model.add_node(_FakeNode("q1", "quic_conn", file="/quic/conn.ivy"))
     quic_model.add_node(_FakeNode("q2", "quic_frame", file="/quic/frame.ivy"))
-    quic_model.add_edge("q1", SemanticEdgeType.INCLUDES, "q2")
+    quic_model.add_edge("q1", SemanticEdgeType.CALLS, "q2")
 
     tls_model = SemanticModel()
     tls_model.add_node(_FakeNode("t1", "tls_handshake", file="/tls/hs.ivy"))
@@ -68,7 +68,7 @@ def test_merge_from_idempotent():
     """Merging the same model twice doesn't duplicate data."""
     source = SemanticModel()
     source.add_node(_FakeNode("x", "ex"))
-    source.add_edge("x", SemanticEdgeType.COVERS, "x")
+    source.add_edge("x", SemanticEdgeType.CALLS, "x")
 
     target = SemanticModel()
     target.merge_from(source)

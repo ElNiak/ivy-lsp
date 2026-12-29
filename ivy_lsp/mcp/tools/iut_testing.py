@@ -2,28 +2,35 @@
 
 from __future__ import annotations
 
-import asyncio
 import copy
+import hashlib
 import json
-import logging
 import os
 import shutil
-import sys
 import tempfile
 import time
-import uuid
 from pathlib import Path
 from typing import Any
 
 import yaml
 
-from ivy_lsp.infra.utils.async_subprocess import register_pid, unregister_pid
+from ivy_lsp.infra.config import get_config
+from ivy_lsp.infra.observability import ensure_call_id, get_logger
+from ivy_lsp.infra.progress import progress
+from ivy_lsp.infra.utils.async_subprocess import (
+    communicate_or_terminate,
+    start_or_terminate,
+    unregister_pid,
+)
+from ivy_lsp.infra.utils.ivy_output import last_nonempty_line
 from ivy_lsp.mcp import outcome as _outcome
 from ivy_lsp.mcp.context import _validate_path
-from ivy_lsp.mcp.tools import preserved
+from ivy_lsp.mcp.tools import file_not_found, invalid_argument, preserved, whole_result
 from ivy_lsp.mcp.tools._helpers import identifier_problem
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
+
+_TOOL = "ivy_iut_test"
 
 _CONFIG_TEMPLATE = {
     "logging": {"level": "INFO"},
@@ -31,6 +38,17 @@ _CONFIG_TEMPLATE = {
 }
 
 _PANTHER_ROOT_SEARCH_LEVELS = 8
+
+# PANTHER's grades that count against the implementation. NO_VIOLATION_FOUND is
+# its pass; every other grade says the run did not test the implementation.
+_FAILING_GRADES = frozenset({"NON_COMPLIANT", "IUT_CRASH"})
+
+# What Ivy's generated tester prints: the first after it finished its test, the
+# second on a message the implementation sent that broke a requirement. The
+# third is also a generator guard's, the tester's own limit.
+_FINISH_LINE = "test_completed"
+_VIOLATION_LINE = "assertion_failed("
+_ASSUMPTION_LINE = "assumption_failed("
 
 
 def _discovered_protocols(protocols_dir: str) -> list[str]:
@@ -60,7 +78,7 @@ def _discovered_protocols(protocols_dir: str) -> list[str]:
 def _validate_inputs(
     protocol: str, test_name: str, iut_name: str, root: str
 ) -> str | None:
-    """Return an error message if inputs are invalid, None if valid."""
+    """Return a message naming the argument at fault, None if all are valid."""
     if not protocol or not protocol.strip():
         return "protocol is required"
     if not test_name or not test_name.strip():
@@ -82,15 +100,57 @@ def _validate_inputs(
     if not os.path.isdir(protocol_dir):
         known = _discovered_protocols(protocols_dir)
         hint = f" Known protocols: {', '.join(known)}" if known else ""
-        return f"Protocol '{protocol}' not found at {protocol_dir}.{hint}"
+        return (
+            f"Protocol '{protocol}' not found at {protocol_dir}. 'protocol' takes the "
+            f"name of a folder beside it.{hint}"
+        )
 
     iut_dir = os.path.join(
         root, "panther", "plugins", "services", "iut", protocol, iut_name
     )
     if not os.path.isdir(iut_dir):
-        return f"IUT plugin '{iut_name}' not found at {iut_dir}"
+        return (
+            f"IUT plugin '{iut_name}' not found at {iut_dir}. 'iut_name' takes the "
+            "name of a folder beside it."
+        )
 
     return None
+
+
+def _run_folder(call_id: str) -> str:
+    """The folder a call's generated configuration writes to, below PANTHER's root.
+
+    It is made from the call's id alone, so a process that sent the call elsewhere
+    can name the folder without having had an answer.
+    """
+    return f"outputs/ivy-iut-{hashlib.sha256(call_id.encode()).hexdigest()[:8]}"
+
+
+def _id_the_caller_knows() -> str:
+    """The delegating process's id of this call; this one's own when made here."""
+    call_id = ensure_call_id(_TOOL)
+    view = progress.get(call_id)
+    caller = view["extra"].get("caller_call_id") if view is not None else None
+    return caller if isinstance(caller, str) else call_id
+
+
+def where_it_writes(call_id: str, config_path: str | None) -> str:
+    """Say where the experiment of a call writes, for a caller that got no answer.
+
+    Args:
+        call_id: The caller's id of the call.
+        config_path: The call's ``config_path``. Such a configuration names its
+            output folder itself, and only the process that runs it reads it.
+
+    Returns:
+        The folder, as a sentence continues after "writes to".
+    """
+    if config_path is None:
+        return f"{_run_folder(call_id)} below the PANTHER root"
+    return (
+        "a new folder below its configuration's paths.output_dir, outputs/ when that "
+        "is unset"
+    )
 
 
 def _build_experiment_config(
@@ -99,13 +159,13 @@ def _build_experiment_config(
     iut_name: str,
     version: str,
     timeout: int,
-    run_id: str,
+    output_dir: str,
     extra_params: dict | None = None,
 ) -> dict:
     """Build a PANTHER experiment config dict with deterministic output dir."""
     config = copy.deepcopy(_CONFIG_TEMPLATE)
     config["paths"] = {
-        "output_dir": f"outputs/ivy-iut-{run_id}",
+        "output_dir": output_dir,
         "plugin_dir": "panther/plugins",
     }
 
@@ -159,7 +219,23 @@ class _NoTestsInConfigError(ValueError):
 
 
 def _prepare_user_config(config_path: str, test_name: str, timeout: int) -> dict:
-    """Load a user-provided config and override test_name and timeout."""
+    """Load a user-provided config and override test_name and timeout.
+
+    The test name goes to ``implementation.test`` of each tester service,
+    the key PANTHER's service builder lifts onto ``PantherIvyConfig.test``.
+
+    Args:
+        config_path: Path of the experiment config YAML to load.
+        test_name: Ivy test name; the caller has checked it is non-empty.
+        timeout: Timeout in seconds, written onto every service.
+
+    Returns:
+        The loaded config dict with the overrides applied.
+
+    Raises:
+        FileNotFoundError: When ``config_path`` is not a file.
+        _NoTestsInConfigError: When the config lists no tests.
+    """
     if not os.path.isfile(config_path):
         raise FileNotFoundError(f"Config file not found: {config_path}")
     with open(config_path) as f:
@@ -200,21 +276,21 @@ def _newest_subdir(base: str, since: float = 0.0) -> str | None:
     return str(newest[0])
 
 
-def _find_output_dir_deterministic(root: str, run_id: str) -> str | None:
+def _find_output_dir_deterministic(root: str, output_dir: str) -> str | None:
     """Find the experiment directory PANTHER created for a generated config.
 
-    The generated config sets ``paths.output_dir`` to ``outputs/ivy-iut-<run_id>``;
-    PANTHER creates one ``<timestamp>`` experiment directory inside it, and that
-    directory holds ``experiment_summary.json``.
+    The generated config sets ``paths.output_dir`` to the call's own folder
+    (:func:`_run_folder`); PANTHER creates one ``<timestamp>`` experiment directory
+    inside it, and that directory holds ``experiment_summary.json``.
 
     Args:
         root: The PANTHER root, the ``cwd`` of ``panther run``.
-        run_id: The run id baked into the generated config.
+        output_dir: The generated config's ``paths.output_dir``.
 
     Returns:
         The newest child of the run's output directory, or None.
     """
-    return _newest_subdir(os.path.join(root, "outputs", f"ivy-iut-{run_id}"))
+    return _newest_subdir(os.path.join(root, output_dir))
 
 
 def _find_output_dir_by_timestamp(
@@ -239,15 +315,117 @@ def _load_experiment_summary(output_dir: str | None) -> dict | None:
     """Load experiment_summary.json from the output directory."""
     if not output_dir:
         return None
-    summary_path = os.path.join(output_dir, "experiment_summary.json")
-    if not os.path.isfile(summary_path):
+    return _load_json(os.path.join(output_dir, "experiment_summary.json"))
+
+
+def _load_json(path: str) -> Any:
+    """Load one of PANTHER's JSON files; None when missing or unreadable."""
+    if not os.path.isfile(path):
         return None
     try:
-        with open(summary_path) as f:
+        with open(path) as f:
             return json.load(f)
-    except (json.JSONDecodeError, OSError) as exc:
-        logger.warning("Failed to parse experiment_summary.json: %s", exc)
+    except (ValueError, OSError) as exc:
+        logger.warning("Failed to parse %s: %s", os.path.basename(path), exc)
         return None
+
+
+def _first_test_dir(output_dir: str | None) -> Path | None:
+    """The directory of the configuration's first test, the one the tool names.
+
+    PANTHER names each test's directory ``<index>_<test name>``.
+
+    Args:
+        output_dir: The experiment directory, or None when none was found.
+
+    Returns:
+        The directory, or None when PANTHER stopped before creating it.
+    """
+    if not output_dir:
+        return None
+    return next((d for d in Path(output_dir).glob("0_*") if d.is_dir()), None)
+
+
+def _load_grade(test_dir: Path | None) -> dict[str, Any] | None:
+    """Read how PANTHER graded a test, from ``analysis/analysis_results.json``.
+
+    The file maps each tester to its ``results``: ``passed``, one row per
+    service under ``detailed_results`` whose ``verdict`` is the grade, and
+    ``failures``, whose first message is the cause of a grade that is no pass.
+
+    Args:
+        test_dir: The test's directory, or None when there is none.
+
+    Returns:
+        ``passed``, true when every tester passed, and None when PANTHER graded
+        no tester; ``verdicts``, every row's verdict; and ``cause``. None when
+        there is no readable file, or it says nothing.
+    """
+    testers = test_dir and _load_json(
+        os.path.join(test_dir, "analysis", "analysis_results.json")
+    )
+    if not isinstance(testers, dict):
+        return None
+    # A tester whose analysis raised or returned nothing has null results, and
+    # the reason under its own ``error``, or only a ``status``.
+    graded = []
+    ungraded = []
+    for name, tester in testers.items():
+        if not isinstance(tester, dict):
+            continue
+        if isinstance(tester.get("results"), dict):
+            graded.append(tester["results"])
+        elif reason := tester.get("error") or tester.get("status"):
+            line = str(reason).strip().partition("\n")[0]
+            ungraded.append(f"PANTHER did not grade {name} ({line})")
+    if not graded and not ungraded:
+        return None
+    verdicts = [
+        str(row.get("verdict"))
+        for results in graded
+        for row in (results.get("detailed_results") or {}).values()
+    ]
+    failures = [
+        failure for results in graded for failure in results.get("failures") or []
+    ] + ungraded
+    named = ", ".join(verdicts) or "without a verdict"
+    return {
+        "passed": (
+            len(graded) == len(testers)
+            and all(results.get("passed") is True for results in graded)
+            if graded
+            else None
+        ),
+        "verdicts": verdicts,
+        "cause": (
+            str(failures[0])
+            if failures
+            else f"PANTHER graded the run {named} and named no cause"
+        ),
+    }
+
+
+def _load_tester_outputs(test_dir: Path | None, config: dict) -> list[str]:
+    """Read the stdout of each tester of the configuration's first test.
+
+    Args:
+        test_dir: The test's directory, or None when there is none.
+        config: The experiment configuration PANTHER ran.
+
+    Returns:
+        One text per tester, empty for a tester that left none.
+    """
+    outputs = []
+    for key, service in config["tests"][0].get("services", {}).items():
+        if service.get("implementation", {}).get("type") != "testers":
+            continue
+        name = str(service.get("name") or key)
+        path = test_dir and test_dir / "logs" / name / "stdout.log"
+        try:
+            outputs.append(path.read_text(errors="replace") if path else "")
+        except OSError:
+            outputs.append("")
+    return outputs
 
 
 def _collect_iut_logs(output_dir: str | None) -> str:
@@ -270,29 +448,69 @@ def _collect_iut_logs(output_dir: str | None) -> str:
     return "\n".join(logs)
 
 
-def _refine_verdict(subprocess_verdict: str, summary: dict) -> str:
-    """Refine verdict using experiment_summary.json per-test status."""
-    results = summary.get("tests", {}).get("results", [])
-    if not results:
-        return subprocess_verdict
+def _refine_verdict(
+    subprocess_verdict: str,
+    grade: dict[str, Any] | None,
+    outputs: list[str],
+    nothing_left: str,
+) -> tuple[str, str | None]:
+    """Decide the run's verdict from what PANTHER and the tester left.
 
-    status = results[0].get("status", "").lower()
-    if status == "passed":
-        return "pass"
-    if status == "failed":
-        return "fail"
-    if status == "timeout":
-        return "timeout"
-    return subprocess_verdict
+    PANTHER's grade decides whenever the run left one, except that a pass also
+    needs the tester's ``test_completed`` line. Without a grade, a printed
+    ``assertion_failed(`` is a violation, and nothing is ever a pass.
+
+    Args:
+        subprocess_verdict: ``timeout`` when the tool stopped ``panther run``,
+            ``error`` when it could not run it, any other word when it exited.
+        grade: What :func:`_load_grade` found.
+        outputs: What :func:`_load_tester_outputs` found.
+        nothing_left: The cause of a run that left no grade and no output.
+
+    Returns:
+        The verdict, and its cause for ``incomplete`` and for a finished run's
+        ``error``; None when the verdict needs none or stderr holds it.
+    """
+    if subprocess_verdict == "error":
+        # The tool could not run it, so the folder may hold another run's.
+        return "error", None
+    finished = bool(outputs) and all(_FINISH_LINE in text for text in outputs)
+    if grade is not None and grade["passed"] is not None:
+        if _FAILING_GRADES.intersection(grade["verdicts"]):
+            return "fail", None
+        if not grade["passed"]:
+            return "incomplete", grade["cause"]
+        if finished:
+            return "pass", None
+        return "incomplete", (
+            "PANTHER graded the run a pass, but the tester never printed "
+            f"{_FINISH_LINE}"
+        )
+
+    if any(_VIOLATION_LINE in text for text in outputs):
+        return "fail", None
+    if subprocess_verdict == "timeout":
+        return "timeout", None
+    if not any(text.strip() for text in outputs):
+        return "error", nothing_left
+    ungraded = grade["cause"] if grade else "PANTHER left no grade"
+    if any(_ASSUMPTION_LINE in text for text in outputs):
+        return "incomplete", (
+            f"{ungraded}, and the tester printed {_ASSUMPTION_LINE}...), "
+            "which may be its own generator's limit"
+        )
+    if finished:
+        return "incomplete", f"{ungraded}, although the tester printed {_FINISH_LINE}"
+    return "incomplete", f"{ungraded}, and the tester never printed {_FINISH_LINE}"
 
 
 def _verdict_outcome(result: dict[str, Any]) -> dict:
     """The outcome a finished IUT run's ``verdict`` implies.
 
     Derived from ``verdict`` rather than left to ``default_outcome``, which
-    reads ``error`` -- populated here only for the error and timeout verdicts,
-    so a ``fail`` carried ``error: None`` and a protocol test that failed
-    against a real implementation reported PASS.
+    reads ``error`` -- left empty here for the pass and fail verdicts, so a
+    ``fail`` carried ``error: None`` and a protocol test that failed against a
+    real implementation reported PASS.
 
     ``evaluated=1`` counts **the run**, not the properties checked inside it:
     the tester exercises many during one test and reports no tally of them, so
@@ -346,6 +564,16 @@ def _verdict_outcome(result: dict[str, Any]) -> dict:
                 witness=witness,
             ),
         )
+    elif verdict == "incomplete":
+        out = _outcome.make(
+            "ivy_iut_test",
+            _outcome.INCOMPLETE,
+            reason="aborted",
+            detail=detail or "the run did not test the implementation",
+            evidence_=_outcome.evidence(
+                "checks", unevaluated=[test_name], witness=witness
+            ),
+        )
     elif verdict == "timeout":
         out = _outcome.make(
             "ivy_iut_test",
@@ -358,7 +586,8 @@ def _verdict_outcome(result: dict[str, Any]) -> dict:
         )
     elif verdict == "error":
         # A catch-all ``except Exception`` around spawn/communicate produces
-        # this verdict, so the exception class never reaches here; choosing
+        # this verdict, and so does a run that left no grade and no tester
+        # output. The exception class never reaches here; choosing
         # permission_denied or environment_missing would be a guess about
         # which one fired.
         out = _outcome.make(
@@ -472,13 +701,22 @@ def register_iut_testing_tools(mcp: Any, ctx: Any) -> None:
     ) -> dict[str, Any]:
         """Runs an Ivy test against an IUT via PANTHER's experiment pipeline.
 
-        Returns: {verdict: pass|fail|timeout|error, outcome — the contract envelope derived from verdict, test_name, iut_name, logs: str, duration_s, output_dir, experiment_summary, error, preserved_output}
+        Returns: {verdict: pass|fail|incomplete|timeout|error, outcome — the contract \
+envelope derived from verdict, test_name, iut_name, logs: str, duration_s, output_dir, \
+experiment_summary, error, preserved_output}
 
-        The returned texts keep only their tails. preserved_output names the run's whole stdout, stderr and IUT logs, kept as one document in the protocol's preserved-output store ({digest, size, sub_kind, protocol}), or says why none was kept.
+        incomplete: the run did not test the IUT; error names the cause. pass also
+        needs the tester's test_completed line.
 
-        Run ivy_compile first to verify the test compiles. Use ivy_diagnostics mode=full to check for model issues before testing.
+        The returned texts keep only their tails. preserved_output names the run's \
+whole stdout, stderr and IUT logs, kept as one document in the protocol's \
+preserved-output store ({digest, size, sub_kind, protocol}), or says why none was kept.
 
-        IMPORTANT: spawns Docker containers; takes 30s-3min. Requires PANTHER framework installed.
+        Run ivy_compile first to verify the test compiles. Use ivy_diagnostics \
+mode=full to check for model issues before testing.
+
+        IMPORTANT: spawns Docker containers; takes 30s-3min. Requires PANTHER \
+framework installed.
 
         Args:
             protocol: Protocol name (e.g., "bgp", "quic").
@@ -520,7 +758,7 @@ def register_iut_testing_tools(mcp: Any, ctx: Any) -> None:
                 ),
             }
 
-        run_id = str(uuid.uuid4())[:8]
+        run_folder = _run_folder(_id_the_caller_knows())
         using_user_config = config_path is not None
         # The value _validate_inputs checks is the value PANTHER receives.
         protocol = protocol.strip().lower()
@@ -530,21 +768,25 @@ def register_iut_testing_tools(mcp: Any, ctx: Any) -> None:
                 protocol, test_name, iut_name, panther_root
             )
             if validation_error:
-                return {"success": False, "error": validation_error}
+                return invalid_argument(_TOOL, validation_error, key="error")
 
         if using_user_config:
+            # _prepare_user_config writes test_name over the config's own
+            # implementation.test, so an empty one would blank it and PANTHER
+            # would compile ".ivy".
+            if not test_name or not test_name.strip():
+                return invalid_argument(_TOOL, "test_name is required", key="error")
             try:
                 config_path = _validate_path(panther_root, config_path)
             except ValueError:
-                return {
-                    "success": False,
-                    "error": (
-                        "Invalid 'config_path': it must resolve under the "
-                        f"PANTHER root {panther_root}."
-                    ),
-                }
+                return invalid_argument(
+                    _TOOL,
+                    "Invalid 'config_path': it must resolve under the "
+                    f"PANTHER root {panther_root}.",
+                    key="error",
+                )
 
-        tmp_dir = os.path.join(tempfile.gettempdir(), f"ivy-iut-{run_id}")
+        tmp_dir = os.path.join(tempfile.gettempdir(), os.path.basename(run_folder))
         os.makedirs(tmp_dir, exist_ok=True)
 
         try:
@@ -558,7 +800,7 @@ def register_iut_testing_tools(mcp: Any, ctx: Any) -> None:
                     iut_name=iut_name,
                     version=version,
                     timeout=timeout,
-                    run_id=run_id,
+                    output_dir=run_folder,
                     extra_params=extra_params,
                 )
         except (FileNotFoundError, ValueError) as exc:
@@ -568,18 +810,21 @@ def register_iut_testing_tools(mcp: Any, ctx: Any) -> None:
                 config_path,
                 type(exc).__name__,
             )
-            if isinstance(exc, (FileNotFoundError, _NoTestsInConfigError)):
-                # _prepare_user_config's own messages carry only the path
-                # ("Config file not found: <path>", "No tests found in config
-                # at <path>").
-                return {"success": False, "error": str(exc)}
+            # _prepare_user_config's own messages carry only the path
+            # ("Config file not found: <path>", "No tests found in config
+            # at <path>").
+            if isinstance(exc, FileNotFoundError):
+                return file_not_found(_TOOL, str(exc), key="error")
+            if isinstance(exc, _NoTestsInConfigError):
+                return invalid_argument(_TOOL, str(exc), key="error")
             # Any other ValueError comes from reading the file: a decode error
             # quotes a byte and its offset, a YAML tag's constructor quotes the
             # tagged value. Name the argument and the type only.
-            return {
-                "success": False,
-                "error": f"Config error in 'config_path': {type(exc).__name__}",
-            }
+            return invalid_argument(
+                _TOOL,
+                f"Config error in 'config_path': {type(exc).__name__}",
+                key="error",
+            )
         except Exception as exc:
             shutil.rmtree(tmp_dir, ignore_errors=True)
             # The type only, never str(exc): a YAML problem mark quotes the
@@ -589,6 +834,13 @@ def register_iut_testing_tools(mcp: Any, ctx: Any) -> None:
                 type(exc).__name__,
                 config_path,
             )
+            if using_user_config and not isinstance(exc, OSError):
+                # The file was read, and what it holds is no experiment config.
+                return invalid_argument(
+                    _TOOL,
+                    f"Config error in 'config_path': {type(exc).__name__}",
+                    key="error",
+                )
             source = "'config_path'" if using_user_config else "the generated config"
             return {
                 "success": False,
@@ -617,37 +869,33 @@ def register_iut_testing_tools(mcp: Any, ctx: Any) -> None:
         wall_start = time.time()
         t0 = time.monotonic()
         proc = None
+        returncode = None
         try:
             command = [panther_bin, "run", "--config", final_config_path]
-            proc = await asyncio.create_subprocess_exec(
-                *command,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                # Repo root, not ctx.root: the generated config's
-                # `plugin_dir: panther/plugins` is relative to the cwd.
-                cwd=panther_root,
-                # Its own session, so the shutdown sweep's group kill reaches
-                # `panther run`'s children. The timeout below still kills the
-                # leader alone.
-                start_new_session=(sys.platform != "win32"),
+            # The grace is time for `panther run` to remove its containers.
+            # They are the Docker daemon's children: no signal from here
+            # reaches them, and they run on when it is killed before that.
+            grace = get_config().iut_cancel_grace
+            # Repo root, not ctx.root: the generated config's
+            # `plugin_dir: panther/plugins` is relative to the cwd.
+            # It leads a group of its own, so the signal past the timeout or
+            # on a cancel reaches `panther run`'s children too.
+            proc = await start_or_terminate(
+                command, grace=grace, cwd=panther_root, cleans_up=True
             )
-            register_pid(proc.pid, " ".join(command))
-            stdout_bytes, stderr_bytes = await asyncio.wait_for(
-                proc.communicate(), timeout=timeout
+            stdout_bytes, stderr_bytes, timed_out = await communicate_or_terminate(
+                proc, timeout=timeout, grace=grace
             )
             duration = time.monotonic() - t0
-            stdout = stdout_bytes.decode(errors="replace")
-            stderr = stderr_bytes.decode(errors="replace")
-            verdict = "pass" if proc.returncode == 0 else "fail"
-
-        except asyncio.TimeoutError:
-            duration = time.monotonic() - t0
-            if proc is not None:
-                proc.kill()
-                await proc.wait()
-            stdout = ""
-            stderr = "Timeout exceeded"
-            verdict = "timeout"
+            if timed_out:
+                stdout = ""
+                stderr = "Timeout exceeded"
+                verdict = "timeout"
+            else:
+                stdout = stdout_bytes.decode(errors="replace")
+                stderr = stderr_bytes.decode(errors="replace")
+                returncode = proc.returncode
+                verdict = "pass" if returncode == 0 else "fail"
         except Exception as exc:
             duration = time.monotonic() - t0
             logger.warning(
@@ -660,30 +908,38 @@ def register_iut_testing_tools(mcp: Any, ctx: Any) -> None:
             stderr = str(exc)
             verdict = "error"
         finally:
-            # Only a child that has exited leaves the registry. One still
-            # running here was cancelled mid-run; it stays registered so the
-            # shutdown sweep still reaches its session.
+            # Only a child that has exited leaves the registry. One that even
+            # SIGKILL did not end stays registered for the shutdown sweep.
             if proc is not None and proc.returncode is not None:
                 unregister_pid(proc.pid)
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
         # PANTHER writes relative to its cwd, the repo root.
         if not using_user_config:
-            output_dir = _find_output_dir_deterministic(panther_root, run_id)
+            output_base = config["paths"]["output_dir"]
+            output_dir = _find_output_dir_deterministic(panther_root, output_base)
         else:
             paths = config.get("paths")
             configured = paths.get("output_dir") if isinstance(paths, dict) else None
+            output_base = (
+                configured if isinstance(configured, str) and configured else "outputs"
+            )
             output_dir = _find_output_dir_by_timestamp(
-                panther_root,
-                wall_start,
-                configured if isinstance(configured, str) and configured else "outputs",
+                panther_root, wall_start, output_base
             )
 
         summary = _load_experiment_summary(output_dir)
         iut_logs = _collect_iut_logs(output_dir)
 
-        if summary:
-            verdict = _refine_verdict(verdict, summary)
+        test_dir = _first_test_dir(output_dir)
+        looked_in = output_dir or os.path.join(panther_root, output_base)
+        verdict, cause = _refine_verdict(
+            verdict,
+            _load_grade(test_dir),
+            _load_tester_outputs(test_dir, config),
+            f"no grade and no tester output in {looked_in}: PANTHER exited with "
+            f"code {returncode}",
+        )
 
         payload = {
             "verdict": verdict,
@@ -696,8 +952,23 @@ def register_iut_testing_tools(mcp: Any, ctx: Any) -> None:
             "duration_seconds": round(duration, 2),
             "output_dir": output_dir or "",
             "experiment_summary": summary,
-            "error": stderr if verdict in ("error", "timeout") else None,
+            # One line, which the reply header states; the stderr itself is
+            # stated once, as test_stderr's tail.
+            "error": cause
+            or (
+                last_nonempty_line(stderr) if verdict in ("error", "timeout") else None
+            ),
         }
+        # A tail longer than its cut names the whole text's length; the whole
+        # texts are remembered for the reply's whole result.
+        for key, text, keep in (
+            ("test_stdout", stdout, 5000),
+            ("test_stderr", stderr, 2000),
+            ("iut_logs", iut_logs or "", 3000),
+        ):
+            if len(text) > keep:
+                payload[f"{key}_total"] = len(text)
+                whole_result.remember_uncut(payload, key, text)
         preserved.keep_tool_output(
             payload, ctx, protocol, preserved.iut_document(stdout, stderr, iut_logs)
         )

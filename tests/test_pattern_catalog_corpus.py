@@ -15,13 +15,14 @@ instance the TCP shim declares, and the TCP shim hands what arrives to the entit
 Ivy instance. Each shim depends on exactly the patterns whose files it includes. One
 protocol scaffolded pattern by pattern on each path, UDP and TCP, compiles with Ivy's
 own tool beside the author files those sections list. These tests read the corpus
-co-located with this checkout and skip without it.
+co-located with this checkout, under ``tests/_stated_absence.py``'s rule.
 """
 
 import json
 import os
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -30,9 +31,7 @@ from ivy import ivy_ast
 
 from ivy_lsp.core.environment import ivy_stdlib_dir
 from ivy_lsp.core.parsing.parser_session import IvyParserWrapper
-from ivy_lsp.core.verification import _ivy_entry_command
 from tests.helpers.mcp_helpers import extract_text, get_mcp_app
-from tests.test_public_action_probe import requires_ivy
 
 # One scaffold call per template-bearing pattern and option, with the catalog keys
 # of the templates it loads, in order. Shim takes its transport from ``wire_format``.
@@ -102,7 +101,9 @@ _TCP_PATTERNS = (
 # includes the author files first, then each scaffolded file, the entity after the
 # shim, which includes Ivy's ip before it.
 _UDP_AUTHOR_FILES = {
-    "demo_types": "#lang ivy1.7\n\ntype x_id_type\ntype x_msg_type_enum = {msg_a, msg_b}\n",
+    "demo_types": (
+        "#lang ivy1.7\n\ntype x_id_type\ntype x_msg_type_enum = {msg_a, msg_b}\n"
+    ),
     "demo_application": "#lang ivy1.7\n",
     "demo_packet": (
         "#lang ivy1.7\n\n"
@@ -715,7 +716,9 @@ def _compiled_beside_author_files(
     }
     return subprocess.run(
         [
-            *_ivy_entry_command("ivy_to_cpp", "main"),
+            sys.executable,
+            "-c",
+            "import sys; from ivy.ivy_to_cpp import main; sys.exit(main())",
             "target=test",
             "build=false",
             "demo_test.ivy",
@@ -748,10 +751,9 @@ def _listed_author_files_and_names(
     return sorted(listed_files), sorted(listed_names)
 
 
-@requires_ivy
 @pytest.mark.asyncio
 @pytest.mark.parametrize("wire_format", _SERDES_FORMATS)
-async def test_a_udp_protocol_scaffolded_pattern_by_pattern_compiles_beside_its_author_files(
+async def test_udp_protocol_scaffolded_pattern_by_pattern_compiles_beside_author_files(
     corpus_workspace, tmp_path, tmp_path_factory, wire_format
 ):
     """The UDP set, scaffolded through the tool, compiles beside its author files.
@@ -780,10 +782,9 @@ async def test_a_udp_protocol_scaffolded_pattern_by_pattern_compiles_beside_its_
     assert listed_names == sorted(_AUTHOR_NAMES), "the author names listed"
 
 
-@requires_ivy
 @pytest.mark.asyncio
 @pytest.mark.parametrize("wire_format", _SERDES_FORMATS)
-async def test_a_tcp_protocol_scaffolded_pattern_by_pattern_compiles_beside_its_author_files(
+async def test_tcp_protocol_scaffolded_pattern_by_pattern_compiles_beside_author_files(
     corpus_workspace, tmp_path, tmp_path_factory, wire_format
 ):
     """The TCP set, scaffolded through the tool, compiles beside its author files.

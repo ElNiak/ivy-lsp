@@ -29,7 +29,8 @@ COMPILE_CAUSES: tuple[str, ...] = (
 # counts a marked result as its own ``stale``.  ``superseded`` is set when a
 # newer submission of the same file replaces this one; ``cancelled`` is set by
 # the manager's shutdown, on every compile it holds, running or queued, and on
-# every submission made after it.
+# every submission made after it, and by a waiting caller that is cancelled, on
+# its own compile.
 COMPILE_MARKERS: tuple[str, ...] = ("superseded", "cancelled")
 
 

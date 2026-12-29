@@ -3,9 +3,7 @@
 ``ivy_lsp.mcp.bridge`` was a stdio-to-HTTP shim that nothing launches any more,
 and ``start_mcp`` reset ``/tmp/ivy-mcp-health-state.json`` on every startup -- a
 file no hook writes any more. These tests pin that the module no longer
-imports and that startup never touches the health-state path. Ticket 16 ruling
-1 pins that ``tool_budgets.py``, whose bridge prose the ticket corrects, holds
-no silent broad handler.
+imports and that startup never touches the health-state path.
 """
 
 from __future__ import annotations
@@ -16,7 +14,6 @@ import os
 import sys
 
 import pytest
-from _silent_handlers import find_silent_broad_handlers
 
 import ivy_lsp.mcp
 
@@ -60,11 +57,3 @@ def test_startup_touches_no_health_state_file(tmp_path, monkeypatch):
 
     hits = [p for p in seen if _HEALTH_STATE in p]
     assert not hits, f"start_mcp touched the health-state file: {hits}"
-
-
-def test_tool_budgets_has_no_silent_broad_handlers():
-    path = os.path.join(
-        os.path.dirname(__file__), "..", "ivy_lsp", "mcp", "tool_budgets.py"
-    )
-    findings = find_silent_broad_handlers(path)
-    assert findings == [], f"silent broad handlers: {findings}"

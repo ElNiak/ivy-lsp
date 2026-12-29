@@ -2,7 +2,6 @@
 
 import asyncio
 import concurrent.futures
-import logging
 import os
 import threading
 import time
@@ -16,6 +15,7 @@ from pygls.lsp.server import LanguageServer
 # Apply pygls patches at import time (side-effect import).
 import ivy_lsp.lsp.pygls_patches  # noqa: F401
 from ivy_lsp import __version__
+from ivy_lsp.core.diagnostics.modes import get_active_mode
 from ivy_lsp.core.environment import record_ivy_install
 from ivy_lsp.infra.observability import (
     LogCategory,
@@ -23,6 +23,7 @@ from ivy_lsp.infra.observability import (
     StructuredLogAdapter,
     call_context,
     get_call_id,
+    get_logger,
     get_session_logger,
 )
 from ivy_lsp.infra.observability.core import (
@@ -39,13 +40,13 @@ from ivy_lsp.mcp.sidecar import SidecarNotServingError
 
 if TYPE_CHECKING:
     from ivy_lsp.core.compilation.compiler_manager import CompilerManager
-    from ivy_lsp.core.indexer.include_resolver import IncludeResolver
     from ivy_lsp.core.indexer.workspace_indexer import WorkspaceIndexer
     from ivy_lsp.core.semantic.analysis_pipeline import AnalysisPipeline
     from ivy_lsp.core.semantic.model import SemanticModel
+    from ivy_lsp.core.workspace.context import WorkspaceContext
     from ivy_lsp.lsp.diagnostics.publisher import DiagnosticCache
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 slog = StructuredLogAdapter(logger, {})
 
 _PULL_REFRESH = "workspace/diagnostic/refresh"
@@ -143,7 +144,7 @@ class IvyLanguageServer(BulkOrchestrationMixin, ServerSetupMixin, LanguageServer
         self._compiler_manager: "Optional[CompilerManager]" = None
         # The MCP sidecar's own compile manager, for ivy_assumptions: built at
         # the first such call on the sidecar (mcp/context.py), never otherwise.
-        self._sidecar_compiler_manager: "Optional[CompilerManager]" = None
+        self.sidecar_compiler_manager: "Optional[CompilerManager]" = None
         self._last_active_uri: Optional[str] = None
         self._code_lens_enabled: bool = True
         self._rfc_coverage_enabled: bool = True
@@ -172,7 +173,8 @@ class IvyLanguageServer(BulkOrchestrationMixin, ServerSetupMixin, LanguageServer
         diagnostic push goes: a client whose handshake declares pull support
         reads its diagnostics by request, so every push to it is withheld;
         any other client (Claude Code declares no pull support and takes
-        pushes) is sent the push, which is counted and logged.
+        pushes) is sent what the active diagnostic mode shows of the push,
+        and that is what is counted and logged.
         """
         self._request_counts: dict = {}
         self._diagnostics_published_count: int = 0
@@ -269,10 +271,13 @@ class IvyLanguageServer(BulkOrchestrationMixin, ServerSetupMixin, LanguageServer
 
         protocol._handle_request = _audited_handle_request  # type: ignore[assignment]
         protocol._send_response = _audited_send_response  # type: ignore[assignment]
-        protocol._handle_notification = _audited_handle_notification  # type: ignore[assignment]
+        protocol._handle_notification = (  # type: ignore[assignment]
+            _audited_handle_notification
+        )
 
-        # Wrap diagnostic publishing: withhold pushes from a client that pulls,
-        # count and log the pushes delivered to any other
+        # Wrap diagnostic publishing: withhold pushes from a client that pulls;
+        # to any other, send what the diagnostic mode shows, and count and log
+        # what is sent
         _original_publish = self.text_document_publish_diagnostics
 
         def _tracked_publish(params):
@@ -282,6 +287,12 @@ class IvyLanguageServer(BulkOrchestrationMixin, ServerSetupMixin, LanguageServer
                     params.uri,
                 )
                 return None
+            # A new object: the caller's list can be the diagnostic cache's own.
+            params = lsp.PublishDiagnosticsParams(
+                uri=params.uri,
+                version=params.version,
+                diagnostics=get_active_mode().shown(params.diagnostics or ()),
+            )
             server_ref._diagnostics_published_count += 1
             diag_count = len(params.diagnostics) if params.diagnostics else 0
             logger.debug(
@@ -343,7 +354,9 @@ class IvyLanguageServer(BulkOrchestrationMixin, ServerSetupMixin, LanguageServer
                 )
                 raise
 
-        self.text_document_publish_diagnostics = _tracked_publish  # type: ignore[assignment]
+        self.text_document_publish_diagnostics = (  # type: ignore[assignment]
+            _tracked_publish
+        )
 
     def audit_summary(self) -> dict:
         """Return the session's request counts, delivered pushes and pulls.
@@ -485,9 +498,74 @@ class IvyLanguageServer(BulkOrchestrationMixin, ServerSetupMixin, LanguageServer
         return self._initializing
 
     @property
+    def client_supports_work_done_progress(self) -> bool:
+        """Whether the client's handshake declares work-done progress support."""
+        return self._client_supports_work_done_progress
+
+    @property
+    def last_active_uri(self) -> Optional[str]:
+        """The document ``workspace/symbol`` scopes its answer by, if any.
+
+        Set when the client opens or changes a document, or asks for its symbols,
+        references, a hover, a definition or an implementation; by no other request.
+        """
+        return self._last_active_uri
+
+    @last_active_uri.setter
+    def last_active_uri(self, uri: Optional[str]) -> None:
+        self._last_active_uri = uri
+
+    @property
     def bulk_analysis_cancel(self) -> threading.Event:
         """Public accessor for the bulk analysis cancel event."""
         return self._bulk_analysis_cancel
+
+    @property
+    def shutdown_event(self) -> threading.Event:
+        """The event set at the shutdown request.
+
+        It is also set when the server's loop ends while a background worker or a
+        recompile runs, and when a write to the client fails.
+        """
+        return self._shutdown_event
+
+    @property
+    def parser_ready_event(self) -> threading.Event:
+        """The event set once set-up has made the parser, or has ended."""
+        return self._parser_ready_event
+
+    @property
+    def workspace_context(self) -> "Optional[WorkspaceContext]":
+        """The workspace context set-up made, None before set-up makes it."""
+        return getattr(self, "_workspace_context", None)
+
+    @property
+    def workspace_root(self) -> str:
+        """The indexer's absolute workspace root, "" before set-up makes the indexer."""
+        indexer = self.indexer
+        return "" if indexer is None else indexer.workspace_root
+
+    @property
+    def exclude_paths(self) -> tuple[str, ...]:
+        """The folders the project excludes, () before set-up makes the indexer."""
+        indexer = self.indexer
+        return () if indexer is None else indexer.resolver.exclude_paths
+
+    @property
+    def code_lens_enabled(self) -> bool:
+        """Whether code lenses are shown.
+
+        The ``codeLens.enabled`` initialization option; on by default.
+        """
+        return self._code_lens_enabled
+
+    @property
+    def rfc_coverage_enabled(self) -> bool:
+        """Whether code lenses show RFC coverage.
+
+        The ``codeLens.rfcCoverage`` initialization option; on by default.
+        """
+        return self._rfc_coverage_enabled
 
     @property
     def mcp_sidecar_port_file(self) -> Optional[tuple[str, int]]:
@@ -540,7 +618,8 @@ class IvyLanguageServer(BulkOrchestrationMixin, ServerSetupMixin, LanguageServer
         except UnusableMcpError as exc:
             # mcp is installed, so its own message and no "missing dependency".
             logger.info(
-                "MCP sidecar not available (%s) — MCP tools will not be served via HTTP",
+                "MCP sidecar not available (%s) — MCP tools will not be "
+                "served via HTTP",
                 exc,
             )
         except ImportError as exc:
@@ -749,8 +828,8 @@ class IvyLanguageServer(BulkOrchestrationMixin, ServerSetupMixin, LanguageServer
                 self._indexer.request_stop()
             if self._compiler_manager is not None:
                 self._compiler_manager.shutdown()
-            if self._sidecar_compiler_manager is not None:
-                self._sidecar_compiler_manager.shutdown()
+            if self.sidecar_compiler_manager is not None:
+                self.sidecar_compiler_manager.shutdown()
             self._stop_mcp_sidecar()
             self._cleanup_staging()
             from ivy_lsp.infra.utils.async_subprocess import kill_all_registered

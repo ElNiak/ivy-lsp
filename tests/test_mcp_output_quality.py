@@ -6,109 +6,23 @@ and that JSON schemas don't drift between versions.
 
 import json
 import os
-import sys
-from pathlib import Path
 
 import pytest
 
-IVY_ROOT = Path(__file__).resolve().parent.parent
-if str(IVY_ROOT) not in sys.path:
-    sys.path.insert(0, str(IVY_ROOT))
-
-from ivy_lsp.core.analysis.requirement_graph import (  # noqa: E402
+from ivy_lsp.core.analysis.requirement_graph import (
     ActionNode,
     EdgeType,
     RequirementNode,
     StateVarNode,
 )
-from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel  # noqa: E402
-from ivy_lsp.core.semantic.nodes import RfcRequirement  # noqa: E402
+from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel
+from tests.helpers.declaring_model import declaring_model
+from tests.helpers.graph_views import rfc_gaps_graph, tagged_graph
+from tests.helpers.mcp_helpers import get_mcp_app
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-
-
-def _build_test_graph():
-    graph = ScopedRequirementModel()
-    r1 = RequirementNode(
-        id="/test/q.ivy:12",
-        kind="require",
-        formula_text="x > 0",
-        line=12,
-        col=0,
-        file="/test/q.ivy",
-        monitor_action="send",
-        mixin_kind="before",
-        bracket_tags=["rfc9000:4.1"],
-    )
-    r2 = RequirementNode(
-        id="/test/q.ivy:15",
-        kind="ensure",
-        formula_text="sent(C, P)",
-        line=15,
-        col=0,
-        file="/test/q.ivy",
-        monitor_action="send",
-        mixin_kind="after",
-    )
-    graph.add_file_requirements("/test/q.ivy", [r1, r2])
-    graph.add_action(
-        ActionNode(
-            id="/send",
-            name="send",
-            qualified_name="quic.send",
-            file="/test/q.ivy",
-            line=10,
-            protocol="",
-        )
-    )
-    graph.add_action(
-        ActionNode(
-            id="/recv",
-            name="recv",
-            qualified_name="quic.recv",
-            file="/test/q.ivy",
-            line=20,
-            protocol="",
-        )
-    )
-    graph.add_state_var(
-        StateVarNode(
-            id="/conn_open",
-            name="conn_open",
-            qualified_name="quic.conn_open",
-            file="/test/q.ivy",
-            line=5,
-            is_relation=False,
-            protocol="",
-        )
-    )
-    graph.add_edge(r1.id, EdgeType.READS, "conn_open")
-    return graph
-
-
-def _build_graph_with_rfc_gaps():
-    graph = _build_test_graph()
-    graph.add_rfc_requirement(
-        RfcRequirement(
-            id="rfc9000:4.1",
-            rfc="RFC9000",
-            section="4.1",
-            text="Connection must be open",
-            level="MUST",
-        )
-    )
-    graph.add_rfc_requirement(
-        RfcRequirement(
-            id="rfc9000:8.1",
-            rfc="RFC9000",
-            section="8.1",
-            text="Must validate address",
-            level="MUST",
-        )
-    )
-    return graph
 
 
 def _build_dependency_graph():
@@ -118,7 +32,7 @@ def _build_dependency_graph():
         kind="require",
         formula_text="conn_open",
         line=12,
-        col=0,
+        start_col=0,
         file="/test/q.ivy",
         monitor_action="send",
         mixin_kind="before",
@@ -128,7 +42,7 @@ def _build_dependency_graph():
         kind="ensure",
         formula_text="pkt_sent",
         line=15,
-        col=0,
+        start_col=0,
         file="/test/q.ivy",
         monitor_action="send",
         mixin_kind="after",
@@ -138,7 +52,7 @@ def _build_dependency_graph():
         kind="require",
         formula_text="pkt_sent",
         line=22,
-        col=0,
+        start_col=0,
         file="/test/q.ivy",
         monitor_action="recv",
         mixin_kind="before",
@@ -187,7 +101,7 @@ def _build_dependency_graph():
         )
     )
     graph.add_edge(r1.id, EdgeType.READS, "conn_open")
-    graph.add_edge(r2.id, EdgeType.WRITES, "pkt_sent")
+    graph.add_edge("/send", EdgeType.WRITES, "/pkt_sent")
     graph.add_edge(r3.id, EdgeType.READS, "pkt_sent")
     return graph
 
@@ -207,17 +121,6 @@ def _build_large_graph(n_actions=10):
             )
         )
     return graph
-
-
-def _get_mcp_app(requirement_graph=None, workspace_root=None):
-    from ivy_lsp.mcp.startup import start_mcp
-
-    root = workspace_root or "/tmp/test-workspace"
-    return start_mcp(
-        workspace_root=root,
-        requirement_graph=requirement_graph,
-        _return_app=True,
-    )
 
 
 def _extract_text(result) -> str:
@@ -248,7 +151,7 @@ class TestActionRequirementsSchema:
     @pytest.mark.asyncio
     async def test_json_shape(self):
         """Top-level keys include: actions, scopeInfo, modelReady."""
-        mcp = _get_mcp_app(requirement_graph=_build_test_graph())
+        mcp = get_mcp_app(requirement_graph=tagged_graph())
         result = await mcp.call_tool("ivy_visualize", {"mode": "requirements"})
         parsed = json.loads(_extract_text(result))
         assert "actions" in parsed
@@ -258,7 +161,7 @@ class TestActionRequirementsSchema:
     @pytest.mark.asyncio
     async def test_action_entry_shape(self):
         """Each action entry has actionName, qualifiedName, file, line."""
-        mcp = _get_mcp_app(requirement_graph=_build_test_graph())
+        mcp = get_mcp_app(requirement_graph=tagged_graph())
         result = await mcp.call_tool("ivy_visualize", {"mode": "requirements"})
         parsed = json.loads(_extract_text(result))
         for action in parsed["actions"]:
@@ -270,7 +173,7 @@ class TestActionRequirementsSchema:
     @pytest.mark.asyncio
     async def test_pagination(self):
         """offset=3, limit=5 on 10 actions -> 5 results."""
-        mcp = _get_mcp_app(requirement_graph=_build_large_graph(10))
+        mcp = get_mcp_app(requirement_graph=_build_large_graph(10))
         result = await mcp.call_tool(
             "ivy_visualize", {"mode": "requirements", "offset": 3, "limit": 5}
         )
@@ -284,7 +187,7 @@ class TestActionRequirementsSchema:
 
 
 async def _requirements_at(root, action_file: str) -> dict:
-    mcp = _get_mcp_app(
+    mcp = get_mcp_app(
         requirement_graph=ScopedRequirementModel(), workspace_root=str(root)
     )
     result = await mcp.call_tool(
@@ -372,7 +275,7 @@ class TestModelSummarySchema:
     @pytest.mark.asyncio
     async def test_row_shape(self):
         """Each row has actionName, qualifiedName."""
-        mcp = _get_mcp_app(requirement_graph=_build_test_graph())
+        mcp = get_mcp_app(requirement_graph=tagged_graph())
         result = await mcp.call_tool("ivy_visualize", {"mode": "summary"})
         parsed = json.loads(_extract_text(result))
         assert "rows" in parsed
@@ -384,7 +287,7 @@ class TestModelSummarySchema:
     @pytest.mark.asyncio
     async def test_totals_present(self):
         """Totals dict has expected keys."""
-        mcp = _get_mcp_app(requirement_graph=_build_test_graph())
+        mcp = get_mcp_app(requirement_graph=tagged_graph())
         result = await mcp.call_tool("ivy_visualize", {"mode": "summary"})
         parsed = json.loads(_extract_text(result))
         assert "actions" in parsed["totals"]
@@ -399,8 +302,17 @@ class TestModelSummarySchema:
 class TestCoverageGapsSchema:
     @pytest.mark.asyncio
     async def test_shape(self):
-        """Top-level: unguardedStateVars, uncoveredRfcRequirements, orphanRequirements, summary."""
-        mcp = _get_mcp_app(requirement_graph=_build_graph_with_rfc_gaps())
+        """The top level holds the three gap lists and the summary."""
+        from ivy_lsp.mcp.startup import start_mcp
+
+        graph = rfc_gaps_graph()
+        # Orphans are judged against the model: it declares the graph's actions.
+        mcp = start_mcp(
+            workspace_root="/tmp/test-workspace",
+            semantic_model=declaring_model(graph),
+            requirement_graph=graph,
+            _return_app=True,
+        )
         result = await mcp.call_tool("ivy_coverage", {"mode": "gaps"})
         parsed = json.loads(_extract_text(result))
         assert "unguardedStateVars" in parsed
@@ -411,7 +323,7 @@ class TestCoverageGapsSchema:
     @pytest.mark.asyncio
     async def test_summary_keys(self):
         """Summary has totalActions, totalRequirements, totalRfcReqs."""
-        mcp = _get_mcp_app(requirement_graph=_build_graph_with_rfc_gaps())
+        mcp = get_mcp_app(requirement_graph=rfc_gaps_graph())
         result = await mcp.call_tool("ivy_coverage", {"mode": "gaps"})
         parsed = json.loads(_extract_text(result))
         s = parsed["summary"]
@@ -429,7 +341,7 @@ class TestDependencyGraphSchema:
     @pytest.mark.asyncio
     async def test_node_shape(self):
         """Each node has id, type, label."""
-        mcp = _get_mcp_app(requirement_graph=_build_dependency_graph())
+        mcp = get_mcp_app(requirement_graph=_build_dependency_graph())
         result = await mcp.call_tool("ivy_visualize", {"mode": "dependencies"})
         parsed = json.loads(_extract_text(result))
         assert "nodes" in parsed
@@ -449,7 +361,7 @@ class TestStateMachineSchema:
     @pytest.mark.asyncio
     async def test_transition_shape(self):
         """Transitions have action field."""
-        mcp = _get_mcp_app(requirement_graph=_build_dependency_graph())
+        mcp = get_mcp_app(requirement_graph=_build_dependency_graph())
         result = await mcp.call_tool("ivy_visualize", {"mode": "state_machine"})
         parsed = json.loads(_extract_text(result))
         assert "nodes" in parsed
@@ -467,7 +379,7 @@ class TestAllToolsReturnJSON:
     @pytest.mark.asyncio
     async def test_capabilities_returns_json(self):
         """ivy_capabilities returns valid JSON."""
-        mcp = _get_mcp_app()
+        mcp = get_mcp_app()
         result = await mcp.call_tool("ivy_status", {"mode": "capabilities"})
         text = _extract_text(result)
         parsed = json.loads(text)
@@ -476,7 +388,7 @@ class TestAllToolsReturnJSON:
     @pytest.mark.asyncio
     async def test_extract_requirements_returns_json(self):
         """ivy_extract_requirements returns valid JSON."""
-        mcp = _get_mcp_app()
+        mcp = get_mcp_app()
         result = await mcp.call_tool(
             "ivy_extract_requirements",
             {"rfc_text": "The sender MUST send data."},
@@ -495,7 +407,7 @@ class TestErrorResponseConsistency:
     @pytest.mark.asyncio
     async def test_diagnostics_structural_error_has_success_field(self, tmp_path):
         """Error response has success: false and message key."""
-        mcp = _get_mcp_app(workspace_root=str(tmp_path))
+        mcp = get_mcp_app(workspace_root=str(tmp_path))
         result = await mcp.call_tool(
             "ivy_diagnostics",
             {"relative_path": "nonexistent.ivy", "mode": "structural"},
@@ -507,7 +419,7 @@ class TestErrorResponseConsistency:
     @pytest.mark.asyncio
     async def test_verify_error_has_success_field(self, tmp_path):
         """ivy_verify error response has success: false."""
-        mcp = _get_mcp_app(workspace_root=str(tmp_path))
+        mcp = get_mcp_app(workspace_root=str(tmp_path))
         result = await mcp.call_tool("ivy_verify", {"relative_path": "nonexistent.ivy"})
         parsed = json.loads(_extract_text(result))
         assert parsed["success"] is False
@@ -516,7 +428,7 @@ class TestErrorResponseConsistency:
     @pytest.mark.asyncio
     async def test_diagnostics_error_has_success_field(self, tmp_path):
         """ivy_diagnostics error response has success: false."""
-        mcp = _get_mcp_app(workspace_root=str(tmp_path))
+        mcp = get_mcp_app(workspace_root=str(tmp_path))
         result = await mcp.call_tool(
             "ivy_diagnostics", {"relative_path": "nonexistent.ivy"}
         )
@@ -534,7 +446,7 @@ class TestLayeredOverview:
     @pytest.mark.asyncio
     async def test_returns_valid_json(self):
         """ivy_visualize (mode=layers) returns parseable JSON."""
-        mcp = _get_mcp_app(requirement_graph=_build_test_graph())
+        mcp = get_mcp_app(requirement_graph=tagged_graph())
         result = await mcp.call_tool("ivy_visualize", {"mode": "layers"})
         parsed = json.loads(_extract_text(result))
         assert isinstance(parsed, dict)
@@ -544,7 +456,7 @@ class TestSmartSuggestions:
     @pytest.mark.asyncio
     async def test_empty_workspace_no_crash(self):
         """ivy_quality (mode=suggestions) with no params -> valid JSON, no crash."""
-        mcp = _get_mcp_app(requirement_graph=_build_test_graph())
+        mcp = get_mcp_app(requirement_graph=tagged_graph())
         result = await mcp.call_tool("ivy_quality", {"mode": "suggestions"})
         parsed = json.loads(_extract_text(result))
         assert isinstance(parsed, dict)
@@ -555,7 +467,7 @@ class TestSmartSuggestions:
 # ---------------------------------------------------------------------------
 
 
-class TestP1RequirementCoverageUncoveredIds:
+class TestRequirementCoverageUncoveredIds:
     """Test the uncovered_ids field added to ivy_coverage (mode=stats)."""
 
     def test_uncovered_ids_present(self):
@@ -583,27 +495,27 @@ class TestP1RequirementCoverageUncoveredIds:
         assert "r:1" not in uncovered_ids
 
 
-class TestP1DiagnosticsFileField:
+class TestDiagnosticsFileField:
     """Test that ivy_diagnostics adds file field to each diagnostic."""
 
     @pytest.mark.asyncio
     async def test_diagnostics_include_file_per_diagnostic(self, tmp_path):
         """Each diagnostic dict has a file field."""
         (tmp_path / "test.ivy").write_text("type cid\n")  # missing #lang
-        mcp = _get_mcp_app(workspace_root=str(tmp_path))
+        mcp = get_mcp_app(workspace_root=str(tmp_path))
         result = await mcp.call_tool("ivy_diagnostics", {"relative_path": "test.ivy"})
         parsed = json.loads(_extract_text(result))
         for d in parsed["diagnostics"]:
             assert "file" in d, f"Diagnostic missing 'file' field: {d}"
 
 
-class TestP1ModelSummarySortLimit:
+class TestModelSummarySortLimit:
     """Test sort_by and limit params on ivy_model_summary."""
 
     @pytest.mark.asyncio
     async def test_model_summary_limit(self):
         """limit=1 on 2 actions -> 1 row + hasMore=True."""
-        mcp = _get_mcp_app(requirement_graph=_build_test_graph())
+        mcp = get_mcp_app(requirement_graph=tagged_graph())
         result = await mcp.call_tool("ivy_visualize", {"mode": "summary", "limit": 1})
         parsed = json.loads(_extract_text(result))
         assert len(parsed["rows"]) == 1
@@ -612,7 +524,7 @@ class TestP1ModelSummarySortLimit:
     @pytest.mark.asyncio
     async def test_model_summary_sort_by_name(self):
         """sort_by='name' -> rows sorted alphabetically by actionName."""
-        mcp = _get_mcp_app(requirement_graph=_build_test_graph())
+        mcp = get_mcp_app(requirement_graph=tagged_graph())
         result = await mcp.call_tool(
             "ivy_visualize", {"mode": "summary", "sort_by": "name"}
         )
@@ -621,7 +533,7 @@ class TestP1ModelSummarySortLimit:
         assert names == sorted(names)
 
 
-class TestP1CoveragePerLevelPercent:
+class TestCoveragePerLevelPercent:
     """Test that by_level/by_layer entries have coverage_percent."""
 
     def test_by_level_has_coverage_percent(self):

@@ -18,7 +18,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 from unittest.mock import MagicMock
 
 import pytest
@@ -32,6 +32,8 @@ from ivy_lsp.core.indexer.include_resolver import IncludeResolver
 from ivy_lsp.core.indexer.workspace_indexer import WorkspaceIndexer
 from ivy_lsp.core.parsing.fallback_parser import FallbackOnlyParser
 from ivy_lsp.core.parsing.symbols import IvySymbol
+from ivy_lsp.core.semantic.model import SemanticModel
+from ivy_lsp.core.semantic.nodes import SymbolNode
 
 SEND = """#lang ivy1.7
 
@@ -94,8 +96,24 @@ def _graph_of(root: Path) -> Any:
     return _bare_indexer(root).requirement_graph
 
 
-def _sym(name: str, kind: SymbolKind, path: str, line: int) -> IvySymbol:
-    return IvySymbol(name=name, kind=kind, range=(line, 0, line, 10), file_path=path)
+def _action(name: str, path: str, line: int) -> IvySymbol:
+    return IvySymbol(
+        name=name,
+        kind=SymbolKind.Method,
+        range=(line, 0, line, 10),
+        file_path=path,
+        decl_keyword="action",
+    )
+
+
+def _variable(name: str, path: str, line: int) -> IvySymbol:
+    return IvySymbol(
+        name=name,
+        kind=SymbolKind.Variable,
+        range=(line, 0, line, 10),
+        file_path=path,
+        decl_keyword="individual",
+    )
 
 
 def _reindex(indexer: WorkspaceIndexer, path: str) -> None:
@@ -109,7 +127,7 @@ def _req(path: str, line: int, action: str, formula: str = "true") -> Requiremen
         kind="require",
         formula_text=formula,
         line=line,
-        col=0,
+        start_col=0,
         file=path,
         monitor_action=action,
         mixin_kind="before",
@@ -122,10 +140,34 @@ def _nodes_named(nodes: Dict[str, Any], qualified_name: str) -> List[Any]:
 
 
 class _FakeServer:
-    def __init__(self, graph: Any, root: Path) -> None:
+    def __init__(self, graph: Any, root: Path, model: Any = None) -> None:
         self.indexer = type("I", (), {"requirement_graph": graph})()
         self.initializing = False
         self.workspace_root = str(root)
+        self.exclude_paths = ()
+        self.semantic_model = model
+
+
+def _declaring(*actions: Tuple[str, str, int]) -> SemanticModel:
+    """A model declaring each ``(qualified name, file, line)`` action."""
+    model = SemanticModel()
+    for name, path, line in actions:
+        model.update_file(
+            path,
+            [
+                SymbolNode(
+                    id=f"{path}:{line}:{name}",
+                    name=name.rsplit(".", 1)[-1],
+                    qualified_name=name,
+                    kind="action",
+                    file=path,
+                    line=line,
+                )
+            ],
+            [],
+            "tier1",
+        )
+    return model
 
 
 @pytest.fixture
@@ -192,7 +234,9 @@ class TestTheScanNamesEachNodeWithinItsProtocol:
         quic = paths[QUIC]
 
         reads = {d for s, t, d in graph.edges if t == EdgeType.READS and quic in s}
-        writes = {d for s, t, d in graph.edges if t == EdgeType.WRITES and quic in s}
+        writes = {
+            d for s, t, d in graph.edges if t == EdgeType.WRITES and s == "quic/send"
+        }
         assert reads == {"quic/sent_flag"}
         assert writes == {"quic/sent_flag", "quic/counter"}
 
@@ -233,7 +277,7 @@ class TestASharedNodeShowsItsFirstDeclaration:
         for order in ((first, 9), (second, 3)), ((second, 3), (first, 9)):
             graph = _graph_of(root)
             graph.populate_actions_from_symbols(
-                [_sym(FRAME, SymbolKind.Method, p, line) for p, line in order]
+                [_action(FRAME, p, line) for p, line in order]
             )
             shown.append([(n.file, n.line) for n in _nodes_named(graph.actions, FRAME)])
 
@@ -245,10 +289,7 @@ class TestASharedNodeShowsItsFirstDeclaration:
         shown = []
         for order in ((first, 9), (second, 3)), ((second, 3), (first, 9)):
             graph = _graph_of(root)
-            graph.populate_state_vars(
-                {"quic": {FRAME}},
-                [_sym(FRAME, SymbolKind.Variable, p, line) for p, line in order],
-            )
+            graph.populate_state_vars([_variable(FRAME, p, line) for p, line in order])
             shown.append(
                 [(n.file, n.line) for n in _nodes_named(graph.state_vars, FRAME)]
             )
@@ -261,8 +302,8 @@ class TestASharedNodeShowsItsFirstDeclaration:
         graph = _graph_of(root)
         graph.populate_actions_from_symbols(
             [
-                _sym(FRAME, SymbolKind.Method, first, 12),
-                _sym(FRAME, SymbolKind.Method, first, 4),
+                _action(FRAME, first, 12),
+                _action(FRAME, first, 4),
             ]
         )
 
@@ -303,7 +344,7 @@ class TestASharedNodeShowsItsFirstDeclaration:
         graph = _graph_of(root)
         graph.add_file_requirements(second, [_req(second, 20, FRAME)])
         graph.populate_actions_from_symbols([])
-        graph.populate_actions_from_symbols([_sym(FRAME, SymbolKind.Method, first, 7)])
+        graph.populate_actions_from_symbols([_action(FRAME, first, 7)])
 
         assert [(n.file, n.line) for n in _nodes_named(graph.actions, FRAME)] == [
             (first, 7)
@@ -323,9 +364,7 @@ class TestEveryRouteNamesNodesWithinTheirProtocol:
         for proto in ("quic", "bgp"):
             path = str(root / f"protocol-testing/{proto}/{proto}_send.ivy")
             graph = _graph_of(root)
-            graph.populate_actions_from_symbols(
-                [_sym("send", SymbolKind.Method, path, 5)]
-            )
+            graph.populate_actions_from_symbols([_action("send", path, 5)])
             graphs.append(graph)
         merged = ScopedRequirementModel()
         for graph in graphs:
@@ -340,7 +379,7 @@ class TestEveryRouteNamesNodesWithinTheirProtocol:
         indexer.replace_requirement_graph(ScopedRequirementModel())
         path = str(root / "protocol-testing/quic/quic_send.ivy")
         graph = indexer.requirement_graph
-        graph.populate_actions_from_symbols([_sym("send", SymbolKind.Method, path, 5)])
+        graph.populate_actions_from_symbols([_action("send", path, 5)])
 
         assert "quic/send" in graph.actions
 
@@ -369,7 +408,7 @@ class TestEveryRouteNamesNodesWithinTheirProtocol:
         root = _root(tmp_path)
         graph = _graph_of(root)
         bgp = str(root / "protocol-testing/bgp/bgp_stack/bgp_frame.ivy")
-        graph.populate_actions_from_symbols([_sym(FRAME, SymbolKind.Method, bgp, 3)])
+        graph.populate_actions_from_symbols([_action(FRAME, bgp, 3)])
         test = str(root / "protocol-testing/quic/quic_tests/quic_server_test.ivy")
         enrich_requirement_graph(graph, self._compile(test, FRAME))
 
@@ -422,28 +461,27 @@ class TestALookupByNameResolvesInTheAskersProtocol:
         reads = [d for s, t, d in graph.edges if t == EdgeType.READS and quic in s]
         assert reads == []
 
-    def test_an_orphan_is_judged_in_the_requirements_protocol(self, tmp_path):
+    # An orphan is the exception: it is judged against every protocol's
+    # declarations, by qualified name, never against the graph's nodes.
+
+    def test_an_orphan_is_judged_against_every_protocols_declarations(self, tmp_path):
         from ivy_lsp.lsp.viz_coverage import handle_coverage_gaps
 
         root = _root(tmp_path)
         graph = _bare_indexer(root).requirement_graph
         quic = str(root / "protocol-testing/quic/quic_stack/quic_mon.ivy")
-        graph.add_file_requirements(quic, [_req(quic, 3, "only_bgp")])
-        bgp_test = str(root / "protocol-testing/bgp/bgp_tests/bgp_test.ivy")
-        enrich_requirement_graph(
-            graph,
-            CompiledModuleIR(
-                actions={"only_bgp": ActionIR(name="only_bgp", is_exported=True)},
-                success=True,
-                source_file=bgp_test,
-            ),
+        graph.add_file_requirements(
+            quic, [_req(quic, 3, "only_bgp"), _req(quic, 5, "nowhere")]
+        )
+        bgp = str(root / "protocol-testing/bgp/bgp_stack/bgp_only.ivy")
+
+        result = handle_coverage_gaps(
+            _FakeServer(graph, root, _declaring(("only_bgp", bgp, 2))), {}
         )
 
-        result = handle_coverage_gaps(_FakeServer(graph, root), {})
+        assert [o["id"] for o in result["orphanRequirements"]] == [f"{quic}:5"]
 
-        assert [o["id"] for o in result["orphanRequirements"]] == [f"{quic}:3"]
-
-    def test_a_target_its_own_protocol_declares_is_no_orphan(self, tmp_path):
+    def test_a_compile_found_action_declares_nothing(self, tmp_path):
         from ivy_lsp.lsp.viz_coverage import handle_coverage_gaps
 
         root = _root(tmp_path)
@@ -459,29 +497,33 @@ class TestALookupByNameResolvesInTheAskersProtocol:
                 source_file=quic_test,
             ),
         )
+        other = str(root / "protocol-testing/quic/quic_stack/quic_other.ivy")
 
-        result = handle_coverage_gaps(_FakeServer(graph, root), {})
+        result = handle_coverage_gaps(
+            _FakeServer(graph, root, _declaring(("recv", other, 1))), {}
+        )
 
-        assert result["orphanRequirements"] == []
+        assert [o["id"] for o in result["orphanRequirements"]] == [f"{quic}:3"]
 
-    def test_the_orphaned_hook_hint_is_judged_in_the_requirements_protocol(
-        self, tmp_path
-    ):
+    def test_the_orphaned_hook_hint_is_judged_against_every_protocol(self, tmp_path):
+        from ivy_lsp.core.analysis.orphan_basis import orphan_basis
         from ivy_lsp.core.coverage_hints import compute_coverage_hints
 
-        # Filled by hand: the scan admits a monitor block as a symbol of its
-        # target's name, which would make quic's own file declare the target.
         root = _root(tmp_path)
         graph = _graph_of(root)
         quic = str(root / "protocol-testing/quic/quic_stack/quic_mon.ivy")
-        graph.add_file_requirements(quic, [_req(quic, 3, "only_bgp")])
-        bgp = str(root / "protocol-testing/bgp/bgp_stack/bgp_only.ivy")
-        graph.populate_actions_from_symbols(
-            [_sym("only_bgp", SymbolKind.Method, bgp, 2)]
+        graph.add_file_requirements(
+            quic, [_req(quic, 3, "only_bgp"), _req(quic, 5, "nowhere")]
         )
+        bgp = str(root / "protocol-testing/bgp/bgp_stack/bgp_only.ivy")
+        basis = orphan_basis(_declaring(("only_bgp", bgp, 2)))
 
-        codes = [h.code for h in compute_coverage_hints(graph, quic)]
-        assert "ivy.monitor.orphanedHook" in codes
+        hints = [
+            h.line
+            for h in compute_coverage_hints(graph, quic, basis=basis)
+            if h.code == "ivy.monitor.orphanedHook"
+        ]
+        assert hints == [5]
 
     def test_code_lenses_count_the_open_documents_protocol(self, three_protocols):
         from ivy_lsp.lsp.ui.code_lens import compute_code_lenses
@@ -683,7 +725,9 @@ async def _call(graph: Any, root: Path, tool: str, args: dict) -> dict:
 
 def _own_protocol(entry: dict, root: Path) -> str:
     """The protocol directory an entry's own file sits under."""
-    rel = os.path.relpath(entry["file"], root).split(os.sep)
+    # The summary's rows name a file under the root relative to it.
+    file = os.path.join(root, entry["file"])
+    rel = os.path.relpath(file, root).split(os.sep)
     return rel[1] if rel[0] == "protocol-testing" else ""
 
 

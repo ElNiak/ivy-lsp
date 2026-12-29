@@ -1,6 +1,7 @@
-"""A stand-in for the standard library's ``urllib.request.urlopen``.
+"""A stand-in for the opening of an address in the standard library.
 
-Tests that keep the network out patch this public name, never an engine
+``urllib.request.urlopen`` and every opener built by hand end in the one method
+``URLOPEN`` names. Tests that keep the network out patch it, never an engine
 module's private fetch function::
 
     with patch(URLOPEN, side_effect=respond_with(text)) as network:
@@ -16,11 +17,13 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
-URLOPEN = "urllib.request.urlopen"
+URLOPEN = "urllib.request.OpenerDirector.open"
 
 
 class FakeResponse:
     """The part of an HTTP response the engine's fetchers read."""
+
+    status = 200
 
     def __init__(self, body: bytes) -> None:
         self._body = body

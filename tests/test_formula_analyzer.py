@@ -5,7 +5,12 @@ Covers text-based extraction (extract_state_var_references_text).
 
 from __future__ import annotations
 
-from ivy_lsp.core.analysis.formula_analyzer import extract_state_var_references_text
+import pytest
+
+from ivy_lsp.core.analysis.formula_analyzer import (
+    extract_state_var_references_text,
+    match_state_var,
+)
 
 # ===================================================================
 # extract_state_var_references_text  (text-based / light-mode)
@@ -53,13 +58,13 @@ class TestExtractStateVarReferencesText:
         result = extract_state_var_references_text("sent_pkt(C, N)", set())
         assert result == []
 
-    # 7. Suffix segment matching: known_vars has "sent_pkt", formula has
-    #    "frame.ack.sent_pkt" -- the function should match via suffix.
-    def test_suffix_segment_matching(self):
+    # 7. The end of a dotted name is another declaration's name: known_vars has
+    #    "sent_pkt", and "frame.ack.sent_pkt" does not read it.
+    def test_no_suffix_matching(self):
         result = extract_state_var_references_text(
-            "frame.ack.sent_pkt(C, N)", {"sent_pkt"}
+            "frame.ack.sent_pkt(C, N)", {"sent_pkt", "ack.sent_pkt", "ack"}
         )
-        assert "sent_pkt" in result
+        assert result == []
 
     # 8. Deduplication: same var referenced multiple times
     def test_deduplication(self):
@@ -88,22 +93,24 @@ class TestExtractStateVarReferencesText:
         )
         assert result == []
 
-    def test_suffix_middle_segment_matching(self):
-        """Known 'ack.sent_pkt' matches middle-to-end suffix of 'frame.ack.sent_pkt'.
-
-        Suffix matching allows inner segments to match against longer dotted paths.
-        """
+    def test_a_field_reads_the_longest_prefix_that_is_known(self):
+        """``frame.ack.sent_pkt`` is a field of ``frame.ack``, not of ``frame``."""
         result = extract_state_var_references_text(
-            "frame.ack.sent_pkt(C, N)", {"ack.sent_pkt"}
+            "frame.ack.sent_pkt(C, N)", {"frame", "frame.ack"}
         )
-        assert "ack.sent_pkt" in result
+        assert result == ["frame.ack"]
 
-    def test_individual_part_matching(self):
-        """Each individual dotted segment is also checked against known_vars."""
+    @pytest.mark.parametrize("name", ["fml:x", "loc:x", "prm:x"])
+    def test_a_name_ivys_parser_marks_as_local_never_matches(self, name):
+        """Neither does the part of it after the ``:``, nor the part before."""
         result = extract_state_var_references_text(
-            "frame.ack.sent_pkt(C, N)", {"frame"}
+            f"seen({name}) & {name}.src = x.src", {"x", "fml", "loc", "prm", "seen"}
         )
-        assert "frame" in result
+        assert result == ["seen", "x"]
+
+    def test_a_field_of_an_applied_name_is_not_a_name(self):
+        result = extract_state_var_references_text("sent(C).src = Y", {"src", "sent"})
+        assert result == ["sent"]
 
     def test_no_partial_identifier_match(self):
         """'pkt' should NOT match inside 'sent_pkt' as a standalone token.
@@ -132,32 +139,22 @@ class TestExtractStateVarReferencesText:
         )
         assert result == ["beta", "alpha", "gamma"]
 
-    def test_both_full_and_suffix_deduplication(self):
-        """Duplicate matches from standalone and suffix are deduplicated.
-
-        If 'sent_pkt' appears both as a standalone token and as a suffix
-        of 'frame.sent_pkt', it should only appear once.
-        """
+    def test_a_name_and_its_field_are_one_reference(self):
+        """'sent_pkt' alone and as the prefix of 'sent_pkt.src' appears once."""
         result = extract_state_var_references_text(
-            "sent_pkt(X) & frame.sent_pkt(Y)", {"sent_pkt"}
+            "sent_pkt(X) & sent_pkt.src(Y)", {"sent_pkt"}
         )
         assert result == ["sent_pkt"]
 
-    def test_full_dotted_and_suffix_both_in_known_vars(self):
-        """Full dotted path match triggers continue, skipping suffix processing.
-
-        When the full dotted path matches as a token, the `continue`
-        statement skips suffix and individual-part processing.  So only the
-        full match is returned even though 'sent_pkt' is also in known_vars.
-        """
+    def test_the_whole_name_wins_over_its_parts(self):
+        """Only the whole match is returned, though its prefix and its end are known."""
         result = extract_state_var_references_text(
             "frame.ack.sent_pkt(C, N)",
-            {"frame.ack.sent_pkt", "sent_pkt"},
+            {"frame.ack.sent_pkt", "frame", "sent_pkt"},
         )
-        # Full match triggers `continue`, so suffix 'sent_pkt' is NOT reached
         assert result == ["frame.ack.sent_pkt"]
 
-    def test_full_dotted_and_suffix_in_separate_tokens(self):
+    def test_a_whole_name_and_its_last_part_in_separate_tokens(self):
         """Full dotted path and plain occurrence as separate tokens are both found.
 
         When the full dotted path and a plain occurrence both appear as
@@ -169,3 +166,22 @@ class TestExtractStateVarReferencesText:
         )
         assert "frame.ack.sent_pkt" in result
         assert "sent_pkt" in result
+
+
+@pytest.mark.parametrize(
+    ("name", "known", "found"),
+    [
+        ("m[k]", {"m", "k"}, "m"),
+        ("m[k.l].fld", {"m", "k", "fld"}, "m"),
+        ("a.m[k].fld", {"a", "a.m"}, "a.m"),
+        ("m[n[k]].fld", {"m", "n"}, "m"),
+        # A declared name with brackets is the longer one.
+        ("m[k.l].fld", {"m", "m[k.l]"}, "m[k.l]"),
+        ("m[k].fld", {"m[k].fld", "m"}, "m[k].fld"),
+        ("m[k].fld", {"k", "fld", "m[j]"}, None),
+        ("fml:m[k]", {"m", "k"}, None),
+        ("m[k", {"k"}, None),
+    ],
+)
+def test_a_name_with_brackets_is_cut_step_by_step(name, known, found):
+    assert match_state_var(name, known) == found

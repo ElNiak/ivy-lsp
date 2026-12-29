@@ -26,17 +26,25 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
-from _silent_handlers import find_silent_broad_handlers
-from test_compile_own_layer_dir import _clash_workspace, _manager, _only, _spied_records
-from test_compile_queue_manager import _as_stored, _Harness, _queue
-from test_ivy_install_gate import _app_payload
 
 import ivy_lsp
 from ivy_lsp.core.compilation import compiler_manager as cm
 from ivy_lsp.core.compilation.ir import CompiledModuleIR, LabeledFormulaIR
 from ivy_lsp.core.semantic.snapshots import ModuleSnapshot
 from ivy_lsp.mcp import client as sidecar_client
+from tests.helpers.assumptions_tool import (
+    OneResultManager,
+    OSErrorManager,
+    RecordingManager,
+    assumptions,
+    state_and_context,
+)
+from tests.helpers.compile_queue import CompileHarness, as_stored, compile_queue
+from tests.helpers.layered_workspace import clash_workspace
 from tests.helpers.mcp_helpers import extract_text
+from tests.helpers.real_compiles import manager_over, only_record, spied_records
+from tests.helpers.reply import app_payload
+from tests.helpers.started_threads import wait_for
 
 pytestmark = pytest.mark.unit
 
@@ -44,48 +52,22 @@ _PKG = Path(ivy_lsp.__file__).resolve().parent
 _CM_TARGET = "ivy_lsp.core.compilation.compiler_manager.CompilerManager"
 
 
-def _state_context(root: Path, **state_kwargs):
-    """A standalone-server state and the tool context it builds."""
-    from ivy_lsp.mcp.server import McpServerState
-
-    state = McpServerState(root=str(root), **state_kwargs)
-    return state, state.build_tool_context()
-
-
-async def _assumptions(ctx, **args) -> dict:
-    """Call ``ivy_assumptions`` through a real FastMCP app over *ctx*."""
-    from ivy_lsp.mcp.server import create_mcp_app
-
-    result = await create_mcp_app(ctx).call_tool("ivy_assumptions", args)
-    return json.loads(extract_text(result))
-
-
-class _RecordingManager:
-    """A compiler manager that records each compile's thread and path."""
-
-    def __init__(self) -> None:
-        self.calls: list[tuple[str, str]] = []
-
-    def compile_sync(self, source: str, filepath: str) -> CompiledModuleIR:
-        self.calls.append((threading.current_thread().name, filepath))
-        return CompiledModuleIR(success=True, source_file=filepath)
-
-
 # -- the colliding basename, through the manager -----------------------------
 
 
 async def test_a_colliding_basename_compiles_against_its_own_layer(tmp_path):
     """Layer quic's test sees quic's ``shared.ivy``; the flat root holds apt's."""
-    pytest.importorskip("ivy.ivy_compiler")
-    ws, resolver = _clash_workspace(tmp_path)
-    mgr = _manager(resolver)
+    import ivy.ivy_compiler  # noqa: F401
+
+    ws, resolver = clash_workspace(tmp_path)
+    mgr = manager_over(resolver)
     try:
-        _, ctx = _state_context(
-            ws, staging_dir=resolver._staging_dir, resolver=resolver
+        _, ctx = state_and_context(
+            ws, staging_dir=resolver.staging_dir, resolver=resolver
         )
         ctx.compiler_manager = mgr
-        with _spied_records() as records:
-            payload = await _assumptions(
+        with spied_records() as records:
+            payload = await assumptions(
                 ctx, relative_path="protocol-testing/quic/quic_test.ivy", mode="list"
             )
     finally:
@@ -102,7 +84,7 @@ async def test_a_colliding_basename_compiles_against_its_own_layer(tmp_path):
     assert payload["axiom_count"] == 0
     assert isinstance(payload["uninterpreted_sorts"], list)
     assert "extract" in payload["isolates"]
-    completed = _only(records, "Compilation completed")["data"]
+    completed = only_record(records, "Compilation completed")["data"]
     assert completed["success"] is True
     assert completed["staging"] == "layer:quic"
 
@@ -164,7 +146,10 @@ async def test_a_call_with_a_sidecar_port_runs_locally(caplog):
             "ivy_lsp.mcp.tools.call_sidecar_once", new_callable=AsyncMock
         ) as sent:
             result = await _try_sidecar_delegation(
-                "ivy_assumptions", {"relative_path": "a.ivy"}, 360.0
+                "ivy_assumptions",
+                {"relative_path": "a.ivy"},
+                360.0,
+                call_id="test-call-1",
             )
     finally:
         sidecar_client.set_sidecar_host_selection(None, None)
@@ -180,10 +165,10 @@ async def test_a_call_with_a_sidecar_port_runs_locally(caplog):
 
 async def test_without_a_manager_the_tool_returns_a_plain_error(tmp_path):
     (tmp_path / "a.ivy").write_text("#lang ivy1.7\ntype t\n")
-    _, ctx = _state_context(tmp_path)
+    _, ctx = state_and_context(tmp_path)
     assert ctx.compiler_manager is None
 
-    payload = await _assumptions(ctx, relative_path="a.ivy")
+    payload = await assumptions(ctx, relative_path="a.ivy")
 
     assert payload["success"] is False
     assert "no compile manager" in payload["message"]
@@ -192,11 +177,11 @@ async def test_without_a_manager_the_tool_returns_a_plain_error(tmp_path):
 
 async def test_the_compile_runs_on_the_tool_executor_with_the_full_path(tmp_path):
     (tmp_path / "a.ivy").write_text("#lang ivy1.7\ntype t\n")
-    _, ctx = _state_context(tmp_path)
-    fake = _RecordingManager()
+    _, ctx = state_and_context(tmp_path)
+    fake = RecordingManager()
     ctx.compiler_manager = fake
 
-    payload = await _assumptions(ctx, relative_path="a.ivy", mode="list")
+    payload = await assumptions(ctx, relative_path="a.ivy", mode="list")
 
     assert payload["axiom_count"] == 0
     ((thread, filepath),) = fake.calls
@@ -209,7 +194,7 @@ def test_the_state_carries_its_manager_into_the_context(tmp_path):
     from ivy_lsp.mcp.context import ToolContext
 
     manager = object()
-    state, ctx = _state_context(tmp_path, compiler_manager=manager)
+    state, ctx = state_and_context(tmp_path, compiler_manager=manager)
 
     assert state.compiler_manager is manager
     assert ctx.compiler_manager is manager
@@ -222,15 +207,15 @@ def test_the_state_carries_its_manager_into_the_context(tmp_path):
 def _fake_indexer(root: Path) -> SimpleNamespace:
     """A Language Server's indexer, as the sidecar's bridge and the shutdown read it."""
     resolver = SimpleNamespace(
-        _staging_dir=str(root / "staging"),
-        _exclude_paths=(),
+        staging_dir=str(root / "staging"),
+        exclude_paths=(),
         find_all_ivy_files=lambda filter_active=False: [],
         resolve=lambda name, base: None,
         cleanup_staging=lambda: None,
     )
     return SimpleNamespace(
         resolver=resolver,
-        _workspace_root=str(root),
+        workspace_root=str(root),
         requirement_graph=None,
         request_stop=lambda: None,
     )
@@ -245,13 +230,13 @@ def _sidecar_server(root: Path, *, indexed: bool = True) -> SimpleNamespace:
     """
     (root / "a.ivy").write_text("#lang ivy1.7\ntype t\n")
     return SimpleNamespace(
-        _indexer=_fake_indexer(root) if indexed else None,
-        _workspace_context=None,
-        _semantic_model=None,
-        _initializing=False,
-        _analysis_pipeline=None,
-        _compiler_manager=_RecordingManager(),
-        _sidecar_compiler_manager=None,
+        indexer=_fake_indexer(root) if indexed else None,
+        workspace_context=None,
+        semantic_model=None,
+        initializing=False,
+        analysis_pipeline=None,
+        _compiler_manager=RecordingManager(),
+        sidecar_compiler_manager=None,
     )
 
 
@@ -277,21 +262,23 @@ async def test_a_sidecar_call_compiles_through_its_own_manager_never_the_servers
     reset_config()
     server = _sidecar_server(tmp_path)
     ctx = _sidecar_context(server, tmp_path)
-    own = _RecordingManager()
+    own = RecordingManager()
 
     with patch(_CM_TARGET, return_value=own) as made:
-        payload = await _assumptions(ctx, relative_path="a.ivy", mode="list")
+        payload = await assumptions(ctx, relative_path="a.ivy", mode="list")
 
     assert payload["axiom_count"] == 0, payload
-    # Built from the live resolver and staging folder, with the MCP process's keys.
+    # Built from the live resolver and staging folder, with the MCP process's keys;
+    # with jobs off, as a compile inside a tool call is that call's detail.
     made.assert_called_once()
     assert made.call_args.args == (str(tmp_path / "staging"),)
     assert made.call_args.kwargs == {
         "timeout": 77.0,
         "cache_ttl": 11.0,
         "max_concurrent": 3,
-        "resolver": server._indexer.resolver,
+        "resolver": server.indexer.resolver,
         "queue_timeout": 7.5,
+        "register_jobs": False,
     }
     ((_, filepath),) = own.calls
     assert os.path.realpath(filepath) == os.path.realpath(tmp_path / "a.ivy")
@@ -302,11 +289,13 @@ async def test_a_sidecar_call_compiles_through_its_own_manager_never_the_servers
 async def test_a_second_sidecar_call_reuses_the_sidecars_manager(tmp_path):
     server = _sidecar_server(tmp_path)
     ctx = _sidecar_context(server, tmp_path)
-    own = _RecordingManager()
+    own = RecordingManager()
 
     with patch(_CM_TARGET, return_value=own) as made:
-        await _assumptions(ctx, relative_path="a.ivy", mode="list")
-        await _assumptions(ctx, relative_path="a.ivy", mode="list")
+        await assumptions(ctx, relative_path="a.ivy", mode="list")
+        # Another call: the same one inside progress_retention is answered
+        # from the first's record, with no compile.
+        await assumptions(ctx, relative_path="a.ivy", mode="audit")
 
     made.assert_called_once()
     assert len(own.calls) == 2
@@ -349,7 +338,7 @@ async def test_a_sidecar_call_before_the_index_exists_builds_nothing(tmp_path):
     ctx = _sidecar_context(server, tmp_path)
 
     with patch(_CM_TARGET) as made:
-        payload = await _assumptions(ctx, relative_path="a.ivy", mode="list")
+        payload = await assumptions(ctx, relative_path="a.ivy", mode="list")
 
     assert payload["success"] is False
     assert "no workspace index yet" in payload["message"]
@@ -366,8 +355,8 @@ async def test_a_sidecar_manager_that_fails_to_build_points_at_the_servers_log(
     ctx = _sidecar_context(server, tmp_path)
 
     with patch(_CM_TARGET, side_effect=OSError("no scratch dir")) as made:
-        first = await _assumptions(ctx, relative_path="a.ivy", mode="list")
-        second = await _assumptions(ctx, relative_path="a.ivy", mode="list")
+        first = await assumptions(ctx, relative_path="a.ivy", mode="list")
+        second = await assumptions(ctx, relative_path="a.ivy", mode="list")
 
     assert first["success"] is False
     assert "could not build its compile manager" in first["message"]
@@ -462,13 +451,15 @@ def test_start_mcp_builds_the_manager_with_the_servers_keys(tmp_path, monkeypatc
 
     made.assert_called_once()
     assert made.call_args.args == (ctx.staging_dir,)
-    # The configured compile_cache_ttl (11), as the Language Server's.
+    # The configured compile_cache_ttl (11), as the Language Server's; with jobs
+    # off, as a compile inside a tool call is that call's detail.
     assert made.call_args.kwargs == {
         "timeout": 77.0,
         "cache_ttl": 11.0,
         "max_concurrent": 3,
         "resolver": ctx.include_resolver,
         "queue_timeout": 7.5,
+        "register_jobs": False,
     }
     assert ctx.include_resolver is not None
     assert ctx.compiler_manager is made.return_value
@@ -501,7 +492,7 @@ async def test_an_unchanged_closure_is_served_and_an_include_edit_compiles_again
     monkeypatch.setenv("IVY_LSP_COMPILE_CACHE_TTL", "600")
     (tmp_path / "inc.ivy").write_text("#lang ivy1.7\ntype t\n")
     (tmp_path / "top.ivy").write_text("#lang ivy1.7\ninclude inc\n")
-    harness = _Harness()
+    harness = CompileHarness()
     with patch.object(cm, "multiprocessing") as mp:
         mp.get_context.return_value.Pipe = harness.pipe
         mp.get_context.return_value.Process = harness.process
@@ -509,16 +500,16 @@ async def test_an_unchanged_closure_is_served_and_an_include_edit_compiles_again
         top = ctx.validate_path("top.ivy")
 
         harness.plan(top, finish_after=0.0, payload=_ir_with_axioms(1))
-        first = await _assumptions(ctx, relative_path="top.ivy", mode="list")
+        first = await assumptions(ctx, relative_path="top.ivy", mode="list")
         # Planned so that a compile, if one starts, ends at once.
         harness.plan(top, finish_after=0.0, payload=_ir_with_axioms(1))
-        served = await _assumptions(ctx, relative_path="top.ivy", mode="list")
+        served = await assumptions(ctx, relative_path="top.ivy", mode="list")
         harness.plans.pop(top, None)
         assert len(harness.procs_for(top)) == 1
 
         (tmp_path / "inc.ivy").write_text("#lang ivy1.7\ntype t\naxiom true\n")
         harness.plan(top, finish_after=0.0, payload=_ir_with_axioms(2))
-        third = await _assumptions(ctx, relative_path="top.ivy", mode="list")
+        third = await assumptions(ctx, relative_path="top.ivy", mode="list")
 
     counts = (first["axiom_count"], served["axiom_count"], third["axiom_count"])
     assert counts == (1, 1, 2)
@@ -532,7 +523,7 @@ def test_the_servers_manager_returns_its_cached_compile_without_a_process(
     source = "#lang ivy1.7\ninclude inc\n"
     (tmp_path / "inc.ivy").write_text("#lang ivy1.7\ntype t\n")
     (tmp_path / "top.ivy").write_text(source)
-    harness = _Harness()
+    harness = CompileHarness()
     with patch.object(cm, "multiprocessing") as mp:
         mp.get_context.return_value.Pipe = harness.pipe
         mp.get_context.return_value.Process = harness.process
@@ -545,7 +536,7 @@ def test_the_servers_manager_returns_its_cached_compile_without_a_process(
         harness.plan(top, finish_after=0.0)
         second = manager.compile_sync(source, top)
 
-    assert _as_stored(second) == _as_stored(first)
+    assert as_stored(second) == as_stored(first)
     assert len(harness.procs_for(top)) == 1
 
 
@@ -555,9 +546,14 @@ def test_a_returned_app_does_not_leak_its_compile_scratch_dir(tmp_path):
     assert os.path.isdir(scratch)
 
     del app, ctx
-    gc.collect()
 
-    assert not os.path.exists(scratch)
+    def removed() -> bool:
+        # While another thread runs a collection this one returns at once with nothing
+        # collected, and in a long run an earlier test can have left such a thread.
+        gc.collect()
+        return not os.path.exists(scratch)
+
+    wait_for(removed)
 
 
 def test_start_mcp_shuts_its_manager_down_when_serving_ends(tmp_path, monkeypatch):
@@ -585,14 +581,17 @@ async def test_two_calls_on_one_file_queue_and_both_compile(tmp_path):
     from ivy_lsp.mcp.server import create_mcp_app
 
     (tmp_path / "a.ivy").write_text("#lang ivy1.7\ntype t\n")
-    with _queue(timeout=5.0, cache_ttl=0.0, queue_timeout=5.0) as (mgr, h):
-        _, ctx = _state_context(tmp_path, compiler_manager=mgr)
+    with compile_queue(timeout=5.0, cache_ttl=0.0, queue_timeout=5.0) as (mgr, h):
+        _, ctx = state_and_context(tmp_path, compiler_manager=mgr)
         path = ctx.validate_path("a.ivy")
         h.plan(path, finish_after=0.3)
         app = create_mcp_app(ctx)
 
-        async def call():
-            result = await app.call_tool("ivy_assumptions", {"relative_path": "a.ivy"})
+        async def call(mode):
+            # Two calls, not one call twice: the same call would wait on
+            # the first's record and compile nothing.
+            args = {"relative_path": "a.ivy", "mode": mode}
+            result = await app.call_tool("ivy_assumptions", args)
             return json.loads(extract_text(result))
 
         async def plan_the_second():
@@ -600,7 +599,9 @@ async def test_two_calls_on_one_file_queue_and_both_compile(tmp_path):
                 await asyncio.sleep(0.01)
             h.plan(path, finish_after=0.0)
 
-        first, second, _ = await asyncio.gather(call(), call(), plan_the_second())
+        first, second, _ = await asyncio.gather(
+            call("audit"), call("list"), plan_the_second()
+        )
         procs = h.procs_for(path)
 
     assert "success" not in first, first
@@ -622,15 +623,15 @@ async def test_a_call_timed_out_in_the_queue_never_compiles(tmp_path, monkeypatc
     monkeypatch.setenv("IVY_LSP_TOOL_TIMEOUT_IVY_ASSUMPTIONS", "1")
     reset_config()
     (tmp_path / "a.ivy").write_text("#lang ivy1.7\ntype t\n")
-    with _queue(timeout=5.0, cache_ttl=0.0, queue_timeout=5.0) as (mgr, h):
-        _, ctx = _state_context(tmp_path, compiler_manager=mgr)
+    with compile_queue(timeout=5.0, cache_ttl=0.0, queue_timeout=5.0) as (mgr, h):
+        _, ctx = state_and_context(tmp_path, compiler_manager=mgr)
         path = ctx.validate_path("a.ivy")
         h.plan(path, finish_after=1.6)  # the first holds its turn past 1 s
         app = create_mcp_app(ctx)
 
         async def call():
             result = await app.call_tool("ivy_assumptions", {"relative_path": "a.ivy"})
-            return _app_payload(result)
+            return app_payload(result)
 
         first = asyncio.create_task(call())
         await _wait_for_procs(h, path, 1)
@@ -652,24 +653,24 @@ async def test_a_waiting_call_compiles_the_text_after_its_wait(tmp_path, monkeyp
     from ivy_lsp.mcp.server import create_mcp_app
 
     sources = []
-    real_process = _Harness.process
+    real_process = CompileHarness.process
 
     def recording(self, target=None, args=(), daemon=None):
         sources.append(args[0])
         return real_process(self, target=target, args=args, daemon=daemon)
 
-    monkeypatch.setattr(_Harness, "process", recording)
+    monkeypatch.setattr(CompileHarness, "process", recording)
     top = tmp_path / "a.ivy"
     top.write_text("#lang ivy1.7\ntype before\n")
-    with _queue(timeout=5.0, cache_ttl=0.0, queue_timeout=5.0) as (mgr, h):
-        _, ctx = _state_context(tmp_path, compiler_manager=mgr)
+    with compile_queue(timeout=5.0, cache_ttl=0.0, queue_timeout=5.0) as (mgr, h):
+        _, ctx = state_and_context(tmp_path, compiler_manager=mgr)
         path = ctx.validate_path("a.ivy")
         h.plan(path, finish_after=0.5)
         app = create_mcp_app(ctx)
 
         async def call():
             result = await app.call_tool("ivy_assumptions", {"relative_path": "a.ivy"})
-            return _app_payload(result)
+            return app_payload(result)
 
         first = asyncio.create_task(call())
         await _wait_for_procs(h, path, 1)
@@ -689,7 +690,7 @@ class _RendezvousManager:
         self.entered = {"a.ivy": threading.Event(), "b.ivy": threading.Event()}
         self.saw_the_other: dict[str, bool] = {}
 
-    def compile_sync(self, source: str, filepath: str) -> CompiledModuleIR:
+    def compile_sync(self, source, filepath, cancelled=None) -> CompiledModuleIR:
         name = os.path.basename(filepath)
         other = "b.ivy" if name == "a.ivy" else "a.ivy"
         self.entered[name].set()
@@ -700,25 +701,17 @@ class _RendezvousManager:
 async def test_calls_on_two_files_run_at_once(tmp_path):
     for name in ("a.ivy", "b.ivy"):
         (tmp_path / name).write_text("#lang ivy1.7\ntype t\n")
-    _, ctx = _state_context(tmp_path)
+    _, ctx = state_and_context(tmp_path)
     fake = _RendezvousManager()
     ctx.compiler_manager = fake
 
     payloads = await asyncio.gather(
-        _assumptions(ctx, relative_path="a.ivy"),
-        _assumptions(ctx, relative_path="b.ivy"),
+        assumptions(ctx, relative_path="a.ivy"),
+        assumptions(ctx, relative_path="b.ivy"),
     )
 
     assert all("success" not in p for p in payloads), payloads
     assert fake.saw_the_other == {"a.ivy": True, "b.ivy": True}
-
-
-class _OneResultManager:
-    def __init__(self, ir: CompiledModuleIR) -> None:
-        self.ir = ir
-
-    def compile_sync(self, source: str, filepath: str) -> CompiledModuleIR:
-        return self.ir
 
 
 _NEVER_RAN = [
@@ -739,11 +732,11 @@ async def test_a_compile_that_never_ran_is_not_called_a_compile_error(
     tmp_path, errors, fields, said
 ):
     (tmp_path / "a.ivy").write_text("#lang ivy1.7\ntype t\n")
-    _, ctx = _state_context(tmp_path)
+    _, ctx = state_and_context(tmp_path)
     ir = CompiledModuleIR.empty("a.ivy", errors=errors, **fields)
-    ctx.compiler_manager = _OneResultManager(ir)
+    ctx.compiler_manager = OneResultManager(ir)
 
-    payload = await _assumptions(ctx, relative_path="a.ivy")
+    payload = await assumptions(ctx, relative_path="a.ivy")
 
     assert payload["success"] is False
     assert "must compile" not in payload["message"]
@@ -751,22 +744,17 @@ async def test_a_compile_that_never_ran_is_not_called_a_compile_error(
     assert errors[0] in payload["message"]
 
 
-class _OSErrorManager:
-    def compile_sync(self, source: str, filepath: str) -> CompiledModuleIR:
-        raise OSError(24, "Too many open files")
-
-
 async def test_an_oserror_from_the_compile_is_not_a_read_failure(tmp_path):
     from ivy_lsp.mcp.server import create_mcp_app
 
     (tmp_path / "a.ivy").write_text("#lang ivy1.7\ntype t\n")
-    _, ctx = _state_context(tmp_path)
-    ctx.compiler_manager = _OSErrorManager()
+    _, ctx = state_and_context(tmp_path)
+    ctx.compiler_manager = OSErrorManager()
 
     result = await create_mcp_app(ctx).call_tool(
         "ivy_assumptions", {"relative_path": "a.ivy"}
     )
-    text = json.dumps(_app_payload(result))
+    text = json.dumps(app_payload(result))
 
     assert "Could not read" not in text
     assert "Too many open files" in text
@@ -777,10 +765,10 @@ async def test_an_unreadable_file_says_it_could_not_be_read(tmp_path):
     top.write_text("#lang ivy1.7\ntype t\n")
     top.chmod(0)
     try:
-        _, ctx = _state_context(tmp_path)
-        ctx.compiler_manager = _RecordingManager()
+        _, ctx = state_and_context(tmp_path)
+        ctx.compiler_manager = RecordingManager()
 
-        payload = await _assumptions(ctx, relative_path="a.ivy")
+        payload = await assumptions(ctx, relative_path="a.ivy")
     finally:
         top.chmod(0o644)
 
@@ -791,13 +779,13 @@ async def test_an_unreadable_file_says_it_could_not_be_read(tmp_path):
 
 async def test_a_compile_error_still_says_the_file_must_compile(tmp_path):
     (tmp_path / "a.ivy").write_text("#lang ivy1.7\ntype t\n")
-    _, ctx = _state_context(tmp_path)
+    _, ctx = state_and_context(tmp_path)
     failed = CompiledModuleIR.empty(
         "a.ivy", errors=["a.ivy(2): error: boom"], cause="compile_error"
     )
-    ctx.compiler_manager = _OneResultManager(failed)
+    ctx.compiler_manager = OneResultManager(failed)
 
-    payload = await _assumptions(ctx, relative_path="a.ivy")
+    payload = await assumptions(ctx, relative_path="a.ivy")
 
     assert "the file must compile" in payload["message"]
     assert "a.ivy(2): error: boom" in payload["message"]
@@ -866,28 +854,3 @@ def test_a_manager_that_fails_in_the_language_server_turns_tier_3_off(caplog):
     )
     shown = [c.args[0].message for c in server.window_show_message.call_args_list]
     assert any("Tier 3 compilation is off" in m for m in shown)
-
-
-# -- standing rule: no silent broad handler in a touched file ----------------
-
-
-@pytest.mark.parametrize(
-    "relative",
-    [
-        "core/adapters/compiler_adapter.py",
-        "core/adapters/protocols.py",
-        "core/compilation/compiler_manager.py",
-        "core/parsing/parser_session.py",
-        "core/semantic/snapshots.py",
-        "infra/config.py",
-        "lsp/server_setup.py",
-        "mcp/context.py",
-        "mcp/server.py",
-        "mcp/startup.py",
-        "mcp/tool_budgets.py",
-        "mcp/tools/__init__.py",
-        "mcp/tools/assumptions.py",
-    ],
-)
-def test_no_silent_broad_handler(relative):
-    assert find_silent_broad_handlers(str(_PKG / relative)) == []

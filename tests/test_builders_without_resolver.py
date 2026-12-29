@@ -8,6 +8,7 @@ check runs first and the detail stays ``parser_unavailable``.
 
 from __future__ import annotations
 
+import ast
 import inspect
 import logging
 
@@ -254,7 +255,6 @@ class TestResolveCallbackIsGone:
             mb.build_mcp_model(
                 workspace_context=None,
                 root="/nonexistent",
-                include_paths=[],
                 exclude_dirs=frozenset(),
                 resolver=None,
                 find_ivy_files_fn=lambda _r: [],
@@ -264,6 +264,39 @@ class TestResolveCallbackIsGone:
     def test_rebuild_protocol_model_has_no_such_parameter(self):
         params = inspect.signature(mb._rebuild_protocol_model).parameters
         assert "resolve_callback" not in params
+
+
+class TestTheBuildersTakeOnlyWhatTheyRead:
+    @pytest.mark.parametrize("name", ["build_mcp_model", "build_requirement_graph"])
+    def test_every_parameter_is_read(self, name):
+        """A caller's value that a builder never reads is lost in silence."""
+        builder = inspect.unwrap(getattr(mb, name))
+        [function] = ast.parse(inspect.getsource(builder)).body
+        read = {
+            node.id
+            for node in ast.walk(function)
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
+        }
+        assert set(inspect.signature(builder).parameters) - read == set()
+
+    @pytest.mark.parametrize(
+        ("folders", "named"),
+        [(["quic"], "include_paths=['quic']"), ([], "include_paths=(all)")],
+        ids=["one-folder", "whole-root"],
+    )
+    def test_the_graphs_log_names_the_folders_the_files_come_from(
+        self, tmp_path, caplog, folders, named
+    ):
+        with caplog.at_level(logging.INFO, logger=mb.logger.name):
+            mb.build_requirement_graph(
+                root=_workspace(tmp_path),
+                ivy_files=_NAMES,
+                resolver=None,
+                include_paths=folders,
+                exclude_dirs=(),
+            )
+        [line] = [m for m in caplog.messages if "discovered 2 .ivy files" in m]
+        assert named in line
 
 
 @pytest.fixture
@@ -290,7 +323,6 @@ class TestWrappersHandOverTheResolversResolve:
         return mb.build_mcp_model(
             workspace_context=None,
             root="/ws",
-            include_paths=[],
             exclude_dirs=frozenset(),
             resolver=resolver,
             find_ivy_files_fn=lambda _root: [],
@@ -301,7 +333,7 @@ class TestWrappersHandOverTheResolversResolve:
     ):
         resolver = IncludeResolver(str(tmp_path))
 
-        mb._rebuild_protocol_model(str(tmp_path), ["a.ivy"], resolver, frozenset())
+        mb._rebuild_protocol_model(str(tmp_path), ["a.ivy"], resolver, ())
 
         assert [c["include_resolver"] for c in spy_build_semantic_model] == [
             resolver.resolve
@@ -310,7 +342,7 @@ class TestWrappersHandOverTheResolversResolve:
     def test_protocol_rebuild_without_a_resolver_passes_none(
         self, tmp_path, spy_build_semantic_model
     ):
-        mb._rebuild_protocol_model(str(tmp_path), ["a.ivy"], None, frozenset())
+        mb._rebuild_protocol_model(str(tmp_path), ["a.ivy"], None, ())
 
         assert [c["include_resolver"] for c in spy_build_semantic_model] == [None]
 

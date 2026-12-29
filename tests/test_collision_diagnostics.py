@@ -13,6 +13,8 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from ivy_lsp.mcp.context import ToolContext
+from tests.helpers.diagnostics_tool import diagnostics_reply
 from tests.helpers.mcp_helpers import extract_text, get_mcp_app
 
 # ---------------------------------------------------------------------------
@@ -23,34 +25,32 @@ from tests.helpers.mcp_helpers import extract_text, get_mcp_app
 def _make_mock_resolver(collision_map, file_to_layer, active_layers=None):
     """Create a mock resolver with the given collision data."""
     resolver = MagicMock()
-    resolver._collision_map = collision_map
-    resolver._file_to_layer = file_to_layer
-    resolver._active_layers = active_layers or set()
+    resolver.collision_map = collision_map
+    resolver.file_to_layer = file_to_layer
+    resolver.active_layers = active_layers or set()
     return resolver
 
 
+async def _collisions_over(resolver):
+    """The reply of ``ivy_diagnostics(mode="collisions")`` over *resolver*."""
+    ctx = ToolContext(root="/ws", include_resolver=resolver)
+    return await diagnostics_reply(ctx, mode="collisions")
+
+
 # ---------------------------------------------------------------------------
-# Unit tests for _handle_collisions_mode logic
+# How each collision is classified
 # ---------------------------------------------------------------------------
 
 
 class TestCollisionClassification:
     """Tests for collision severity classification logic."""
 
-    def _call_handle_collisions(self, collision_map, file_to_layer, active_layers=None):
-        """Directly invoke the handler via the MCP tool and return parsed result."""
-        # We test the underlying logic via the analysis module
-        from ivy_lsp.mcp.tools import analysis as analysis_mod
-
-        ctx = MagicMock()
+    async def _collisions(self, collision_map, file_to_layer, active_layers=None):
+        """The tool's collision report over a resolver holding this data."""
         resolver = _make_mock_resolver(collision_map, file_to_layer, active_layers)
-        ctx.include_resolver = resolver
+        return await _collisions_over(resolver)
 
-        import asyncio
-
-        return asyncio.run(analysis_mod._handle_collisions_mode(ctx))
-
-    def test_intra_layer_collision_is_error(self):
+    async def test_intra_layer_collision_is_error(self):
         """Two files with same basename in the same layer = ERROR severity."""
         # Both files in "quic" layer
         f1 = os.path.realpath("/ws/quic/types.ivy")
@@ -58,14 +58,14 @@ class TestCollisionClassification:
         collision_map = {"types.ivy": [f1, f2]}
         file_to_layer = {f1: "quic", f2: "quic"}
 
-        result = self._call_handle_collisions(collision_map, file_to_layer)
+        result = await self._collisions(collision_map, file_to_layer)
         assert result["total_collisions"] == 1
         collision = result["collisions"][0]
         assert collision["severity"] == "error"
         assert collision["classification"] == "intra-layer"
         assert result["by_severity"]["error"] == 1
 
-    def test_cross_layer_collision_in_scope_is_warning(self):
+    async def test_cross_layer_collision_in_scope_is_warning(self):
         """Cross-layer collision where both layers are active = WARNING."""
         f1 = os.path.realpath("/ws/quic/types.ivy")
         f2 = os.path.realpath("/ws/quic_tests/types.ivy")
@@ -73,15 +73,13 @@ class TestCollisionClassification:
         file_to_layer = {f1: "quic", f2: "quic_tests"}
         active_layers = {"quic", "quic_tests"}
 
-        result = self._call_handle_collisions(
-            collision_map, file_to_layer, active_layers
-        )
+        result = await self._collisions(collision_map, file_to_layer, active_layers)
         collision = result["collisions"][0]
         assert collision["severity"] == "warning"
         assert collision["classification"] == "cross-layer-in-scope"
         assert result["by_severity"]["warning"] == 1
 
-    def test_cross_boundary_collision_is_info(self):
+    async def test_cross_boundary_collision_is_info(self):
         """Cross-layer collision where neither layer is active = INFO."""
         f1 = os.path.realpath("/ws/quic/types.ivy")
         f2 = os.path.realpath("/ws/apt/types.ivy")
@@ -90,15 +88,13 @@ class TestCollisionClassification:
         # Active workspace is "minip" — neither quic nor apt is active
         active_layers = {"minip"}
 
-        result = self._call_handle_collisions(
-            collision_map, file_to_layer, active_layers
-        )
+        result = await self._collisions(collision_map, file_to_layer, active_layers)
         collision = result["collisions"][0]
         assert collision["severity"] == "info"
         assert collision["classification"] == "cross-boundary"
         assert result["by_severity"]["info"] == 1
 
-    def test_no_active_layers_cross_layer_is_info(self):
+    async def test_no_active_layers_cross_layer_is_info(self):
         """Without active layers set, cross-layer collisions are INFO."""
         f1 = os.path.realpath("/ws/quic/types.ivy")
         f2 = os.path.realpath("/ws/apt/types.ivy")
@@ -107,23 +103,21 @@ class TestCollisionClassification:
         # No active layers
         active_layers = set()
 
-        result = self._call_handle_collisions(
-            collision_map, file_to_layer, active_layers
-        )
+        result = await self._collisions(collision_map, file_to_layer, active_layers)
         collision = result["collisions"][0]
         assert collision["severity"] == "info"
         assert collision["classification"] == "cross-boundary"
 
-    def test_empty_collision_map_returns_empty_results(self):
+    async def test_empty_collision_map_returns_empty_results(self):
         """No collisions = empty results list."""
-        result = self._call_handle_collisions({}, {})
+        result = await self._collisions({}, {})
         assert result["total_collisions"] == 0
         assert result["collisions"] == []
         assert result["by_severity"]["error"] == 0
         assert result["by_severity"]["warning"] == 0
         assert result["by_severity"]["info"] == 0
 
-    def test_results_sorted_errors_first(self):
+    async def test_results_sorted_errors_first(self):
         """Results are sorted: errors first, then warnings, then info."""
         # Set up: intra-layer (error), cross-layer active (warning), cross-boundary
         # (info)
@@ -153,23 +147,21 @@ class TestCollisionClassification:
         # Only quic and quic_tests are active; apt and minip are not
         active_layers = {"quic", "quic_tests"}
 
-        result = self._call_handle_collisions(
-            collision_map, file_to_layer, active_layers
-        )
+        result = await self._collisions(collision_map, file_to_layer, active_layers)
 
         severities = [c["severity"] for c in result["collisions"]]
         assert severities[0] == "error"
         assert severities[1] == "warning"
         assert severities[2] == "info"
 
-    def test_collision_result_has_required_fields(self):
+    async def test_collision_result_has_required_fields(self):
         """Each collision has basename, paths, layers, severity, classification."""
         f1 = os.path.realpath("/ws/quic/types.ivy")
         f2 = os.path.realpath("/ws/quic/subdir/types.ivy")
         collision_map = {"types.ivy": [f1, f2]}
         file_to_layer = {f1: "quic", f2: "quic"}
 
-        result = self._call_handle_collisions(collision_map, file_to_layer)
+        result = await self._collisions(collision_map, file_to_layer)
         collision = result["collisions"][0]
         assert "basename" in collision
         assert "paths" in collision
@@ -180,28 +172,15 @@ class TestCollisionClassification:
         assert set(collision["paths"]) == {f1, f2}
         assert collision["layers"] == ["quic"]  # both in quic, deduplicated
 
-    def test_no_resolver_returns_error_response(self):
+    async def test_no_resolver_returns_error_response(self):
         """When resolver is not available, returns error response."""
-        import asyncio
-
-        from ivy_lsp.mcp.tools import analysis as analysis_mod
-
-        ctx = MagicMock()
-        ctx.include_resolver = None
-
-        result = asyncio.run(analysis_mod._handle_collisions_mode(ctx))
+        result = await _collisions_over(None)
         assert "error" in result
 
-    def test_resolver_without_collision_map_returns_error(self):
-        """When resolver has no _collision_map, returns error response."""
-        import asyncio
-
-        from ivy_lsp.mcp.tools import analysis as analysis_mod
-
-        ctx = MagicMock()
-        ctx.include_resolver = MagicMock(spec=[])  # No _collision_map attribute
-
-        result = asyncio.run(analysis_mod._handle_collisions_mode(ctx))
+    async def test_resolver_without_collision_map_returns_error(self):
+        """When resolver has no collision_map, returns error response."""
+        # No collision_map attribute
+        result = await _collisions_over(MagicMock(spec=[]))
         assert "error" in result
 
 

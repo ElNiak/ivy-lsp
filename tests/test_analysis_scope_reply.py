@@ -10,19 +10,23 @@ no test scope holds the path, never that nothing was looked at.
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel, TestScope
 from ivy_lsp.mcp import outcome as oc
-from tests.helpers.mcp_helpers import extract_text
+from tests.helpers.scope_analysis import (
+    analysed_scope,
+    demo_path,
+    demo_workspace,
+    graph_context,
+)
 
 pytestmark = pytest.mark.unit
 
-_DEMO = "protocol-testing/demo"
 _FIGURES = (
     "tester_role",
     "include_closure",
@@ -31,86 +35,10 @@ _FIGURES = (
     "imported_actions",
 )
 
-# test file, kind, role, the files its test scope holds, its exports. The
-# includer sorts before the base it includes, so a "first holder by path" rule
-# would hand the base the includer's figures.
-_SCOPES = (
-    (
-        "aaa_includer",
-        "entry_point",
-        "client",
-        ("aaa_includer", "zzz_base", "stack_two"),
-        ("a.send",),
-    ),
-    ("zzz_base", "entry_point", "server", ("zzz_base", "stack_two"), ("z.recv",)),
-    ("lone_test", "entry_point", "mim", ("lone_test", "stack_one"), ("l.relay",)),
-    ("harness", "harness", "unknown", ("harness",), ()),
-)
-_FILES = (
-    "aaa_includer",
-    "zzz_base",
-    "stack_two",
-    "lone_test",
-    "stack_one",
-    "harness",
-    "orphan",
-)
-
-
-def _rel(name: str) -> str:
-    return f"{_DEMO}/{name}.ivy"
-
-
-def _workspace(tmp_path: Path) -> tuple[Path, ScopedRequirementModel]:
-    """A workspace of seven files and the graph of its four test scopes.
-
-    The root is resolved because the tool resolves every path it is given, and
-    both graph lookups are keyed by the path a scope was registered under.
-    """
-    root = tmp_path.resolve() / "workspace"
-    demo = root / _DEMO
-    demo.mkdir(parents=True)
-    for name in _FILES:
-        (demo / f"{name}.ivy").write_text("#lang ivy1.7\n")
-    graph = ScopedRequirementModel()
-    for test, kind, role, held, exports in _SCOPES:
-        graph.register_test_scope(
-            TestScope(
-                test_file=str(demo / f"{test}.ivy"),
-                include_closure=frozenset(str(demo / f"{n}.ivy") for n in held),
-                exported_actions=frozenset(exports),
-                imported_actions=frozenset(),
-                tester_role=role,
-                kind=kind,
-            )
-        )
-    return root, graph
-
-
-def _context(root: Path, graph: Any) -> Any:
-    from ivy_lsp.mcp.server import McpServerState
-
-    ctx = McpServerState(root=str(root)).build_tool_context()
-
-    async def _graph(timeout: float = 0.0) -> Any:
-        return graph
-
-    ctx.get_req_graph_or_none = _graph
-    return ctx
-
-
-async def _scope(ctx: Any, relative_path: str) -> dict[str, Any]:
-    from ivy_lsp.mcp.server import create_mcp_app
-
-    result = await create_mcp_app(ctx).call_tool(
-        "ivy_analysis", {"mode": "scope", "relative_path": relative_path}
-    )
-    return json.loads(extract_text(result))
-
 
 async def _reply(tmp_path: Path, name: str) -> dict[str, Any]:
-    root, graph = _workspace(tmp_path)
-    return await _scope(_context(root, graph), _rel(name))
+    root, graph = demo_workspace(tmp_path)
+    return await analysed_scope(graph_context(root, graph), demo_path(name))
 
 
 class TestAPathWithItsOwnTestScope:
@@ -119,31 +47,43 @@ class TestAPathWithItsOwnTestScope:
         self, tmp_path: Path
     ):
         data = await _reply(tmp_path, "zzz_base")
-        assert data["test_scope"] == {"path": _rel("zzz_base"), "kind": "entry_point"}
+        assert data["test_scope"] == {
+            "path": demo_path("zzz_base"),
+            "kind": "entry_point",
+        }
         assert data["tester_role"] == "server"
         assert data["include_closure_size"] == 2
-        assert data["include_closure"] == [_rel("stack_two"), _rel("zzz_base")]
+        assert data["include_closure"] == [
+            demo_path("stack_two"),
+            demo_path("zzz_base"),
+        ]
         assert data["exported_actions"] == ["z.recv"]
         assert data["imported_actions"] == []
-        assert data["endpoint_mirrors"] == [_rel("aaa_includer"), _rel("zzz_base")]
+        assert data["endpoint_mirrors"] == [
+            demo_path("aaa_includer"),
+            demo_path("zzz_base"),
+        ]
         assert data["mirror_roles"] == {
-            _rel("aaa_includer"): "client",
-            _rel("zzz_base"): "server",
+            demo_path("aaa_includer"): "client",
+            demo_path("zzz_base"): "server",
         }
 
     @pytest.mark.asyncio
     async def test_a_test_only_itself_holds_lists_its_own_role(self, tmp_path: Path):
         data = await _reply(tmp_path, "lone_test")
-        assert data["test_scope"] == {"path": _rel("lone_test"), "kind": "entry_point"}
+        assert data["test_scope"] == {
+            "path": demo_path("lone_test"),
+            "kind": "entry_point",
+        }
         assert data["tester_role"] == "mim"
         assert data["include_closure_size"] == 2
-        assert data["endpoint_mirrors"] == [_rel("lone_test")]
-        assert data["mirror_roles"] == {_rel("lone_test"): "mim"}
+        assert data["endpoint_mirrors"] == [demo_path("lone_test")]
+        assert data["mirror_roles"] == {demo_path("lone_test"): "mim"}
 
     @pytest.mark.asyncio
     async def test_a_harness_names_its_kind(self, tmp_path: Path):
         data = await _reply(tmp_path, "harness")
-        assert data["test_scope"] == {"path": _rel("harness"), "kind": "harness"}
+        assert data["test_scope"] == {"path": demo_path("harness"), "kind": "harness"}
         assert data["tester_role"] == "unknown"
         assert data["include_closure_size"] == 1
 
@@ -156,11 +96,14 @@ class TestAPathWithNoTestScopeOfItsOwn:
         data = await _reply(tmp_path, "stack_two")
         assert data["test_scope"] is None
         assert not set(_FIGURES) & set(data)
-        assert data["endpoint_mirrors"] == [_rel("aaa_includer"), _rel("zzz_base")]
+        assert data["endpoint_mirrors"] == [
+            demo_path("aaa_includer"),
+            demo_path("zzz_base"),
+        ]
         assert data["endpoint_mirror_count"] == 2
         assert data["mirror_roles"] == {
-            _rel("aaa_includer"): "client",
-            _rel("zzz_base"): "server",
+            demo_path("aaa_includer"): "client",
+            demo_path("zzz_base"): "server",
         }
 
     @pytest.mark.asyncio
@@ -170,8 +113,8 @@ class TestAPathWithNoTestScopeOfItsOwn:
         data = await _reply(tmp_path, "stack_one")
         assert data["test_scope"] is None
         assert not set(_FIGURES) & set(data)
-        assert data["endpoint_mirrors"] == [_rel("lone_test")]
-        assert data["mirror_roles"] == {_rel("lone_test"): "mim"}
+        assert data["endpoint_mirrors"] == [demo_path("lone_test")]
+        assert data["mirror_roles"] == {demo_path("lone_test"): "mim"}
 
     @pytest.mark.asyncio
     async def test_a_path_no_test_holds_has_an_empty_list_and_no_roles(
@@ -185,14 +128,74 @@ class TestAPathWithNoTestScopeOfItsOwn:
         assert not set(_FIGURES) & set(data)
 
 
+class TestTheNamesOfTheFiles:
+    """As the other tools name them: from the workspace root, by a protocol's link."""
+
+    @pytest.fixture
+    def root(self, tmp_path: Path) -> Path:
+        """A protocol in ``specs/`` that a link names, and a library elsewhere."""
+        root = tmp_path.resolve() / "workspace"
+        specs = root / "specs" / "demo_src"
+        for name in ("a_test", "stack", "deep/stack"):
+            (specs / f"{name}.ivy").parent.mkdir(parents=True, exist_ok=True)
+            (specs / f"{name}.ivy").write_text("#lang ivy1.7\n")
+        (root / "protocol-testing").mkdir()
+        (root / "protocol-testing/demo").symlink_to(specs)
+        (tmp_path / "library.ivy").write_text("#lang ivy1.7\n")
+        return root
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("folder", ["protocol-testing/demo", "specs/demo_src"])
+    async def test_each_is_named_by_the_link(self, root: Path, folder: str):
+        specs = root / "specs" / "demo_src"
+        library = str(root.parent / "library.ivy")
+        test, stack, deep = (
+            str(specs / f"{name}.ivy") for name in ("a_test", "stack", "deep/stack")
+        )
+        graph = ScopedRequirementModel()
+        graph.register_test_scope(
+            TestScope(
+                test_file=test,
+                include_closure=frozenset({test, stack, library}),
+                exported_actions=frozenset(),
+                imported_actions=frozenset(),
+                tester_role="client",
+                kind="entry_point",
+            )
+        )
+        ctx = graph_context(root, graph)
+        ctx.include_resolver = SimpleNamespace(
+            get_partition_for_file=lambda _path: None,
+            collision_map={"stack.ivy": [stack, deep]},
+        )
+
+        of_test = await analysed_scope(ctx, f"{folder}/a_test.ivy")
+        of_stack = await analysed_scope(ctx, f"{folder}/stack.ivy")
+
+        assert of_test["test_scope"]["path"] == demo_path("a_test")
+        # A file outside the workspace keeps its full path.
+        assert of_test["include_closure"] == [
+            library,
+            demo_path("a_test"),
+            demo_path("stack"),
+        ]
+        for data in (of_test, of_stack):
+            assert data["endpoint_mirrors"] == [demo_path("a_test")]
+            assert data["mirror_roles"] == {demo_path("a_test"): "client"}
+        assert of_stack["collision_report"]["variants"] == [
+            demo_path("stack"),
+            demo_path("deep/stack"),
+        ]
+
+
 class TestNoRequirementGraph:
     """An empty list in a success shape would claim no test scope holds the path."""
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("graph", [None, object()], ids=["none", "no_scope_layer"])
     async def test_the_mode_refuses_model_not_ready(self, tmp_path: Path, graph: Any):
-        root, _ = _workspace(tmp_path)
-        ctx = _context(root, graph)
+        root, _ = demo_workspace(tmp_path)
+        ctx = graph_context(root, graph)
         if graph is None:
             # No graph because its build failed; a build still running answers
             # INCOMPLETE instead (test_graph_build_status.py).
@@ -201,7 +204,7 @@ class TestNoRequirementGraph:
                 "error": "boom",
                 "retry_in_seconds": 12,
             }
-        data = await _scope(ctx, _rel("stack_two"))
+        data = await analysed_scope(ctx, demo_path("stack_two"))
         assert data["success"] is False
         assert data["outcome"]["tool"] == "ivy_analysis"
         assert data["outcome"]["status"] == oc.ERROR
@@ -256,9 +259,10 @@ class TestTheDescription:
     async def test_the_scope_line_names_the_keys_the_reply_builds(self, tmp_path: Path):
         from ivy_lsp.mcp.server import create_mcp_app
 
-        root, graph = _workspace(tmp_path)
+        root, graph = demo_workspace(tmp_path)
         tools = {
-            t.name: t for t in await create_mcp_app(_context(root, graph)).list_tools()
+            t.name: t
+            for t in await create_mcp_app(graph_context(root, graph)).list_tools()
         }
         scope_line = next(
             line

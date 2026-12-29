@@ -194,3 +194,44 @@ process, never on a peer's server. A session away from its own host takes it wit
 its qualifying, where the decision's consequences say up to 30 s. A hung host is held for up to
 the bound, about 15 minutes with the default deadlines, and each call sent to it in that time runs
 here after its handshake.
+
+## Addendum, 2026-11-09 — a host names the call it runs for
+
+**Context.** The addendum of 2026-10-08 says that nothing about the caller crosses the wire, and
+that the host's own log and rows for a call it runs name no caller. The first no longer holds, and
+the second now holds for the host's log alone. A delegator already sends its call id and its
+session id in the request's `_meta`, under the key `ivy-lsp/caller`, and the host already writes
+them as `caller_call_id` and `caller_session` on its `call_start` and `call_end` rows, so the two
+records of one delegated call join by id even when the reply is lost in flight. Each process also
+keeps a table of the calls and jobs it runs, and a session's poll of it,
+`ivy_status(mode="progress")`, has to show a delegated call once, where it runs.
+
+**Decision.** The poll reads the ids that already cross; no `_meta` key is added.
+
+- The host keeps `caller_call_id` and `caller_session` in the `extra` of its record of the call, as
+  its rows carry them.
+- A delegator's poll asks its host for the host's table and merges the two by the call id. A host
+  record whose `extra.caller_call_id` is the id of one of the delegator's records takes that
+  record's place, tagged `where: "host <port>"`; the delegator's other records are tagged
+  `where: "this server"`, and the host's other records, calls other sessions sent it included, are
+  listed too.
+- `ivy_status(mode="progress", call_id=…)` finds a record by its own id or by the `caller_call_id`
+  its `extra` names.
+- Unchanged: each server writes only into its own session's folder. The host's rows name the caller
+  and stay in the host's folder.
+
+**Refused.**
+
+- *A new `_meta` key for the poll.* The key a delegator already sends names the call it is for.
+
+**Consequences.** Where the addendum of 2026-10-08 says "nothing about the caller crosses the wire"
+and that the host's log and rows "name no caller", read: the caller's call id and session id cross
+in `_meta`, and the host's rows and its record of the call name them; its log lines still name none.
+Its refused option of rows in the host's folder that name the caller is what the host now writes.
+The first reason given there no longer holds, since the ids on the wire have three readers: the
+join of a lost reply's two records, the poll's merge, and a recovered `ivy_verify` answer, which
+keeps a run's journal rows only for its own caller's session (ADR 0011). The second is met another
+way: the caller's own record of a call stays in its own folder, so removing the host's folder takes
+none of the caller's records with it. A host that answers no progress table, as an engine older
+than the poll does, leaves the poll with the delegator's own records and a warning that names the
+host's port and why.

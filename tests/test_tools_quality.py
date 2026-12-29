@@ -4,6 +4,10 @@ Covers:
 - ivy_quality_gate function (all 3 gate levels)
 - Missing #lang header detection
 - Unresolved include detection
+- A library include is judged by the library folder the server's includes are read from
+- An include of another protocol's file, or one outside the active workspace, resolves
+- One that only an unrelated protocol could answer does not
+- The files that the active workspace leaves out are counted in a warning
 - Minimum file count check
 - Nonexistent directory error
 - Unreadable file -> skipped_files
@@ -16,43 +20,23 @@ Covers:
 import json
 import os
 import re
+from types import SimpleNamespace
 
 import pytest
 
-from tests.helpers.mcp_helpers import extract_text, get_mcp_app
-
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-
-def _create_protocol_workspace(tmp_path, protocol="minip"):
-    """Create a minimal protocol workspace for quality gate testing."""
-    prot_dir = tmp_path / "protocol-testing" / protocol / f"{protocol}_stack"
-    prot_dir.mkdir(parents=True)
-
-    # File 1: valid with #lang header
-    (prot_dir / f"{protocol}_types.ivy").write_text(
-        "#lang ivy1.7\n\ntype cid\ntype pkt_num\n"
-    )
-    # File 2: valid with include
-    (prot_dir / f"{protocol}_conn.ivy").write_text(
-        f"#lang ivy1.7\n\ninclude {protocol}_types\n\n"
-        "relation connected(X:cid, Y:cid)\n"
-    )
-    # File 3: valid test file with export and monitor
-    (prot_dir / f"{protocol}_test_basic.ivy").write_text(
-        "#lang ivy1.7\n\n"
-        f"include {protocol}_types\n"
-        f"include {protocol}_conn\n\n"
-        "action send(src:cid, dst:cid)\n"
-        "export action send\n\n"
-        "before send {\n"
-        "    require src ~= dst;\n"
-        "}\n"
-    )
-    return tmp_path
-
+from ivy_lsp.core.analysis.requirement_graph import RequirementGraph
+from ivy_lsp.core.indexer import include_resolver
+from ivy_lsp.core.semantic.model import SemanticModel
+from ivy_lsp.core.workspace.detection import WorkspaceLayer
+from ivy_lsp.mcp.context import ToolContext
+from ivy_lsp.mcp.server import create_mcp_app
+from tests.helpers.diagnostics_tool import standalone_context
+from tests.helpers.mcp_helpers import (
+    create_protocol_workspace,
+    extract_text,
+    get_mcp_app,
+)
+from tests.helpers.two_protocols import server_resolver
 
 # ---------------------------------------------------------------------------
 # Tests: ivy_quality gate mode
@@ -63,7 +47,7 @@ class TestQualityGateMinimal:
     @pytest.mark.asyncio
     async def test_minimal_gate_all_pass(self, tmp_path):
         """Minimal gate passes: every file has #lang, includes resolve, >= 3 files."""
-        ws = _create_protocol_workspace(tmp_path)
+        ws = create_protocol_workspace(tmp_path)
         mcp = get_mcp_app(workspace_root=str(ws))
         result = await mcp.call_tool(
             "ivy_quality",
@@ -77,7 +61,7 @@ class TestQualityGateMinimal:
     @pytest.mark.asyncio
     async def test_missing_lang_header_detected(self, tmp_path):
         """Minimal gate detects file missing #lang header."""
-        ws = _create_protocol_workspace(tmp_path)
+        ws = create_protocol_workspace(tmp_path)
         # Add a file without #lang header
         prot_dir = ws / "protocol-testing" / "minip" / "minip_stack"
         (prot_dir / "no_header.ivy").write_text("type bad_type\n")
@@ -94,7 +78,7 @@ class TestQualityGateMinimal:
     @pytest.mark.asyncio
     async def test_unresolved_include_detected(self, tmp_path):
         """Minimal gate detects unresolved includes."""
-        ws = _create_protocol_workspace(tmp_path)
+        ws = create_protocol_workspace(tmp_path)
         prot_dir = ws / "protocol-testing" / "minip" / "minip_stack"
         (prot_dir / "bad_inc.ivy").write_text(
             "#lang ivy1.7\n\ninclude nonexistent_module\n\ntype x\n"
@@ -107,6 +91,119 @@ class TestQualityGateMinimal:
         data = json.loads(extract_text(result))
         inc_check = next(c for c in data["checks"] if c["check"] == "includes_resolve")
         assert inc_check["passed"] is False
+
+    @staticmethod
+    def _with_library_includes(tmp_path, *modules):
+        """Make a protocol with one more file, which includes *modules* of a library."""
+        ws = create_protocol_workspace(tmp_path)
+        includes = "".join(f"include {module}\n" for module in modules)
+        (ws / "protocol-testing" / "minip" / "minip_stack" / "uses.ivy").write_text(
+            f"#lang ivy1.7\n\n{includes}"
+        )
+        return ws
+
+    @staticmethod
+    async def _unresolved(mcp):
+        """Return the includes the minimal gate found unresolved, in order."""
+        result = await mcp.call_tool(
+            "ivy_quality", {"mode": "gate", "protocol": "minip"}
+        )
+        checks = json.loads(extract_text(result))["checks"]
+        [check] = [c for c in checks if c["check"] == "includes_resolve"]
+        assert check["passed"] is (not check["unresolved"])
+        return [entry["include"] for entry in check["unresolved"]]
+
+    @pytest.mark.asyncio
+    async def test_an_include_is_looked_up_in_the_workspaces_own_library(
+        self, tmp_path, monkeypatch
+    ):
+        """Not one that only the installed Ivy has, nor one spelt in another case."""
+        monkeypatch.delenv("IVY_WORKSPACE_ROOT", raising=False)
+        ws = self._with_library_includes(
+            tmp_path, "house_rules", "House_rules", "order"
+        )
+        (ws / "library").mkdir()
+        (ws / "library" / "house_rules.ivy").write_text("#lang ivy1.7\n")
+        marker = {"version": 3, "standard_library": "library"}
+        (ws / ".ivyworkspace").write_text(json.dumps(marker))
+
+        assert await self._unresolved(get_mcp_app(str(ws))) == ["House_rules", "order"]
+
+    @pytest.mark.asyncio
+    async def test_a_server_with_no_resolver_asks_for_the_installed_library(
+        self, tmp_path, monkeypatch
+    ):
+        ws = self._with_library_includes(tmp_path, "installed", "nowhere")
+        library = tmp_path / "installed-ivy"
+        library.mkdir()
+        (library / "installed.ivy").write_text("#lang ivy1.7\n")
+        monkeypatch.setattr(include_resolver, "ivy_stdlib_dir", lambda: str(library))
+        _state, ctx = standalone_context(ws)
+
+        assert ctx.include_resolver is None
+        assert await self._unresolved(create_mcp_app(ctx)) == ["nowhere"]
+
+    @pytest.mark.asyncio
+    async def test_an_include_of_another_protocols_file_resolves(self, tmp_path):
+        """Not one of a folder the project excludes, which no include is found in."""
+        ws = self._with_library_includes(tmp_path, "peer_types", "left_out", "nowhere")
+        create_protocol_workspace(ws, "peer")
+        excluded = ws / "protocol-testing" / "old"
+        excluded.mkdir()
+        (excluded / "left_out.ivy").write_text("#lang ivy1.7\n")
+        marker = {"version": 3, "exclude_paths": ["protocol-testing/old"]}
+        (ws / ".ivyworkspace").write_text(json.dumps(marker))
+
+        unresolved = await self._unresolved(get_mcp_app(str(ws)))
+        assert unresolved == ["left_out", "nowhere"]
+
+    @pytest.mark.parametrize("staged", [True, False])
+    @pytest.mark.asyncio
+    async def test_a_file_of_an_unrelated_protocol_resolves_no_include(
+        self, tmp_path, staged
+    ):
+        """``minip`` lost a file whose name ``peer`` also has, and is built on ``base``.
+
+        A server that could not stage the workspace follows the layers too.
+        """
+        ws = self._with_library_includes(tmp_path, "twin", "base_types", "deep_types")
+        create_protocol_workspace(ws, "peer")
+        create_protocol_workspace(ws, "base")
+        create_protocol_workspace(ws, "deep")
+        twin = "protocol-testing/{}/{}_stack/twin.ivy"
+        for protocol in ("minip", "peer"):
+            (ws / twin.format(protocol, protocol)).write_text("#lang ivy1.7\n")
+        built_on = {"minip": ["base"], "base": ["deep"], "peer": ["minip"], "deep": []}
+        layers = [
+            {
+                "id": name,
+                "include_paths": [f"protocol-testing/{name}"],
+                "depends_on": on,
+            }
+            for name, on in built_on.items()
+        ]
+        marker = {"version": 3, "workspace_layers": layers}
+        (ws / ".ivyworkspace").write_text(json.dumps(marker))
+
+        def server():
+            if staged:
+                return get_mcp_app(str(ws))
+            return create_mcp_app(standalone_context(ws)[1])
+
+        assert await self._unresolved(server()) == []
+        (ws / twin.format("minip", "minip")).unlink()
+        assert await self._unresolved(server()) == ["twin"]
+
+    @pytest.mark.asyncio
+    async def test_a_faulty_marker_leaves_the_protocols_own_files(self, tmp_path):
+        """Its layers cannot be read: no other protocol's file is taken for one."""
+        ws = self._with_library_includes(tmp_path, "peer_types", "minip_types")
+        create_protocol_workspace(ws, "peer")
+        marker = {"version": 3, "workspace_layers": [{"include_paths": []}]}
+        (ws / ".ivyworkspace").write_text(json.dumps(marker))
+
+        app = create_mcp_app(standalone_context(ws)[1])
+        assert await self._unresolved(app) == ["peer_types"]
 
     @pytest.mark.asyncio
     async def test_minimum_files_check(self, tmp_path):
@@ -124,11 +221,100 @@ class TestQualityGateMinimal:
         assert min_check["passed"] is False
 
 
+class TestQualityGateUnderAnActiveWorkspace:
+    """A Language Server lists its active workspace's files only."""
+
+    @pytest.fixture
+    def server(self, tmp_path):
+        """``minip`` in two layers, the tests' one including the stack's files."""
+        create_protocol_workspace(tmp_path)
+        tests = tmp_path / "protocol-testing" / "minip" / "minip_tests"
+        tests.mkdir()
+        for name in ("a", "b", "c"):
+            (tests / f"minip_{name}.ivy").write_text(
+                "#lang ivy1.7\n\ninclude minip_types\n"
+            )
+        layers = [
+            WorkspaceLayer(
+                id=name,
+                include_paths=[f"protocol-testing/minip/{name}"],
+                depends_on=built_on,
+            )
+            for name, built_on in (
+                ("minip_stack", []),
+                ("minip_tests", ["minip_stack"]),
+            )
+        ]
+        resolver = server_resolver(tmp_path, layers)
+        yield SimpleNamespace(
+            indexer=SimpleNamespace(
+                resolver=resolver,
+                workspace_root=str(tmp_path),
+                requirement_graph=RequirementGraph(),
+                forget_files=lambda removed: [],
+            ),
+            semantic_model=SemanticModel(),
+            initializing=False,
+            workspace_context=None,
+        )
+        resolver.cleanup_staging()
+
+    @pytest.mark.parametrize(
+        ("active", "warnings"),
+        [
+            (set(), None),
+            ({"minip_stack", "minip_tests"}, None),
+            (
+                {"minip_tests"},
+                [
+                    "Not read: 3 .ivy files of protocol-testing/minip/, outside the "
+                    "active workspace; ivy_workspace(action='clear') widens the answer."
+                ],
+            ),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_the_files_left_out_are_counted_and_resolve_an_include(
+        self, server, active, warnings
+    ):
+        server.indexer.resolver.set_active_workspace(active)
+        app = create_mcp_app(ToolContext.from_lsp_server(server))
+        reply = await app.call_tool(
+            "ivy_quality", {"mode": "gate", "protocol": "minip"}
+        )
+        data = json.loads(extract_text(reply))
+
+        assert data["passed"] is True, data["checks"]
+        assert data.get("warnings") == warnings
+
+    @pytest.mark.asyncio
+    async def test_a_kept_answer_ends_with_a_file_outside_the_active_workspace(
+        self, server, tmp_path
+    ):
+        """The gate looked the file up although the active workspace leaves it out."""
+        server.indexer.resolver.set_active_workspace({"minip_tests"})
+        app = create_mcp_app(ToolContext.from_lsp_server(server))
+
+        async def gate():
+            call = {"mode": "gate", "protocol": "minip"}
+            return json.loads(extract_text(await app.call_tool("ivy_quality", call)))
+
+        assert (await gate())["passed"] is True
+        assert "recovered_from" in await gate()
+        stack = tmp_path / "protocol-testing" / "minip" / "minip_stack"
+        (stack / "minip_types.ivy").unlink()
+
+        again = await gate()
+        assert "recovered_from" not in again
+        [check] = [c for c in again["checks"] if c["check"] == "includes_resolve"]
+        assert {entry["include"] for entry in check["unresolved"]} == {"minip_types"}
+
+
 class TestQualityGateStandard:
     @pytest.mark.asyncio
     async def test_standard_gate_includes_extra_checks(self, tmp_path):
         """Standard gate includes test_specs_exist, monitors_exist, exports_exist."""
-        ws = _create_protocol_workspace(tmp_path)
+        ws = create_protocol_workspace(tmp_path)
         mcp = get_mcp_app(workspace_root=str(ws))
         result = await mcp.call_tool(
             "ivy_quality",
@@ -145,7 +331,7 @@ class TestQualityGateComprehensive:
     @pytest.mark.asyncio
     async def test_comprehensive_gate_includes_manifest_check(self, tmp_path):
         """Comprehensive gate checks for manifest and annotations."""
-        ws = _create_protocol_workspace(tmp_path)
+        ws = create_protocol_workspace(tmp_path)
         mcp = get_mcp_app(workspace_root=str(ws))
         result = await mcp.call_tool(
             "ivy_quality",
@@ -173,7 +359,7 @@ class TestQualityGateErrors:
     @pytest.mark.asyncio
     async def test_unreadable_file_skipped(self, tmp_path):
         """Unreadable files are skipped and reported in skipped_files."""
-        ws = _create_protocol_workspace(tmp_path)
+        ws = create_protocol_workspace(tmp_path)
         prot_dir = ws / "protocol-testing" / "minip" / "minip_stack"
         bad_file = prot_dir / "unreadable.ivy"
         bad_file.write_text("#lang ivy1.7\n\ntype t\n")
@@ -349,7 +535,7 @@ class TestQualityGateCountsRfcTags:
 
     @staticmethod
     async def _annotations_check(tmp_path, require_line):
-        ws = _create_protocol_workspace(tmp_path)
+        ws = create_protocol_workspace(tmp_path)
         test_file = ws / "protocol-testing" / "minip" / "minip_stack"
         test_file = test_file / "minip_test_basic.ivy"
         text = test_file.read_text()
@@ -415,7 +601,7 @@ class TestQualityGateReadsRequirementsManifests:
 
     @staticmethod
     async def _gate(tmp_path, manifests):
-        ws = _create_protocol_workspace(tmp_path)
+        ws = create_protocol_workspace(tmp_path)
         test_file = ws / "protocol-testing" / "minip" / "minip_stack"
         test_file = test_file / "minip_test_basic.ivy"
         text = test_file.read_text()
@@ -532,7 +718,7 @@ _REPLY_SHAPES = {
     "suggestions": ({"suggestions", "context"}, {"total", "truncated"}),
     "gate": (
         {"protocol", "gate_level", "passed", "checks_passed", "checks_total", "checks"},
-        {"skipped_files", "skipped_file_count"},
+        {"skipped_files", "skipped_file_count", "warnings"},
     ),
 }
 # Row fields a row carries only sometimes: the include check's unresolved list.
@@ -636,7 +822,7 @@ class TestReplyShapes:
 
     @pytest.mark.asyncio
     async def test_a_gate_reply_carries_exactly_the_tables_keys(self, tmp_path):
-        _create_protocol_workspace(tmp_path)
+        create_protocol_workspace(tmp_path)
         mcp = get_mcp_app(workspace_root=str(tmp_path))
         result = await mcp.call_tool(
             "ivy_quality",

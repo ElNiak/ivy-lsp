@@ -22,7 +22,6 @@ from __future__ import annotations
 
 import json
 import os
-import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -30,22 +29,16 @@ from unittest.mock import MagicMock
 
 import pytest
 import yaml
+from ivy import ivy_utils as iu
 
-IVY_ROOT = Path(__file__).resolve().parent.parent
-if str(IVY_ROOT) not in sys.path:
-    sys.path.insert(0, str(IVY_ROOT))
-
-from _silent_handlers import find_silent_broad_handlers  # noqa: E402
-from ivy import ivy_utils as iu  # noqa: E402
-
-from ivy_lsp.infra.utils.ivy_output import (  # noqa: E402
+from ivy_lsp.infra.utils.ivy_output import (
     extract_error_summary,
     parse_check_results,
     parse_ivy_output,
 )
-from ivy_lsp.mcp import outcome as oc  # noqa: E402
-from ivy_lsp.mcp.tools import verify_journal  # noqa: E402
-from ivy_lsp.mcp.tools import workflow_state  # noqa: E402
+from ivy_lsp.mcp import outcome as oc
+from ivy_lsp.mcp.tools import verify_journal, workflow_state
+from tests.helpers.journal_state import JournalContext, journal_state_dir
 
 ACTION = "hold_timer_expired"
 ISOLATE = "this"
@@ -65,7 +58,7 @@ def _summary(*entries: dict, success: bool = True) -> dict:
     }
 
 
-#: One ``run_ivy_check``-shaped result per verdict the isolate-scoped
+#: One check-shaped result per verdict the isolate-scoped
 #: computation can reach, with the status and ``partial`` it reaches today.
 _SHAPES = {
     "pass": (
@@ -383,10 +376,10 @@ def _ivy_unknown_action_line(name: str) -> str:
 
 
 def _parsed(raw: str) -> dict:
-    """A ``run_ivy_check``-shaped result built by the real parsers.
+    """A check-shaped result built by the real parsers.
 
     ``ivy_check`` exits 1 on an ``IvyError``, so ``success`` is False, which is
-    what ``run_ivy_check`` computes for a non-zero exit.
+    what the runner computes for a non-zero exit.
     """
     diagnostics = parse_ivy_output(raw)
     check_results = parse_check_results(raw)
@@ -707,21 +700,8 @@ def test_events_take_action_and_seed_by_keyword_only():
 
 # ---------------------------------------------------------------------------
 # journal_verify_result, end to end into a tmp protocol journal
-# (helpers follow tests/test_verify_journal.py)
+# (helpers follow tests/helpers/journal_state.py)
 # ---------------------------------------------------------------------------
-
-
-@dataclass
-class _Ctx:
-    root: str
-    active_workspace: Any = None
-    include_resolver: Any = field(default_factory=MagicMock)
-
-
-def _state_dir(tmp_path: Path, protocol: str = "bgp") -> str:
-    state = tmp_path / "protocol-testing" / protocol / ".panther-ivy"
-    state.mkdir(parents=True)
-    return str(state)
 
 
 def _activate(state_path: str) -> None:
@@ -742,18 +722,18 @@ def test_journal_verify_result_takes_action_and_seed_by_keyword_only(tmp_path):
     result, _status, _partial = _SHAPES["pass"]
     with pytest.raises(TypeError):
         verify_journal.journal_verify_result(
-            _Ctx(root=str(tmp_path)), "x.ivy", ISOLATE, result, "bgp", ACTION
+            JournalContext(root=str(tmp_path)), "x.ivy", ISOLATE, result, "bgp", ACTION
         )
 
 
 def test_an_action_scoped_run_is_journalled_with_its_action(tmp_path):
-    state_path = _state_dir(tmp_path)
+    state_path = journal_state_dir(tmp_path)
     _activate(state_path)
     result, _status, _partial = _SHAPES["pass"]
     result = json.loads(json.dumps(result))
 
     warnings = verify_journal.journal_verify_result(
-        _Ctx(root=str(tmp_path)),
+        JournalContext(root=str(tmp_path)),
         "protocol-testing/bgp/bgp_tests/verification/bgp_verify_error_queue.ivy",
         ISOLATE,
         result,
@@ -782,7 +762,7 @@ def test_the_verify_result_schema_lists_action_and_seed_as_optional():
 
 @dataclass
 class _ToolCtx:
-    """Mirrors tests/test_mcp_journal_payload_validation.py's MockToolContext."""
+    """Mirrors tests/helpers/workflow_state_tool.py's MockToolContext."""
 
     root: str
     active_workspace: Any = None
@@ -842,22 +822,3 @@ async def test_an_action_scoped_verify_result_appends_with_no_warning(
 
     assert result["success"] is True
     assert "warnings" not in result
-
-
-# ---------------------------------------------------------------------------
-# Map #9's 16 ruling 1: no silent broad except in a file this slice touches
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    "relpath",
-    [
-        ("mcp", "outcome.py"),
-        ("mcp", "tools", "verify_journal.py"),
-        ("mcp", "tools", "workflow_state.py"),
-    ],
-    ids=["outcome.py", "verify_journal.py", "workflow_state.py"],
-)
-def test_touched_file_has_no_silent_broad_handlers(relpath):
-    path = os.path.join(os.path.dirname(__file__), "..", "ivy_lsp", *relpath)
-    assert find_silent_broad_handlers(path) == []

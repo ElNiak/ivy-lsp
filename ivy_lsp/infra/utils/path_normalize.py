@@ -1,20 +1,26 @@
 """Path normalization for consistent path handling across MCP/LSP tools."""
 
 import os
-from typing import Callable, Dict
+from typing import Dict
 
 
-def remap_node_id(node_id: str, path_fn: Callable[[str], str]) -> str:
-    """Remap the file-path component of a 'filepath:line' node ID.
+def remap_node_id(node_id: str, file: str, name: str) -> str:
+    """Rename the file that a node's ID opens with.
 
-    Node IDs in the requirement graph use the format ``filepath:line``.
-    This applies *path_fn* to the filepath prefix and reassembles the ID.
-    Returns *node_id* unchanged when it doesn't contain a ``:``.
+    A requirement's ID is ``filepath:line:n``, a property's ``filepath:line``. The
+    file is given and not read from the ID, as a path can hold a colon too.
+
+    Args:
+        node_id: The node's ID.
+        file: The node's file, as the ID names it.
+        name: The file's new name.
+
+    Returns:
+        The ID with the new name, or *node_id* itself when it does not open with
+        *file*: an action's names its protocol.
     """
-    parts = node_id.split(":")
-    if len(parts) >= 2:
-        parts[0] = path_fn(parts[0])
-        return ":".join(parts)
+    if node_id.startswith(f"{file}:"):
+        return name + node_id[len(file) :]
     return node_id
 
 

@@ -1,20 +1,20 @@
-"""A lazy build's timeout is a *reporting deadline*, not a kill (engine-landing ticket 18).
+"""A lazy build's timeout is a *reporting deadline*, not a kill.
 
-At the deadline a caller is told "not ready" and the build runs on: ``_building`` stays true until
-the build thread exits, the late result is stored, and nothing overlaps it. The builder owns the
-build thread, so a result never travels through the caller's event loop -- which the pre-warm closes
-right after its stage returns.
+At the deadline a caller is told "not ready" and the build runs on: the status reads
+``building`` until the build thread exits, the late result is stored, and nothing
+overlaps it. The builder owns the build thread, so a result never travels through the
+caller's event loop -- which the pre-warm closes right after its stage returns.
 
-Every test builds with stub synchronous functions gated on ``threading.Event`` and sub-second
-budgets. The config floor of 30 s does not apply here: the tests set a builder's ``_timeout``
-directly, or construct ``LazyAsyncBuilder`` themselves.
+Every test builds with stub synchronous functions gated on ``threading.Event`` and
+sub-second budgets. The config floor of 30 s does not apply here:
+``make_budgeted_state`` hands the budget to the state itself, or the test constructs
+``LazyAsyncBuilder``.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
-import os
 import re
 import threading
 import time
@@ -22,15 +22,31 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
-from _silent_handlers import find_silent_broad_handlers
 
-from ivy_lsp.infra.config import reset_config
+from ivy_lsp.core.analysis.requirement_graph import (
+    ActionNode,
+    EdgeType,
+    PropertyNode,
+    RequirementNode,
+    StateVarNode,
+)
+from ivy_lsp.core.semantic.model import SemanticModel
 from ivy_lsp.mcp.server import McpServerState
+from tests.helpers.lazy_builds import (
+    _SERVER_LOGGER,
+    BUDGET,
+    GatedBuild,
+    capture_server_log,
+)
+from tests.helpers.started_threads import (
+    STARTED,
+    join_builder_threads,
+    track_started_threads,
+    wait_for,
+)
 
 pytestmark = pytest.mark.unit
 
-_BUDGET = 0.2
-_SERVER_LOGGER = "ivy_lsp.mcp.server"
 
 _KINDS = {
     "model": {
@@ -54,98 +70,24 @@ _KINDS = {
 }
 
 
-class GatedBuild:
-    """A synchronous build stub that blocks until ``release`` is set.
-
-    The first call blocks and then returns ``result`` / raises ``exc``; a later call returns a
-    fresh object at once, so a test can tell a second build from the first.
-    """
-
-    def __init__(self, result=None, exc: Exception | None = None) -> None:
-        self.result = result
-        self.exc = exc
-        self.calls = 0
-        self.started = threading.Event()
-        self.release = threading.Event()
-
-    def __call__(self):
-        self.calls += 1
-        if self.calls > 1:
-            return object()
-        self.started.set()
-        assert self.release.wait(30), "the test never released the build"
-        if self.exc is not None:
-            raise self.exc
-        return self.result
-
-
-# Threads started while a test runs. A build leaked by another module in the same xdist worker
-# is neither joined here nor allowed to add log records to an assertion.
-_STARTED: list[threading.Thread] = []
-
-
 @pytest.fixture(autouse=True)
 def _track_started_threads(monkeypatch):
-    _STARTED.clear()
-    original = threading.Thread.start
-
-    def _start(self):
-        _STARTED.append(self)
-        return original(self)
-
-    monkeypatch.setattr(threading.Thread, "start", _start)
-    yield
-    _STARTED.clear()
-
-
-def _join_builder_threads() -> None:
-    for thread in list(_STARTED):
-        if thread.name.endswith(("-build", "-deadline")):
-            thread.join(timeout=10)
-            assert not thread.is_alive(), f"{thread.name} did not exit"
-
-
-def _wait_for(predicate, timeout: float = 5.0) -> None:
-    end = time.monotonic() + timeout
-    while time.monotonic() < end:
-        if predicate():
-            return
-        time.sleep(0.01)
-    raise AssertionError("condition not reached in time")
+    yield from track_started_threads(monkeypatch)
 
 
 @pytest.fixture
-def make_state(tmp_path, monkeypatch):
-    """Build a ``McpServerState`` with the pre-warm off and both budgets set to ``_BUDGET``."""
-    states: list[McpServerState] = []
-
-    def _make(budget: float | None = _BUDGET) -> McpServerState:
-        monkeypatch.setenv("IVY_LSP_PREWARM_MODEL", "0")
-        monkeypatch.setenv("IVY_LSP_PREWARM_GRAPH", "0")
-        reset_config()
-        state = McpServerState(root=str(tmp_path))
-        if budget is not None:
-            state._model_builder._timeout = budget
-            state._graph_builder._timeout = budget
-        states.append(state)
-        return state
-
-    yield _make
-
-    _join_builder_threads()
-    for state in states:
-        state._tool_executor.shutdown(wait=False)
-    reset_config()
+def make_state(make_budgeted_state):
+    """The state factory of ``tests/helpers/lazy_builds.py``."""
+    return make_budgeted_state
 
 
 @pytest.fixture(autouse=True)
 def _capture_info(caplog):
-    caplog.set_level(logging.INFO)
-    caplog.set_level(logging.INFO, logger=_SERVER_LOGGER)
+    capture_server_log(caplog)
 
 
 def _server_records(caplog) -> list[logging.LogRecord]:
-    own = {t.ident for t in _STARTED} | {threading.get_ident()}
+    own = {t.ident for t in STARTED} | {threading.get_ident()}
     return [r for r in caplog.records if r.name == _SERVER_LOGGER and r.thread in own]
 
 
@@ -165,7 +107,14 @@ def _get(state: McpServerState, kind: str):
     return asyncio.run(getattr(state, _KINDS[kind]["get"])())
 
 
-# --- 1. past the deadline: None, still building, the result is stored ---------------------
+def _assert_no_failure_was_kept(builder) -> None:
+    """Without its value the builder reads as never built, and builds again at once."""
+    builder.value = None
+    assert builder.get_status() == {"state": "not_built"}
+    assert asyncio.run(builder.get()) is not None
+
+
+# --- 1. past the deadline: None, still building, the result is stored -----------------
 
 
 def test_past_the_deadline_get_returns_none_and_the_late_result_is_stored():
@@ -173,21 +122,19 @@ def test_past_the_deadline_get_returns_none_and_the_late_result_is_stored():
 
     build = GatedBuild(result="model")
     builder = LazyAsyncBuilder(
-        build, timeout=_BUDGET, retry_cooldown=0.0, name="semantic_model"
+        build, timeout=BUDGET, retry_cooldown=0.0, name="semantic_model"
     )
 
     assert asyncio.run(builder.get()) is None
-    assert builder._building is True
     assert builder.get_status() == {"state": "building"}
-    assert builder._last_failure == 0.0 and builder._last_error is None
 
     build.release.set()
-    _join_builder_threads()
+    join_builder_threads()
     assert builder.value == "model"
-    assert builder._building is False
+    _assert_no_failure_was_kept(builder)
 
 
-# --- 2. no overlap ---------------------------------------------------------------------
+# --- 2. no overlap --------------------------------------------------------------------
 
 
 def test_a_second_get_during_a_timed_out_build_starts_nothing():
@@ -195,7 +142,7 @@ def test_a_second_get_during_a_timed_out_build_starts_nothing():
 
     build = GatedBuild(result="model")
     builder = LazyAsyncBuilder(
-        build, timeout=_BUDGET, retry_cooldown=0.0, name="semantic_model"
+        build, timeout=BUDGET, retry_cooldown=0.0, name="semantic_model"
     )
 
     assert asyncio.run(builder.get()) is None
@@ -204,7 +151,7 @@ def test_a_second_get_during_a_timed_out_build_starts_nothing():
 
     assert build.calls == 1
     build.release.set()
-    _join_builder_threads()
+    join_builder_threads()
     assert build.calls == 1
     assert builder.value == "model"
 
@@ -212,12 +159,21 @@ def test_a_second_get_during_a_timed_out_build_starts_nothing():
 # --- 3. the graph builder carries the timeout ----------------------------------------
 
 
-def test_both_builders_carry_the_configured_build_timeout(make_state, monkeypatch):
+@pytest.mark.parametrize("kind", ["model", "graph"])
+def test_both_builders_carry_the_configured_build_timeout(
+    make_state, monkeypatch, caplog, kind
+):
     monkeypatch.setenv("IVY_LSP_MODEL_BUILD_TIMEOUT", "45")
     state = make_state(budget=None)
+    _install(state, kind, object)
 
-    assert state._model_builder._timeout == 45.0
-    assert state._graph_builder._timeout == 45.0
+    assert _get(state, kind) is not None
+    join_builder_threads()
+
+    (acquired,) = _token_records(
+        caplog, f"{_KINDS[kind]['subject']} build acquired the build lock"
+    )
+    assert acquired.getMessage().endswith("its 45 s reporting deadline starts now")
 
 
 @pytest.mark.parametrize("kind", ["model", "graph"])
@@ -228,31 +184,30 @@ def test_state_builders_share_the_deadline_semantics(make_state, kind):
 
     assert _get(state, kind) is None
     builder = _builder(state, kind)
-    assert builder._building is True
-    assert builder._last_failure == 0.0 and builder._last_error is None
     assert builder.get_status() == {"state": "building"}
     assert _get(state, kind) is None
     assert build.calls == 1
 
     build.release.set()
-    _join_builder_threads()
+    join_builder_threads()
     assert builder.value is build.result
+    _assert_no_failure_was_kept(builder)
 
 
-# --- 4. DEADLINE / LATE / FAILED lines, exactly as the vocabulary says -----------------
+# --- 4. DEADLINE / LATE / FAILED lines, exactly as the vocabulary says ----------------
 
 
 @pytest.mark.parametrize("kind", ["model", "graph"])
 def test_late_landing_logs_deadline_then_late_then_ready(make_state, caplog, kind):
     """DEADLINE, LATE and READY, in that order, with the configured budget rendered."""
     spec = _KINDS[kind]
-    state = make_state(budget=_BUDGET)
+    state = make_state(budget=BUDGET)
     build = GatedBuild(result=object())
     _install(state, kind, build)
 
     assert _get(state, kind) is None
     build.release.set()
-    _join_builder_threads()
+    join_builder_threads()
 
     token = spec["token"]
     lines = [
@@ -281,20 +236,20 @@ def test_late_landing_logs_deadline_then_late_then_ready(make_state, caplog, kin
 
 @pytest.mark.parametrize("kind", ["model", "graph"])
 def test_the_deadline_is_logged_once_even_with_no_waiter(make_state, caplog, kind):
-    """The build owns the DEADLINE line: a caller that returned at once still gets one."""
+    """The build owns the DEADLINE line: a caller that returned at once gets one too."""
     spec = _KINDS[kind]
-    state = make_state(budget=_BUDGET)
+    state = make_state(budget=BUDGET)
     build = GatedBuild(result=object())
     _install(state, kind, build)
 
     assert asyncio.run(_builder(state, kind).get_or_wait(0.0)) is None
-    _wait_for(lambda: bool(_token_records(caplog, f"[INDEX-{spec['token']}-DEADLINE]")))
-    time.sleep(_BUDGET * 3)
+    wait_for(lambda: bool(_token_records(caplog, f"[INDEX-{spec['token']}-DEADLINE]")))
+    time.sleep(BUDGET * 3)
     assert len(_token_records(caplog, f"[INDEX-{spec['token']}-DEADLINE]")) == 1
-    assert _builder(state, kind)._last_error is None
+    assert _builder(state, kind).get_status() == {"state": "building"}
 
     build.release.set()
-    _join_builder_threads()
+    join_builder_threads()
     assert len(_token_records(caplog, f"[INDEX-{spec['token']}-DEADLINE]")) == 1
 
 
@@ -307,7 +262,7 @@ def test_a_build_that_raises_logs_failed_with_the_traceback(make_state, caplog, 
     _install(state, kind, build)
 
     assert _get(state, kind) is None
-    _join_builder_threads()
+    join_builder_threads()
 
     failed = _token_records(caplog, f"[INDEX-{spec['token']}-FAILED]")
     assert len(failed) == 1
@@ -316,7 +271,7 @@ def test_a_build_that_raises_logs_failed_with_the_traceback(make_state, caplog, 
         f"[INDEX-{spec['token']}-FAILED] {spec['subject']} build raised: boom"
     )
     assert failed[0].exc_info is not None
-    assert _builder(state, kind)._last_error == "boom"
+    assert _builder(state, kind).get_status()["error"] == "boom"
     assert not _token_records(caplog, f"[INDEX-{spec['token']}-DEADLINE]")
 
 
@@ -329,7 +284,7 @@ def test_a_build_that_returns_none_logs_failed(make_state, caplog, kind):
     _install(state, kind, build)
 
     assert _get(state, kind) is None
-    _join_builder_threads()
+    join_builder_threads()
 
     failed = _token_records(caplog, f"[INDEX-{spec['token']}-FAILED]")
     assert len(failed) == 1
@@ -338,7 +293,7 @@ def test_a_build_that_returns_none_logs_failed(make_state, caplog, kind):
         f"[INDEX-{spec['token']}-FAILED] {spec['subject']} build finished with None"
     )
     assert (
-        _builder(state, kind)._last_error
+        _builder(state, kind).get_status()["error"]
         == "Build returned None (missing dependencies?)"
     )
 
@@ -349,7 +304,7 @@ def test_a_build_that_returns_none_logs_failed(make_state, caplog, kind):
 @pytest.mark.parametrize("kind", ["model", "graph"])
 def test_the_late_store_survives_the_callers_closed_loop(make_state, caplog, kind):
     spec = _KINDS[kind]
-    state = make_state(budget=_BUDGET)
+    state = make_state(budget=BUDGET)
     build = GatedBuild(result=object())
     _install(state, kind, build)
 
@@ -360,7 +315,7 @@ def test_the_late_store_survives_the_callers_closed_loop(make_state, caplog, kin
         loop.close()
 
     build.release.set()
-    _join_builder_threads()
+    join_builder_threads()
 
     assert _builder(state, kind).value is build.result
     token = spec["token"]
@@ -382,7 +337,7 @@ def test_the_late_store_survives_the_callers_closed_loop(make_state, caplog, kin
     assert noisy == []
 
 
-# --- 6. superseded by invalidate() -----------------------------------------------------
+# --- 6. superseded by invalidate() ----------------------------------------------------
 
 
 @pytest.mark.parametrize("outcome", ["value", "none", "raise"])
@@ -403,18 +358,16 @@ def test_a_superseded_build_changes_no_state_and_logs_one_warning(
     assert build.started.wait(5)
 
     builder.invalidate()
-    assert builder._building is True
+    assert builder.get_status() == {"state": "building"}
     assert _get(state, kind) is None
     assert build.calls == 1
 
     build.release.set()
-    _wait_for(lambda: builder._building is False)
-    _join_builder_threads()
+    wait_for(lambda: builder.get_status() == {"state": "not_built"})
+    join_builder_threads()
 
     assert builder.value is None
-    assert builder._last_failure == 0.0
-    assert builder._last_error is None
-    assert builder._permanent_failed is False
+    assert builder.get_status() == {"state": "not_built"}
 
     superseded = [
         r
@@ -441,14 +394,17 @@ def test_a_superseded_build_changes_no_state_and_logs_one_warning(
 
 
 def test_the_model_disk_write_follows_the_generation(make_state, monkeypatch, caplog):
-    """``_write_protocol_models`` writes for a current build -- late included -- not a superseded one."""
+    """``_write_protocol_models`` writes for a current build, not a superseded one.
+
+    A current build that lands late is written too.
+    """
     writes: list[object] = []
     monkeypatch.setattr(
         "ivy_lsp.mcp.server.write_protocol_models",
         lambda **kwargs: writes.append(kwargs["models"]),
     )
 
-    state = make_state(budget=_BUDGET)
+    state = make_state(budget=BUDGET)
     model = object()
     gate = threading.Event()
     seen = {"calls": 0}
@@ -464,7 +420,7 @@ def test_the_model_disk_write_follows_the_generation(make_state, monkeypatch, ca
     # A late but current build still writes to disk.
     assert asyncio.run(state.get_model()) is None
     gate.set()
-    _join_builder_threads()
+    join_builder_threads()
     assert writes == [model]
     assert state._model_builder.value is model
 
@@ -474,11 +430,11 @@ def test_the_model_disk_write_follows_the_generation(make_state, monkeypatch, ca
     gate.clear()
     state._model_builder.invalidate()
     assert asyncio.run(state.get_model_or_none(0.0)) is None
-    _wait_for(lambda: seen["calls"] == 2)
+    wait_for(lambda: seen["calls"] == 2)
     state._model_builder.invalidate()
     gate.set()
-    _wait_for(lambda: state._model_builder._building is False)
-    _join_builder_threads()
+    wait_for(lambda: state.get_model_status()["state"] != "building")
+    join_builder_threads()
 
     assert writes == []
     unwritten = [
@@ -504,20 +460,20 @@ def test_get_or_wait_starts_a_build_without_ensure_future(monkeypatch):
 
     build = GatedBuild(result="model")
     builder = LazyAsyncBuilder(
-        build, timeout=_BUDGET, retry_cooldown=0.0, name="semantic_model"
+        build, timeout=BUDGET, retry_cooldown=0.0, name="semantic_model"
     )
 
     assert asyncio.run(builder.get_or_wait(0.1)) is None
     assert build.started.wait(5)
-    assert builder._building is True
+    assert builder.get_status() == {"state": "building"}
 
     build.release.set()
-    _join_builder_threads()
+    join_builder_threads()
     assert builder.value == "model"
     assert build.calls == 1
 
 
-# --- the visualization proxy waits for the graph build it starts ---------------------------
+# --- the visualization proxy waits for the graph build it starts ----------------------
 
 
 def test_the_viz_proxy_builds_the_graph_on_a_cold_builder(make_state):
@@ -527,7 +483,8 @@ def test_the_viz_proxy_builds_the_graph_on_a_cold_builder(make_state):
     state._build_requirement_graph = build
 
     # Release only after the proxy call has started the build, so the build cannot land
-    # before the proxy looks: the proxy must wait for it, not merely find a landed value.
+    # before the proxy looks: the proxy must wait for it, not merely find a
+    # landed value.
     def _release_later():
         assert build.started.wait(10)
         time.sleep(0.2)
@@ -548,7 +505,7 @@ def test_the_viz_proxy_builds_the_graph_on_a_cold_builder(make_state):
 def test_the_viz_proxy_that_finds_a_build_another_caller_started_answers_at_once(
     make_state,
 ):
-    """It reads the graph's status first, as a tool's own graph read does; the build runs on."""
+    """It reads the graph's status first, as a tool's read does; the build runs on."""
     state = make_state(budget=5.0)
     graph = object()
     build = GatedBuild(result=graph)
@@ -562,7 +519,7 @@ def test_the_viz_proxy_that_finds_a_build_another_caller_started_answers_at_once
         took = time.monotonic() - started
     finally:
         build.release.set()
-    _join_builder_threads()
+    join_builder_threads()
 
     assert proxy.indexer.requirement_graph is None
     assert took < 0.2, took
@@ -598,8 +555,8 @@ def test_a_superseded_graph_build_is_not_merged_into_the_semantic_model(
     assert started.wait(5)
     state._graph_builder.invalidate()
     gate.set()
-    _wait_for(lambda: state._graph_builder._building is False)
-    _join_builder_threads()
+    wait_for(lambda: state._graph_builder.get_status()["state"] != "building")
+    join_builder_threads()
 
     state.semantic_model.add_node.assert_not_called()
     warned = [
@@ -623,16 +580,58 @@ def test_a_current_graph_build_is_merged_into_the_semantic_model(make_state):
     state._build_requirement_graph = _build
 
     assert asyncio.run(state.get_req_graph()) is not None
-    _join_builder_threads()
+    join_builder_threads()
     assert state.semantic_model.add_node.call_count == 1
 
 
-# --- 9. ticket 16 ruling 1 -------------------------------------------------------------
-
-
-def test_lazy_builder_has_no_silent_broad_handlers():
-    path = os.path.join(
-        os.path.dirname(__file__), "..", "ivy_lsp", "infra", "utils", "lazy_builder.py"
+def test_the_bridge_copies_the_graphs_nodes_and_adds_no_edge(make_state, caplog):
+    """The semantic model's only edges are calls: the graph's stay in the graph."""
+    state = make_state(budget=5.0)
+    state.semantic_model = SemanticModel()
+    path = "/ws/a.ivy"
+    req = RequirementNode(
+        id=f"{path}:4",
+        kind="require",
+        formula_text="x",
+        line=4,
+        start_col=0,
+        file=path,
+        monitor_action="send",
+        mixin_kind="before",
+        extraction_tier="ast",
+    )
+    action = ActionNode(
+        id="p:send", name="send", qualified_name="send", file=path, line=2, protocol="p"
+    )
+    var = StateVarNode(
+        id="p:x", name="x", qualified_name="x", file=path, line=1, protocol="p"
+    )
+    prop = PropertyNode(
+        id=f"{path}:6",
+        kind="invariant",
+        name="inv",
+        formula_text="x",
+        file=path,
+        line=6,
+    )
+    graph = SimpleNamespace(
+        requirements={req.id: req},
+        actions={action.id: action},
+        state_vars={var.id: var},
+        properties={prop.id: prop},
+        edges=[(req.id, etype, action.id) for etype in EdgeType],
     )
 
-    assert find_silent_broad_handlers(path) == []
+    state._populate_semantic_model_from_graph(graph)
+
+    model = state.semantic_model
+    assert [model.get_node(n.id) for n in (req, action, var, prop)] == [
+        req,
+        action,
+        var,
+        prop,
+    ]
+    assert model.edge_count() == 0
+    messages = [r.getMessage() for r in _server_records(caplog)]
+    assert any(m.startswith("Bridged requirement graph") for m in messages)
+    assert not any(m.startswith("Failed to bridge") for m in messages)

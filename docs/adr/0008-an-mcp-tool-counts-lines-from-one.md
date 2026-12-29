@@ -18,7 +18,9 @@ Server's own `ivy/*` requests, which an editor client reads as editor positions,
 structured fields and its text alike, and a tool that takes a line takes it counted from 1. The
 conversion happens at the MCP boundary only: the MCP layer builds its own rows with the converted
 line, and rewrites the fresh result a shared handler returns before the reply leaves it. The
-Language Server's requests and the rows the engine stores keep counting from 0. A line of 0 in an
+Language Server's requests and the rows the engine stores keep counting from 0, and so does an
+RFC annotation in the semantic model; the model's node of a declaration counts from 1, whether it is
+made from a row or from Ivy's reading. A line of 0 in an
 MCP result means the item has no location, the meaning it already had for diagnostics: a producer
 with no line for an item marks it as such (a pattern with no single line carries `None`; a state
 variable with no symbol carries no file), and the boundary shows it as 0, never as line 1. An id

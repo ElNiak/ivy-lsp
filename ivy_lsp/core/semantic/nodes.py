@@ -118,7 +118,9 @@ class ManifestMetadata:
 class RfcAnnotation:
     """A line of source code carrying RFC tags."""
 
-    id: str  # "filepath:line:0" (unique per source line)
+    # "filepath:line:tags", one per source line. The model holds the line's
+    # requirements beside it, whose ids end in a number.
+    id: str
     file: str
     line: int
     tags: List[str] = field(default_factory=list)  # e.g. ["rfc9000:4.1", "rfc9000:8.1"]
@@ -128,3 +130,9 @@ class RfcAnnotation:
     # every RfcAnnotation is built in parse_file_rfc_annotations, so no
     # deserialization path can silently leave this False.
     trivial: bool = False
+    # What ``trivial`` was read from: "lexical" for the line's text; "semantic" for
+    # the predicate of the line's requirement, which nothing looks up yet.
+    verdict: str = "lexical"
+    # That predicate in the normal form ``trivial`` was decided on; None for
+    # "lexical", which reduces nothing.
+    assertion_expr: Optional[str] = None

@@ -4,7 +4,9 @@ Methods on this mixin operate on ``self`` attributes from
 :class:`~ivy_lsp.lsp.server.IvyLanguageServer` via Python's MRO.
 """
 
+import asyncio
 import contextlib
+import contextvars
 import logging
 import os
 import threading
@@ -17,22 +19,29 @@ from lsprotocol import types as lsp
 from ivy_lsp.core.parsing.symbols import IncludeGraph
 from ivy_lsp.core.workspace.context import StalenessInfo
 from ivy_lsp.infra.config import get_config
-from ivy_lsp.infra.observability import LogCategory, LogEvent, StructuredLogAdapter
+from ivy_lsp.infra.observability import (
+    LogCategory,
+    LogEvent,
+    StructuredLogAdapter,
+    get_logger,
+)
 from ivy_lsp.infra.utils.hashing import file_sha256
+from ivy_lsp.infra.utils.path_normalize import PathResolver
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 slog = StructuredLogAdapter(logger, {})
 
 CASCADE_BUDGET_RATIO = 0.5
 
 
 def _validate_changes(staleness: StalenessInfo, protocol_dir: str) -> Set[str]:
-    """Hash-validate mtime-flagged files. Returns truly changed abs paths."""
+    """Hash-validate mtime-flagged files. Returns truly changed files' real paths."""
     dirty: Set[str] = set()
+    paths = PathResolver(protocol_dir)
     for fc in staleness.file_changes:
         # Another protocol's or the standard library's file reads "../...";
-        # normalized, it is the include graph's key, so its includers are found.
-        abs_path = os.path.normpath(os.path.join(protocol_dir, fc.rel_path))
+        # its real path is the include graph's key, so its includers are found.
+        abs_path = paths.to_absolute(fc.rel_path)
         if fc.reason == "removed":
             dirty.add(abs_path)
             continue
@@ -68,9 +77,9 @@ def _reads_every_layer(indexer: Any, context: Any) -> bool:
     selection = getattr(context, "active_workspace", None)
     if resolver is None or selection is None:
         return False
-    lock = getattr(resolver, "_staging_lock", None)
+    lock = getattr(resolver, "staging_lock", None)
     with lock if lock is not None else contextlib.nullcontext():
-        layered = bool(getattr(resolver, "_file_to_layer", None))
+        layered = bool(getattr(resolver, "file_to_layer", None))
     return layered and not selection.is_set()
 
 
@@ -95,12 +104,61 @@ def expand_with_budget(
     return expanded
 
 
+async def run_on_shared_threads(
+    server: Any,
+    target: Callable[[], None],
+    name: str,
+    *,
+    refusal_level: int = logging.DEBUG,
+) -> None:
+    """Run *target* on the running loop's default executor, and log its failure.
+
+    ``asyncio.run`` cancels this task when the server's main loop ends, then
+    waits for every thread of the default executor. A client that only closes
+    stdin sends no ``shutdown``, so the cancellation sets the two stop events
+    here. The stop still waits for the step *target* is in, since it reads the
+    events only between steps, such as one file's analysis or the compile's look
+    at its cache for one file. What *target* raises after the cancellation is not
+    logged here.
+
+    A worker handed over in the loop's last moments is not told to stop. If the
+    executor still takes work, the stop waits for *target*, which ends early only
+    if a ``shutdown`` or another worker's cancellation set the events. If not, or
+    if this task never gets its turn, *target* does not run.
+
+    Args:
+        server: The language server whose stop events the cancellation sets.
+        target: The work, called with no arguments.
+        name: The name its failure is logged under.
+        refusal_level: The level at which the executor's refusal is logged. A
+            start-up job dropped as the loop ends is no failure; work a client
+            asked for is.
+
+    Raises:
+        asyncio.CancelledError: When the task is cancelled, once the events are set.
+    """
+    try:
+        job = asyncio.get_running_loop().run_in_executor(None, target)
+    except RuntimeError as refused:  # mostly a loop whose executor shut down
+        logger.log(refusal_level, "Background worker %s not started: %s", name, refused)
+        return
+    try:
+        await job
+    except asyncio.CancelledError:
+        server.shutdown_event.set()
+        server.bulk_analysis_cancel.set()
+        raise
+    except Exception:
+        logger.exception("Background worker %s failed", name)
+
+
 if TYPE_CHECKING:
     from pygls.lsp.server import LanguageServer as _LS
 
     from ivy_lsp.lsp._protocols import IvyServerHost
 
-    class _BulkBase(IvyServerHost, _LS): ...  # type: ignore[misc]
+    class _BulkBase(IvyServerHost, _LS):  # type: ignore[misc]
+        ...
 
 else:
     _BulkBase = object
@@ -114,6 +172,11 @@ class BulkOrchestrationMixin(_BulkBase):
     # process start; None until that stage has run.
     _t1t2_counts: Optional[Dict[str, int]] = None
     _t3_counts: Optional[Dict[str, int]] = None
+
+    @property
+    def incremental_stats(self) -> Optional[dict]:
+        """What the bulk pass reused of a stored index that was not fresh, else None."""
+        return self._incremental_stats
 
     def _cleanup_staging(self) -> None:
         """Clean up the staging directory on shutdown."""
@@ -204,7 +267,7 @@ class BulkOrchestrationMixin(_BulkBase):
         except Exception:
             logger.warning("Failed to send ivy/serverReady notification", exc_info=True)
 
-    def _make_progress_callback(
+    def make_progress_callback(
         self,
         title: str,
         begin_msg: str,
@@ -249,7 +312,7 @@ class BulkOrchestrationMixin(_BulkBase):
                 )
 
         def _callback(completed: int, total: int, current_file):
-            if server._shutdown_event.is_set():
+            if self._shutdown_event.is_set():
                 return
             with state_lock:
                 if state["disabled"]:
@@ -314,8 +377,8 @@ class BulkOrchestrationMixin(_BulkBase):
 
         Called as the ``done_callback`` from :class:`WorkspaceIndexer` after
         Phase 2 (deep indexing) completes, on the deep index's own thread.
-        Each pass runs on a worker of its own: the event loop's executor when
-        the loop is running, else a daemon thread.
+        Each pass runs on a worker of its own: a thread of the event loop's
+        default executor while the loop runs, else a daemon thread.
 
         The bulk compile's worker starts first, on every path through here,
         and its compile runs beside the analysis: it reads only the active
@@ -351,7 +414,7 @@ class BulkOrchestrationMixin(_BulkBase):
         if not all_files:
             return
 
-        progress_cb = self._make_progress_callback(
+        progress_cb = self.make_progress_callback(
             "Ivy Background Analysis",
             "Analysing {total} files...",
             "Analysed {total} files",
@@ -375,7 +438,8 @@ class BulkOrchestrationMixin(_BulkBase):
                                 break
                     if all_fresh:
                         slog.info(
-                            "Cached semantic model is fresh; skipping T1/T2 for %d files",
+                            "Cached semantic model is fresh; skipping "
+                            "T1/T2 for %d files",
                             len(all_files),
                             extra={
                                 "event": LogEvent(
@@ -419,7 +483,8 @@ class BulkOrchestrationMixin(_BulkBase):
                                 hash_clean = mtime_count - len(dirty)
 
                                 slog.info(
-                                    "Protocol %s: %d mtime-changed, %d hash-dirty, %d hash-clean",
+                                    "Protocol %s: %d mtime-changed, %d "
+                                    "hash-dirty, %d hash-clean",
                                     proto_idx.protocol,
                                     mtime_count,
                                     len(dirty),
@@ -447,7 +512,8 @@ class BulkOrchestrationMixin(_BulkBase):
                                 "files_from_cache": len(all_files),
                             }
                             slog.info(
-                                "All %d mtime-changed files are hash-clean; skipping T1/T2",
+                                "All %d mtime-changed files are "
+                                "hash-clean; skipping T1/T2",
                                 total_mtime,
                                 extra={
                                     "event": LogEvent(
@@ -492,6 +558,10 @@ class BulkOrchestrationMixin(_BulkBase):
                                     )
                                 },
                             )
+                            # Tier 1 is all a file outside every test scope
+                            # gets, and it leaves the rows stored of its old text.
+                            for filepath in all_dirty:
+                                self._semantic_model.remove_file(filepath)
                             self._analysis_pipeline.reset_tracking()
                         else:
                             slog.info(
@@ -595,21 +665,30 @@ class BulkOrchestrationMixin(_BulkBase):
     def _start_worker(self, target: Callable[[], None], thread_name: str) -> None:
         """Run *target* off the calling thread.
 
-        It runs on the event loop's default executor when the loop is
-        running, else on a daemon thread named *thread_name*.
+        While the server's event loop runs, *target* runs on that loop's default
+        executor, the threads the requests share. When the loop ends, *target* is
+        told to stop and the server waits for the step it is in; a worker started
+        as the loop ends may be dropped (:func:`run_on_shared_threads` says
+        when). With no loop known (before ``initialize``) or a loop that does not
+        run, *target* runs on a daemon thread named *thread_name*, which no stop
+        waits for.
 
         Args:
             target: The work, called with no arguments.
-            thread_name: The daemon thread's name when no event loop runs.
+            thread_name: The daemon thread's name; on the executor, the name a
+                failure is logged under.
         """
-        # Schedule on event loop if available; fall back to daemon thread
-        try:
-            loop = self.loop  # type: ignore[attr-defined]  # pygls LanguageServer exposes the event loop
-            if loop is not None and loop.is_running():
-                loop.run_in_executor(None, target)
+        loop = getattr(self, "event_loop", None)
+        if loop is not None and loop.is_running():
+            work = run_on_shared_threads(self, target, thread_name)
+            try:
+                # In an empty context, as a new thread has: the executor copies
+                # its submitter's, and the worker's call id and waits are not
+                # those of the request that started it.
+                contextvars.Context().run(asyncio.run_coroutine_threadsafe, work, loop)
                 return
-        except AttributeError:
-            pass
+            except RuntimeError:  # the loop closed after it was asked
+                work.close()
 
         thread = threading.Thread(target=target, daemon=True, name=thread_name)
         thread.start()
@@ -735,7 +814,7 @@ class BulkOrchestrationMixin(_BulkBase):
                 logger.info("No test files found for bulk compilation")
                 return
 
-            progress_cb = self._make_progress_callback(
+            progress_cb = self.make_progress_callback(
                 "Ivy Compilation",
                 "Compiling {total} test files...",
                 "Compiled {total} test files",

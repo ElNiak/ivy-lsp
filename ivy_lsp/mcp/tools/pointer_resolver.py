@@ -37,6 +37,7 @@ from typing import Any
 
 import yaml
 
+from ivy_lsp.mcp.tools.record_reader import closed_fault
 from ivy_lsp.mcp.tools.record_schema import (
     PRESERVED_DIR,
     PRESERVED_SUB_KINDS,
@@ -124,8 +125,19 @@ def resolve(
                 session_folder = _own_session_folder()
             return _question_row(ctx, pointer, session_folder)
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
-        return Unresolvable(f"{kind} unreadable: {str(exc).splitlines()[0]}")
+        return Unresolvable(f"{kind} unreadable: {_unread(exc)}")
     return Unresolvable(f"a {kind} citation names nothing a pointer can be read from")
+
+
+def _unread(exc: Exception) -> str:
+    """Why the target was not read; a closed one is named with what to open."""
+    return _what_to_open(exc) or str(exc).splitlines()[0]
+
+
+def _what_to_open(exc: Exception) -> str | None:
+    """The closed folder or file behind *exc* and the remedy; None for another error."""
+    fault = closed_fault(exc.__cause__ or exc)
+    return f"{fault[0]}. {fault[1]}" if fault else None
 
 
 def _own_session_folder() -> Path | None:
@@ -161,7 +173,7 @@ def journal_payload(ctx: Any, pointer: Any) -> Any:
     try:
         return _journal_payload(ctx, pointer)
     except (OSError, ValueError) as exc:
-        return Unresolvable(f"journal_row unreadable: {str(exc).splitlines()[0]}")
+        return Unresolvable(f"journal_row unreadable: {_unread(exc)}")
 
 
 def _journal_row(ctx: Any, pointer: dict) -> bytes | Unresolvable:
@@ -185,14 +197,15 @@ def _journal_payload(ctx: Any, pointer: dict) -> Any:
         try:
             entries = _load_entries(path)
         except JournalUnreadableError as exc:
-            problems.append(str(exc))
+            problems.append(_what_to_open(exc) or str(exc))
             continue
         for entry in entries:
             if isinstance(entry, dict) and entry.get("event_id") == event_id:
                 return entry.get("payload")
     reason = f"no event {event_id} in the {pointer['home']} journal or its archive"
     if problems:
-        reason += f" ({'; '.join(problems)})"
+        # One closed folder keeps every file in it from being read: it is named once.
+        reason += f" ({'; '.join(dict.fromkeys(problems))})"
     return Unresolvable(reason)
 
 
@@ -217,7 +230,8 @@ def _preserved_output(ctx: Any, pointer: dict, home: str) -> bytes | Unresolvabl
         )
     if size != len(content):
         return Unresolvable(
-            f"the preserved {sub_kind} {digest} holds {len(content)} bytes, its size says {size}"
+            f"the preserved {sub_kind} {digest} holds {len(content)} bytes, "
+            f"its size says {size}"
         )
     return content
 

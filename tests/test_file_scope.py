@@ -41,7 +41,7 @@ def _resolver():
         "minip": [],
     }
     return SimpleNamespace(
-        _file_to_layer={
+        file_to_layer={
             Q1: "quic",
             Q2: "quic",
             A1: "apt",
@@ -49,7 +49,7 @@ def _resolver():
             C1: "coap",
             M1: "minip",
         },
-        _layer_by_id={
+        layer_by_id={
             lid: SimpleNamespace(id=lid, depends_on=deps)
             for lid, deps in depends.items()
         },

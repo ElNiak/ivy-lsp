@@ -23,6 +23,7 @@ ones.
 import pytest
 
 from ivy_lsp.core.analysis import pattern_library as pl
+from ivy_lsp.core.patterns import IMPORT_RE
 
 pytestmark = pytest.mark.unit
 
@@ -186,7 +187,7 @@ def test_export_detection_now_sees_bare_exports():
     check disagree by an order of magnitude.
     """
     assert pl.EXPORT_RE.findall(SOURCE) == ["handle_open", "handle_notify"]
-    assert pl.IMPORT_RE.findall(SOURCE) == ["send_raw"]
+    assert IMPORT_RE.findall(SOURCE) == ["send_raw"]
 
     exports = [
         i.name for i in pl.detect_monitors(SOURCE, "f.ivy") if "export." in i.name

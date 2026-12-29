@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import atexit
 import json
-import logging
 import os
 import shutil
 import tempfile
@@ -24,7 +23,9 @@ import time
 from dataclasses import dataclass
 from typing import Dict, List, Mapping, Optional, Set, Tuple
 
-logger = logging.getLogger(__name__)
+from ivy_lsp.infra.observability import get_logger
+
+logger = get_logger(__name__)
 
 # Prefixes a link's name while it is made, before it is renamed over its real
 # name. No include can name it (an Ivy module name never starts with a dot), and
@@ -268,12 +269,12 @@ class FlatStagingStrategy:
         )
 
     def relink(
-        self, source_files: List[str], stdlib_links: Mapping[str, str]
+        self, source_files: List[str], other_links: Mapping[str, str]
     ) -> StagingResult:
         """Re-link the existing staging directory in place for *source_files*.
 
-        The links are planned by :meth:`prepare`'s rule. A standard-library
-        link is kept under each name no source file takes, as
+        The links are planned by :meth:`prepare`'s rule. Another link is kept
+        under each name no source file takes, as
         ``IncludeResolver.create_staging_directory`` stages them at start. The
         directory keeps its path; see :func:`relink_in_place`. A directory
         removed from under the server is made again at the same path, with
@@ -281,7 +282,8 @@ class FlatStagingStrategy:
 
         Args:
             source_files: Absolute paths of the files to stage now.
-            stdlib_links: Standard-library file name -> its path.
+            other_links: The name of a link to a source file, or of a
+                standard-library file -> the file's path.
 
         Returns:
             The directory, the files staged and the collision map.
@@ -297,7 +299,7 @@ class FlatStagingStrategy:
             self._write_owner_marker(self._staging_dir)
         links, collision_map = _plan_links(source_files)
         wanted = dict(links)
-        for name, target in stdlib_links.items():
+        for name, target in other_links.items():
             wanted.setdefault(name, target)
         linked = relink_in_place(self._staging_dir, wanted)
         self._staged_files = {

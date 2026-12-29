@@ -116,6 +116,24 @@ class TestDegradedEntriesAreRetried:
         assert result.files_to_extract == []
         assert result.cache_hits == 1
 
+    @pytest.mark.parametrize("damage", [["lexer"], {"lexer": 1}, 7, None])
+    @pytest.mark.parametrize("retry", [True, False])
+    def test_an_entry_whose_tier_is_no_text_is_re_extracted(
+        self, one_file, damage, retry
+    ):
+        """In a damaged manifest: it stops no build, and the build repairs it."""
+        proto_dir, rel, sha = one_file
+        result = classify_files(
+            ivy_files=[os.path.join(proto_dir, rel)],
+            protocol_dir=proto_dir,
+            cached=_cached_for(proto_dir, rel, damage, sha),
+            force=False,
+            tier_labels=_TIER_LABELS,
+            retry_degraded=retry,
+        )
+        assert result.files_to_extract == [os.path.join(proto_dir, rel)]
+        assert (result.cache_hits, result.tier_counts["lexer"]) == (0, 0)
+
 
 class TestCacheHitRefreshesMtime:
     """A SHA-verified cache hit must not carry a stale mtime forward.

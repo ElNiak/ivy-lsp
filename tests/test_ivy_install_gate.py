@@ -30,7 +30,6 @@ import sys
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from _silent_handlers import find_silent_broad_handlers
 from mcp.types import CallToolResult, TextContent
 
 from ivy_lsp.core import environment as ivy_environment
@@ -42,8 +41,11 @@ from ivy_lsp.mcp.context import ToolContext
 from ivy_lsp.mcp.server import create_mcp_app
 from ivy_lsp.mcp.tools import full_output, get_tool_metadata, safe_tool, verification
 from ivy_lsp.mcp.tools.workflow_state import _EVENT_VALUE_ENUMS
-from tests.helpers.mcp_helpers import extract_text
-from tests.helpers.reply import http_ctx, reply_header, reply_text
+from tests.helpers.ivy_install import record_install
+from tests.helpers.leaving_ivy import payload
+from tests.helpers.mcp_helpers import CapturingMcp, extract_text
+from tests.helpers.reply import app_payload, http_ctx, reply_header, reply_text
+from tests.helpers.scripted_interpreter import ScriptedInterpreter
 
 pytestmark = pytest.mark.unit
 
@@ -104,11 +106,6 @@ def _isolated(monkeypatch, tmp_path):
     reset_config()
 
 
-def _record(monkeypatch, install: IvyInstall | None) -> None:
-    """Make *install* this process's record."""
-    monkeypatch.setattr(ivy_environment, "_recorded_install", install)
-
-
 def _flag(monkeypatch, on: bool) -> None:
     """Set ``ivy_install.refuse_on_mismatch`` explicitly, in either state."""
     monkeypatch.setenv("IVY_LSP_REFUSE_ON_MISMATCH", "1" if on else "0")
@@ -134,13 +131,8 @@ def _tool(name: str, calls: list, result: dict | None = None):
 
 async def _call(handler, **kwargs):
     # Awaited on pytest-asyncio's loop, never asyncio.run: asyncio.run clears
-    # the current loop, which breaks later tests that call get_event_loop().
+    # the current loop, and a later get_event_loop() would find none.
     return await handler(**kwargs)
-
-
-def _payload(result):
-    """The structured dict ``safe_tool`` wraps in a CallToolResult."""
-    return getattr(result, "structuredContent", result)
 
 
 # ---------------------------------------------------------------------------
@@ -184,7 +176,7 @@ def test_journal_reason_vocabulary_mirrors_the_outcome_contract():
 async def test_refuse_tool_with_the_flag_on_is_refused_before_its_body_runs(
     monkeypatch, caplog, name
 ):
-    _record(monkeypatch, _MISMATCH)
+    record_install(monkeypatch, _MISMATCH)
     _flag(monkeypatch, True)
     calls: list = []
 
@@ -221,11 +213,11 @@ async def test_refuse_tool_with_the_flag_on_is_refused_before_its_body_runs(
 async def test_refuse_tool_with_the_flag_off_runs_and_carries_a_warning(
     monkeypatch, name
 ):
-    _record(monkeypatch, _MISMATCH)
+    record_install(monkeypatch, _MISMATCH)
     _flag(monkeypatch, False)
     calls: list = []
 
-    data = _payload(await _call(_tool(name, calls)))
+    data = payload(await _call(_tool(name, calls)))
 
     assert calls == [name]
     assert data["success"] is True
@@ -238,7 +230,7 @@ async def test_refuse_tool_with_the_flag_off_runs_and_carries_a_warning(
 async def test_model_info_warns_in_both_flag_states_and_is_never_refused(
     monkeypatch, flag_on
 ):
-    _record(monkeypatch, _MISMATCH)
+    record_install(monkeypatch, _MISMATCH)
     _flag(monkeypatch, flag_on)
     calls: list = []
 
@@ -246,16 +238,16 @@ async def test_model_info_warns_in_both_flag_states_and_is_never_refused(
 
     assert calls == ["ivy_model_info"]
     assert not getattr(result, "isError", False)
-    assert _payload(result)["warnings"] == [_WARNING]
+    assert payload(result)["warnings"] == [_WARNING]
 
 
 async def test_warning_is_appended_to_a_warnings_list_the_tool_already_set(
     monkeypatch,
 ):
-    _record(monkeypatch, _MISMATCH)
+    record_install(monkeypatch, _MISMATCH)
     _flag(monkeypatch, False)
 
-    data = _payload(
+    data = payload(
         await _call(_tool("ivy_verify", [], {"success": True, "warnings": ["earlier"]}))
     )
 
@@ -266,11 +258,11 @@ async def test_a_non_list_warnings_field_is_left_alone_and_the_skip_is_logged(
     monkeypatch, caplog
 ):
     """A tool that broke the ``warnings`` shape keeps it; the drop is not silent."""
-    _record(monkeypatch, _MISMATCH)
+    record_install(monkeypatch, _MISMATCH)
     _flag(monkeypatch, False)
 
     with caplog.at_level(logging.WARNING, logger="ivy_lsp.mcp.tools"):
-        data = _payload(
+        data = payload(
             await _call(_tool("ivy_verify", [], {"success": True, "warnings": "odd"}))
         )
 
@@ -295,7 +287,7 @@ async def test_a_non_dict_result_keeps_its_shape_and_the_skip_is_logged(
     monkeypatch, caplog, result
 ):
     """A result the warning cannot be attached to is returned as-is, loudly."""
-    _record(monkeypatch, _MISMATCH)
+    record_install(monkeypatch, _MISMATCH)
     _flag(monkeypatch, False)
 
     async def body():
@@ -332,7 +324,7 @@ async def test_a_non_dict_result_keeps_its_shape_and_the_skip_is_logged(
 async def test_an_error_envelope_from_safe_tool_carries_the_warning(
     monkeypatch, exc, reason
 ):
-    _record(monkeypatch, _MISMATCH)
+    record_install(monkeypatch, _MISMATCH)
     _flag(monkeypatch, False)
 
     async def body():
@@ -348,12 +340,33 @@ async def test_an_error_envelope_from_safe_tool_carries_the_warning(
     assert reply_text(result).count(_WARNING) == 1
     data = over_http.structuredContent
     assert data["outcome"]["reason"] == reason
-    assert data["warnings"] == [_WARNING]
-    assert data["warnings"][0].startswith("ivy_install_mismatch:")
+    *others, warning = data["warnings"]
+    assert warning == _WARNING
+    assert warning.startswith("ivy_install_mismatch:")
+    # A cancelled verify also says why it wrote no journal row.
+    assert len(others) == (1 if reason == "cancelled" else 0)
+
+
+async def test_the_warning_joins_the_ones_a_cancelled_verify_already_has(
+    monkeypatch, tmp_path
+):
+    record_install(monkeypatch, _MISMATCH)
+    _flag(monkeypatch, on=False)
+
+    async def ivy_verify(relative_path: str, protocol: str):
+        raise asyncio.CancelledError()
+
+    result = await safe_tool(ivy_verify, ctx=ToolContext(root=str(tmp_path)))(
+        relative_path="a.ivy", protocol="nowhere", mcp_ctx=http_ctx()
+    )
+
+    not_journalled, mismatch = result.structuredContent["warnings"]
+    assert "'nowhere' names no directory" in not_journalled
+    assert mismatch == _WARNING
 
 
 async def test_a_timed_out_call_carries_the_warning(monkeypatch):
-    _record(monkeypatch, _MISMATCH)
+    record_install(monkeypatch, _MISMATCH)
     monkeypatch.setenv("IVY_LSP_TOOL_TIMEOUT_IVY_VERIFY", "1")
     _flag(monkeypatch, False)  # resets the config, so the 1 s budget is read
 
@@ -374,7 +387,7 @@ async def test_a_timed_out_call_carries_the_warning(monkeypatch):
 
 
 async def test_an_error_envelope_without_a_mismatch_carries_no_warning(monkeypatch):
-    _record(monkeypatch, _MATCHED)
+    record_install(monkeypatch, _MATCHED)
     _flag(monkeypatch, False)
 
     async def body():
@@ -393,11 +406,11 @@ async def test_an_error_envelope_without_a_mismatch_carries_no_warning(monkeypat
 
 @pytest.mark.parametrize("flag_on", [True, False], ids=["flag_on", "flag_off"])
 async def test_a_tool_without_an_install_gate_is_untouched(monkeypatch, flag_on):
-    _record(monkeypatch, _MISMATCH)
+    record_install(monkeypatch, _MISMATCH)
     _flag(monkeypatch, flag_on)
     calls: list = []
 
-    data = _payload(await _call(_tool("ivy_workspace", calls)))
+    data = payload(await _call(_tool("ivy_workspace", calls)))
 
     assert calls == ["ivy_workspace"]
     assert "warnings" not in data
@@ -408,11 +421,11 @@ async def test_a_tool_without_an_install_gate_is_untouched(monkeypatch, flag_on)
 )
 @pytest.mark.parametrize("name", ["ivy_verify", "ivy_model_info"])
 async def test_no_gate_effect_without_a_known_mismatch(monkeypatch, install, name):
-    _record(monkeypatch, install)
+    record_install(monkeypatch, install)
     _flag(monkeypatch, True)
     calls: list = []
 
-    data = _payload(await _call(_tool(name, calls)))
+    data = payload(await _call(_tool(name, calls)))
 
     assert calls == [name]
     assert "warnings" not in data
@@ -421,7 +434,7 @@ async def test_no_gate_effect_without_a_known_mismatch(monkeypatch, install, nam
 @pytest.mark.parametrize("name", ["ivy_verify", "ivy_model_info"])
 async def test_a_delegated_call_is_neither_refused_nor_warned_here(monkeypatch, name):
     """The sidecar gates a delegated call by its own record, never this one's."""
-    _record(monkeypatch, _MISMATCH)
+    record_install(monkeypatch, _MISMATCH)
     _flag(monkeypatch, True)
     calls: list = []
     delegated = {"success": True, "from": "sidecar"}
@@ -445,7 +458,7 @@ async def test_the_rendered_text_and_the_delegated_dict_both_carry_the_warning(
 ):
     """On the production formatting path, not the raw-JSON test bypass."""
     monkeypatch.delenv("IVY_LSP_RAW_JSON", raising=False)
-    _record(monkeypatch, _MISMATCH)
+    record_install(monkeypatch, _MISMATCH)
     _flag(monkeypatch, False)
 
     def reply():
@@ -478,7 +491,7 @@ async def _status(tmp_path, mode: str) -> dict:
 async def test_health_reports_this_process_record(
     monkeypatch, tmp_path, flag_on, on_mismatch
 ):
-    _record(monkeypatch, _MISMATCH)
+    record_install(monkeypatch, _MISMATCH)
     _flag(monkeypatch, flag_on)
 
     health = await _status(tmp_path, "health")
@@ -549,20 +562,6 @@ async def test_status_survives_a_broken_ivy_package(monkeypatch, tmp_path, caplo
 # ---------------------------------------------------------------------------
 
 
-class _FakeMcp:
-    """Captures the handlers ``register_verification_tools`` registers."""
-
-    def __init__(self) -> None:
-        self.tools: dict = {}
-
-    def tool(self, *args, **kwargs):
-        def _decorator(fn):
-            self.tools[fn.__name__] = fn
-            return fn
-
-        return _decorator
-
-
 async def _no_graph(timeout: float = 0.0):
     return None
 
@@ -571,7 +570,7 @@ def _verification_tools(tmp_path) -> dict:
     (tmp_path / "model.ivy").write_text("#lang ivy1.7\n")
     ctx = ToolContext(root=str(tmp_path))
     ctx.get_req_graph_or_none = _no_graph
-    mcp = _FakeMcp()
+    mcp = CapturingMcp()
     verification.register_verification_tools(mcp, ctx)
     return mcp.tools
 
@@ -590,7 +589,7 @@ async def test_a_tool_whose_ivy_module_is_not_importable_is_environment_missing(
     monkeypatch.setattr(ivy_environment, "ivy_entry_origin", _origin_without(module))
     handler = _verification_tools(tmp_path)[tool]
 
-    data = _payload(await handler(relative_path="model.ivy"))
+    data = payload(await handler(relative_path="model.ivy"))
 
     assert data["success"] is False
     assert data.get("outcome", {}).get("status") == oc.ERROR
@@ -598,6 +597,11 @@ async def test_a_tool_whose_ivy_module_is_not_importable_is_environment_missing(
     assert data["outcome"]["tool"] == tool
     assert f"ivy.{module}" in data["message"]
     assert sys.executable in data["message"]
+    assert data["message"] == (
+        f"Ivy cannot run here: ivy.{module} is not importable by this server's "
+        f"interpreter ({sys.executable}), and every Ivy run starts in that "
+        "interpreter, so Ivy must be installed into it."
+    )
     assert "not found on PATH" not in data["message"]
     assert "Docker" not in data["message"]
 
@@ -634,7 +638,7 @@ async def test_a_broken_ivy_package_is_environment_missing_not_internal_error(
     handler = _verification_tools(tmp_path)[tool]
 
     with caplog.at_level(logging.WARNING, logger="ivy_lsp.core.environment"):
-        data = _payload(await handler(relative_path="model.ivy"))
+        data = payload(await handler(relative_path="model.ivy"))
 
     assert data["success"] is False
     assert data["outcome"]["status"] == oc.ERROR
@@ -648,30 +652,65 @@ async def test_a_broken_ivy_package_is_environment_missing_not_internal_error(
     ), [r.getMessage() for r in caplog.records]
 
 
+class _IvyMissingOnce(ScriptedInterpreter):
+    """*module* imports for the tool's own check, not for its run, then again."""
+
+    def __init__(self, module: str) -> None:
+        super().__init__("OK")
+        self._answers = {module: [True, False]}
+
+    def importable(self, module: str) -> bool:
+        answers = self._answers.get(module)
+        return answers.pop(0) if answers else super().importable(module)
+
+
+@pytest.mark.parametrize(
+    "tool, module",
+    [
+        ("ivy_verify", "ivy_check"),
+        ("ivy_compile", "ivy_to_cpp"),
+        ("ivy_model_info", "ivy_show"),
+    ],
+)
+async def test_a_refused_run_names_its_module_even_when_ivy_is_back(
+    monkeypatch, tmp_path, tool, module
+):
+    """The sentence is about the reading that refused the run, not a later one."""
+    interpreter = _IvyMissingOnce(module)
+    monkeypatch.setattr(verification, "ServerInterpreter", lambda: interpreter)
+    handler = _verification_tools(tmp_path)[tool]
+
+    data = payload(await handler(relative_path="model.ivy"))
+
+    assert interpreter.calls == []
+    assert data["outcome"]["reason"] == "environment_missing"
+    assert data["message"] == (
+        f"Ivy cannot run here: ivy.{module} is not importable by this server's "
+        "interpreter (/scripted/bin/python), and every Ivy run starts in that "
+        "interpreter, so Ivy must be installed into it."
+    )
+
+
+async def test_a_verify_whose_run_is_refused_stores_nothing_in_the_cache(
+    monkeypatch, tmp_path
+):
+    cache, lock, in_flight = verification.create_cache()
+    monkeypatch.setattr(verification, "create_cache", lambda: (cache, lock, in_flight))
+    interpreter = _IvyMissingOnce("ivy_check")
+    monkeypatch.setattr(verification, "ServerInterpreter", lambda: interpreter)
+    handler = _verification_tools(tmp_path)["ivy_verify"]
+
+    data = payload(await handler(relative_path="model.ivy"))
+
+    assert interpreter.calls == []
+    assert data["outcome"]["reason"] == "environment_missing"
+    assert cache == {}
+    assert in_flight == set()
+
+
 # ---------------------------------------------------------------------------
 # End to end: detection at start, then the gate and health on the real app
 # ---------------------------------------------------------------------------
-
-
-def _app_payload(result) -> dict:
-    """The payload of a tool called through a real FastMCP app.
-
-    The dict when the reply carries one (the delegated hop's), else what a
-    reader on stdio gets: the reply header's values, under their wire names.
-    """
-    structured = getattr(result, "structuredContent", None)
-    if isinstance(structured, dict):
-        return structured
-    if isinstance(result, tuple) and isinstance(result[1], dict):
-        # FastMCP's (content, structured) pair.
-        structured = result[1]
-        return (
-            json.loads(structured["result"]) if "result" in structured else structured
-        )
-    content = getattr(result, "content", None)
-    text = content[0].text if content else extract_text(result)
-    header = oc.parse_reply_header(text)
-    return header if header is not None else json.loads(text)
 
 
 @pytest.mark.parametrize("flag_on", [False, True], ids=["flag_off", "flag_on"])
@@ -726,13 +765,13 @@ async def test_a_started_server_detects_the_mismatch_then_warns_or_refuses(
         with patch.object(
             full_output, "arrived_from_another_process", return_value=True
         ):
-            verify = _app_payload(
+            verify = app_payload(
                 await app.call_tool("ivy_verify", {"relative_path": "missing.ivy"})
             )
         assert verify["outcome"]["reason"] == "ivy_install_mismatch"
         assert verify["ivy_install"] == record.as_dict()
     else:
-        verify = _app_payload(stdio)
+        verify = app_payload(stdio)
         # The body ran (a missing file is its own error); the mismatch rides
         # along as a warning.
         assert verify.get("outcome", {}).get("reason") != "ivy_install_mismatch"
@@ -747,30 +786,3 @@ async def test_a_started_server_detects_the_mismatch_then_warns_or_refuses(
     assert health["ivy_install"]["match"] is False
     assert health["ivy_install"]["process"] == "mcp"
     assert health["ivy_install"]["on_mismatch"] == ("refuse" if flag_on else "warn")
-
-
-# ---------------------------------------------------------------------------
-# Ticket 16 ruling 1: no silent broad handler in a file this task touches
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    "relpath",
-    [
-        ("mcp", "tools", "__init__.py"),
-        ("mcp", "tools", "analysis.py"),
-        ("mcp", "tools", "verification.py"),
-        ("mcp", "tools", "workflow_state.py"),
-        ("mcp", "outcome.py"),
-    ],
-    ids=[
-        "tools/__init__.py",
-        "analysis.py",
-        "verification.py",
-        "workflow_state.py",
-        "outcome.py",
-    ],
-)
-def test_touched_file_has_no_silent_broad_handlers(relpath):
-    path = os.path.join(os.path.dirname(__file__), "..", "ivy_lsp", *relpath)
-    assert find_silent_broad_handlers(path) == []

@@ -4,10 +4,11 @@ A test that imports, reads or patches an underscore-prefixed name of an
 ``ivy_lsp`` module is tied to that module's implementation, not its interface.
 This file finds every such reach under ``tests/`` from each file's syntax tree
 and compares the (module, name) pairs it finds with ``HELD`` in
-``tests/_private_name_reach_allowlist.py``: the reach an open rewrite or design
-still holds, grouped by that work's subject. The comparison is an equality, so
-the list can only shrink: a new reach fails, and so does an entry whose reach
-is gone, until whoever removed the reach deletes the entry in the same commit.
+``tests/_private_name_reach_allowlist.py``, grouped by the subject of the rewrite
+or design that will end them, or, under a ``kept:`` key, that would have ended
+them but is not planned. The comparison is an equality, so the list can only
+shrink: a new reach fails, and so does an entry whose reach is gone, until
+whoever removed the reach deletes the entry in the same commit.
 
 A reach is counted in any of these forms, anywhere in a test file (a test, a
 fixture, a helper, ``conftest.py``):
@@ -292,7 +293,7 @@ def test_every_private_reach_is_held(reach):
         for where in places
     )
     assert not unheld, (
-        "tests reach private engine names that no open work holds; go through the "
+        "tests reach private engine names that no entry of HELD holds; go through the "
         "public interface instead:\n" + "\n".join(unheld)
     )
 

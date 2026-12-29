@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import logging
 from pathlib import Path
 from typing import List
 
@@ -21,7 +20,12 @@ from ivy_lsp.core.rfc.fetcher import (
     fetch_rfc_record,
     resolve_source,
 )
-from ivy_lsp.core.rfc.parser import RfcSection, parse_rfc_text
+from ivy_lsp.core.rfc.parser import (
+    ParsedRfc,
+    RfcSection,
+    get_section_text,
+    parse_rfc_text,
+)
 from ivy_lsp.core.rfc.search import DataTrackerClient
 from ivy_lsp.core.rfc.types import (
     CrossReference,
@@ -30,8 +34,9 @@ from ivy_lsp.core.rfc.types import (
     RfcMetadata,
     RfcSearchResult,
 )
+from ivy_lsp.infra.observability import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 #: What RFC offline mode answers to a request that needs the network. One
 #: sentence for every caller, with no double quote in it.
@@ -176,6 +181,7 @@ class RfcService:
         Raises:
             RfcOfflineError: RFC offline mode is on; a search has no cache to
                 be served from.
+            FetchError: The search could not be made.
         """
         if self._offline:
             raise RfcOfflineError()
@@ -256,6 +262,33 @@ class RfcService:
             raise RfcOfflineError()
         return await asyncio.to_thread(fetch_rfc_record, number)
 
+    @staticmethod
+    def parse_text(text: str) -> ParsedRfc:
+        """Parse an RFC text the caller already holds.
+
+        Args:
+            text: The RFC's plain text, or any snippet of it.
+
+        Returns:
+            The text's sections, and the RFC number and title as an
+            ``RFC NNNN Title`` line near the top gives them, empty without one.
+        """
+        return parse_rfc_text(text)
+
+    @staticmethod
+    def section_text(parsed: ParsedRfc, section_numbers: List[str]) -> str:
+        """Return the text of the requested sections and their subsections.
+
+        Args:
+            parsed: What ``parse_text`` returned.
+            section_numbers: Section numbers to include (e.g. ["4", "7.1"]).
+
+        Returns:
+            The matching sections' text in document order, empty when no
+            section matches.
+        """
+        return get_section_text(parsed, section_numbers)
+
     def extract_normative_statements(
         self, section: RfcSection, rfc: str
     ) -> List[NormativeStatement]:
@@ -308,11 +341,15 @@ class RfcService:
     ) -> tuple[dict, bool]:
         """Fetch an RFC's entry: local files -> cache -> remote.
 
+        The local files are those of the local RFC directory. The source is a
+        document's name or its address, never a path.
+
         Returns:
             The entry (text, content hash, source), and whether it was served
             without a fetch.
 
         Raises:
+            UnknownSourceError: The source names no document, whatever the mode.
             RfcOfflineError: RFC offline mode is on and the entry is neither
                 a local file nor in the cache.
         """
@@ -328,10 +365,11 @@ class RfcService:
         if cached is not None:
             return cached, True
 
+        _, address = resolve_source(original_source, files=False)
         if self._offline:
             raise RfcOfflineError()
 
-        result = await fetch_rfc(original_source)
+        result = await fetch_rfc(address)
         self._cache.put(rfc_id, result.text, result.content_hash, result.source)
         entry = {
             "text": result.text,

@@ -38,7 +38,7 @@ class IvyServerHost(Protocol):
     _compiler_manager: "Optional[CompilerManager]"
     _client_supports_work_done_progress: bool
 
-    def _make_progress_callback(
+    def make_progress_callback(
         self,
         title: str,
         begin_msg: str,
@@ -47,6 +47,7 @@ class IvyServerHost(Protocol):
     ) -> Callable[[int, int, Optional[str]], None]: ...
     def _start_bulk_analysis(self) -> None: ...
     def start_tier1_sweep(self) -> None: ...
+
     def _send_compilation_progress(
         self,
         completed: int,

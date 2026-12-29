@@ -11,17 +11,20 @@ tool handler returns, so tool files themselves remain unchanged (Phase 1).
 from __future__ import annotations
 
 import json
-import logging
-from typing import Any, Callable
+from typing import Callable
 
+from ivy_lsp.infra.observability import get_logger
 from ivy_lsp.mcp import outcome as _outcome
 from ivy_lsp.mcp.tools import preserved
 from ivy_lsp.mcp.tools.formatters.primitives import (
     _code_block,
     _format_context_banner,
+    _inline,
     _kv,
     _section,
     _table,
+    _warnings_apart,
+    ended_early_lines,
 )
 from ivy_lsp.mcp.tools.formatters.runs import (
     _format_ivy_iut_test,
@@ -31,6 +34,7 @@ from ivy_lsp.mcp.tools.formatters.traceability import (
     _format_ivy_coverage,
     _format_ivy_extract_requirements,
     _format_ivy_manifest,
+    _format_model_information,
 )
 from ivy_lsp.mcp.tools.formatters.verification import (
     _format_ivy_compile,
@@ -43,6 +47,7 @@ from ivy_lsp.mcp.tools.formatters.visualization import (
     _format_ivy_capabilities,
     _format_ivy_health_check,
     _format_ivy_include_graph,
+    _format_ivy_progress,
     _format_ivy_quality,
     _format_ivy_scope,
     _format_model_summary_requirements,
@@ -57,7 +62,7 @@ from ivy_lsp.mcp.tools.formatters.visualization import (
     _format_viz_state_machine,
 )
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 # ---------------------------------------------------------------------------
 # Import per-tool formatters from sub-modules
@@ -118,23 +123,21 @@ def format_error(data: dict) -> str:
 # ---------------------------------------------------------------------------
 
 
+#: The kinds of reply header value the header states whole. A value of another
+#: kind (a check count, an experiment summary, a count of results) is said there
+#: in part, so the body keeps it.
+_STATED_WHOLE = frozenset({"bool", "seconds", "str", "int", "text", "names"})
+
 #: The fields the reply header states, left out of a generic body so that each
 #: is said once.
-_HEADER_FIELDS = frozenset({"outcome", "preserved_output"})
-
-
-def _inline(value: Any) -> str:
-    """A value on one line: a list comma-joined, a dict as ``key=value`` pairs."""
-    if isinstance(value, list):
-        return ", ".join(_inline(item) for item in value)
-    if isinstance(value, dict):
-        return "; ".join(f"{key}={_inline(item)}" for key, item in value.items())
-    return " ".join(str(value).split("\n"))
-
-
-def _cell(value: Any) -> str:
-    """A table cell: one line, with ``|`` escaped."""
-    return _inline(value).replace("|", "\\|")
+_HEADER_FIELDS = frozenset(
+    {"outcome", "preserved_output"}
+    | {
+        key
+        for key, _label, kind in _outcome.REPLY_HEADER_VALUES
+        if kind in _STATED_WHOLE
+    }
+)
 
 
 def _uniform_rows(items: list) -> list[str] | None:
@@ -165,7 +168,8 @@ def _generic_lines(data: dict, level: int, top: bool) -> list[str]:
             if not value:
                 lines.append("*(none)*")
             elif keys is not None:
-                rows = [[_cell(item.get(k)) for k in keys] for item in value]
+                # Raw values: the table puts each through _cell.
+                rows = [[item.get(k) for k in keys] for item in value]
                 lines.append(_table(keys, rows))
             else:
                 lines += [f"- {_inline(item)}" for item in value]
@@ -183,7 +187,9 @@ def _format_generic(data: dict) -> str:
     of keys is a table, any other list is a bullet list, a nested dict is a
     section of its own, and multi-line text is a code block. Internal fields
     (``_context`` and the like) and the fields the reply header states
-    (``outcome``, ``preserved_output``) are left out.
+    (``outcome``, ``preserved_output``) are left out. An early end of the deep
+    index opens the body, as one line (:func:`ended_early_lines`), and the warnings
+    follow, since a long body is cut at its end.
 
     Args:
         data: The result dict.
@@ -191,8 +197,56 @@ def _format_generic(data: dict) -> str:
     Returns:
         The markdown body.
     """
-    lines = _generic_lines(data, level=3, top=True)
+    warnings, rest = _warnings_apart(data)
+    rest = {k: v for k, v in rest.items() if k != "deep_index_ended_early"}
+    fields = _generic_lines(rest, level=3, top=True)
+    if warnings and fields[:1] == [""]:
+        fields = fields[1:]  # A section's blank line, which ends the warnings too.
+    lines = [*ended_early_lines(data), *warnings, *fields]
     return "\n".join(lines).strip("\n") or "*(no fields)*"
+
+
+def _format_ivy_rfc(data: dict) -> str:
+    """``ivy_rfc``'s body: a section's model information first, then the rest.
+
+    A reply carrying ``model_information`` renders it first and compactly
+    (:func:`_format_model_information`), so it falls inside the body cut, under
+    nothing but the warnings; the RFC half follows as :func:`_format_generic`
+    renders it. Every other reply (get, search, a section with no block) is
+    :func:`_format_generic`'s.
+
+    Args:
+        data: The result dict.
+
+    Returns:
+        The markdown body.
+    """
+    block = data.get("model_information")
+    if not isinstance(block, dict):
+        return _format_generic(data)
+    warnings, rest = _warnings_apart(data)
+    rest = {key: value for key, value in rest.items() if key != "model_information"}
+    model = _format_model_information(block)
+    return "\n".join([*warnings, model, "", _format_generic(rest)])
+
+
+def _format_readback_report(data: dict) -> str:
+    """``ivy_readback``'s report: the tests around an assertion stand in one cell.
+
+    A list in a row would turn the table of pairs into bullets
+    (:func:`_uniform_rows`), so each pair's ``conditions`` are joined to one text.
+
+    Args:
+        data: The result dict.
+
+    Returns:
+        The markdown body.
+    """
+    pairs = [
+        {**pair, "conditions": " and ".join(pair["conditions"])}
+        for pair in data["pairs"]
+    ]
+    return _format_generic({**data, "pairs": pairs})
 
 
 # ---------------------------------------------------------------------------
@@ -216,6 +270,7 @@ _FORMATTERS: dict[str, Callable | dict[str, Callable]] = {
     "ivy_status": {
         "capabilities": _format_ivy_capabilities,
         "health": _format_ivy_health_check,
+        "progress": _format_ivy_progress,
     },
     "ivy_coverage": _format_ivy_coverage,
     "ivy_extract_requirements": _format_ivy_extract_requirements,
@@ -236,7 +291,8 @@ _FORMATTERS: dict[str, Callable | dict[str, Callable]] = {
     },
     "ivy_propagation": _format_generic,
     "ivy_quality": _format_ivy_quality,
-    "ivy_rfc": _format_generic,
+    "ivy_readback": {"report": _format_readback_report},
+    "ivy_rfc": _format_ivy_rfc,
     "ivy_iut_test": _format_ivy_iut_test,
     "ivy_workflow_state": _format_ivy_workflow_state,
 }
@@ -284,10 +340,11 @@ def format_reply(tool_name: str, data: dict, body: str) -> str:
     Returns:
         The reply's text.
     """
+    pointer = data.get(preserved.FIELD)
     header = _outcome.format_reply_header(
         data,
         banner=_format_context_banner(data),
-        preserved_path=data.get(preserved.PATH_FIELD),
+        preserved_path=pointer.get("path") if isinstance(pointer, dict) else None,
         tool=tool_name,
     )
     return header + body
@@ -320,7 +377,8 @@ def format_tool_body(tool_name: str, data: dict) -> str:
         body = formatter(data)
     except Exception as exc:
         logger.warning(
-            "Formatter %s failed for tool %s (%s: %s); falling back to the generic formatter",
+            "Formatter %s failed for tool %s (%s: %s); falling back to the "
+            "generic formatter",
             getattr(formatter, "__name__", repr(formatter)),
             tool_name,
             type(exc).__name__,
@@ -331,7 +389,8 @@ def format_tool_body(tool_name: str, data: dict) -> str:
             body = _format_generic(data)
         except Exception as generic_exc:
             logger.warning(
-                "Formatter %s failed for tool %s (%s: %s); falling back to a JSON code block",
+                "Formatter %s failed for tool %s (%s: %s); falling back to a "
+                "JSON code block",
                 getattr(_format_generic, "__name__", repr(_format_generic)),
                 tool_name,
                 type(generic_exc).__name__,
@@ -348,5 +407,4 @@ __all__ = [
     "format_tool_body",
     "format_tool_result",
     "has_formatter",
-    "_format_generic",
 ]

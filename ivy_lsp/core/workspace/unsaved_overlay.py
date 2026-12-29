@@ -13,15 +13,15 @@ changes. The bookkeeping is guarded by one lock; extraction runs outside it.
 
 from __future__ import annotations
 
-import logging
 import threading
 from dataclasses import dataclass
 from typing import Dict, Optional, Protocol, Set, Tuple
 
 from ivy_lsp.core.analysis.test_scope import ExportImportInfo
 from ivy_lsp.core.parsing.symbols import IvySymbol
+from ivy_lsp.infra.observability import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class OpenDocument(Protocol):
@@ -108,7 +108,7 @@ class UnsavedOverlay:
         try:
             with open(path) as f:
                 on_disk: Optional[str] = f.read()
-        except OSError:
+        except (OSError, UnicodeDecodeError):
             on_disk = None
         if on_disk is not None and document.source == on_disk:
             return

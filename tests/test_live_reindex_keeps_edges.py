@@ -1,4 +1,4 @@
-"""A live re-index of unchanged content leaves the requirement graph's edges as they were.
+"""A live re-index of unchanged content keeps the requirement graph's edges intact.
 
 A save re-indexes the saved file, then the files that include it. Each file's re-add
 removes the file's own rows and adds them again; another file's ``CONSTRAINS`` and
@@ -18,6 +18,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, Set, Tuple
 
+import ivy  # noqa: F401
 import pytest
 
 from ivy_lsp.core.analysis.requirement_graph import EdgeType
@@ -104,7 +105,6 @@ Edge = Tuple[str, EdgeType, str]
 
 def _parser(tier: str) -> Any:
     if tier == "parser":
-        pytest.importorskip("ivy")
         from ivy_lsp.core.parsing.parser_session import IvyParserWrapper
 
         return IvyParserWrapper()
@@ -133,7 +133,7 @@ def _workspace(tmp_path: Path) -> Dict[str, str]:
 
 
 def _settled(tmp_path: Path, tier: str, paths: Dict[str, str]) -> WorkspaceIndexer:
-    """The Language Server's scan, the deep pass where one runs, then one re-index of each file.
+    """The Language Server's scan, any deep pass, then one re-index of each file.
 
     The parser arm first checks that Ivy's parser takes every file, so it cannot
     pass on the lexer's rows.
@@ -172,15 +172,13 @@ def _of(edges: Set[Edge], edge_type: EdgeType, source_file: str) -> Set[Edge]:
 def _assert_the_edges_a_pass_could_lose(
     edges: Set[Edge], paths: Dict[str, str], tier: str
 ) -> None:
-    """The edges a re-index of ``decl.ivy`` and its includers could drop are there to lose."""
+    """The edges a re-index of ``decl.ivy`` and its includers could lose are there."""
     decl, user, test = paths["decl"], paths["user"], paths["test"]
     into_act = {
         e for e in _of(edges, EdgeType.CONSTRAINS, user) if e[2].endswith("/act")
     }
     assert into_act, "user.ivy's monitor constrains decl.ivy's action"
-    assert {
-        e for e in _of(edges, EdgeType.WRITES, user) if e[2].endswith("/v")
-    }, "user.ivy writes decl.ivy's variable"
+    assert ("bgp/w", EdgeType.WRITES, "bgp/v") in edges, "w writes decl.ivy's variable"
     for own in (decl, user):
         assert _of(edges, EdgeType.COVERS, own), f"{own}'s own COVERS edge"
     if tier == "parser":

@@ -1,7 +1,7 @@
 """Tests for the three-tier analysis pipeline orchestrator."""
 
 import logging
-import time
+import threading
 import unittest.mock as mock
 from types import SimpleNamespace
 
@@ -22,6 +22,8 @@ from ivy_lsp.core.semantic.model import SemanticModel
 from ivy_lsp.core.semantic.nodes import RfcAnnotation, SymbolNode, TypeNode
 from ivy_lsp.lsp.commands_helpers import resolve_tester_target
 from tests.helpers import save_targets
+from tests.helpers.clocks import WallClock
+from tests.helpers.log_records import without_session_notice
 from tests.helpers.null_parser import NullParserAdapter
 
 # ---------------------------------------------------------------------------
@@ -157,8 +159,8 @@ class TestTier1:
 class TestTier2:
     """Tier 2 should parse AST and extract type/symbol info."""
 
-    def test_tier2_with_null_adapters_produces_only_annotations(self):
-        """Null adapters parse fails -> only RFC annotations end up in model."""
+    def test_tier2_with_null_adapters_keeps_the_lexer_tiers_rows(self):
+        """A parse that fails leaves the RFC annotations and the lexer tier's rows."""
         model = SemanticModel()
         pipeline = AnalysisPipeline(
             model=model,
@@ -171,8 +173,8 @@ class TestTier2:
         pipeline.run_tier2(source, "test.ivy")
 
         nodes = model.get_nodes_in_file("test.ivy")
-        assert len(nodes) == 1
-        assert isinstance(nodes[0], RfcAnnotation)
+        assert sorted(type(n).__name__ for n in nodes) == ["RfcAnnotation", "TypeNode"]
+        assert [n.qualified_name for n in model.get_nodes_by_type(TypeNode)] == ["cid"]
 
     def test_tier2_creates_type_nodes(self):
         """Stub adapter returning a type annotation should produce TypeNode."""
@@ -199,6 +201,9 @@ class TestTier2:
         assert type_nodes[0].name == "cid"
         assert type_nodes[0].qualified_name == "quic.cid"
         assert type_nodes[0].tier == "tier2"
+        # An annotation's line counts from 0, a node's from 1.
+        assert type_nodes[0].line == 6
+        assert type_nodes[0].id == "types.ivy:6:quic.cid:type"
 
     def test_tier2_creates_symbol_nodes_for_actions(self):
         """Stub adapter returning action type annotation -> SymbolNode."""
@@ -229,9 +234,26 @@ class TestTier2:
         assert sym_nodes[0].kind == "action"
         assert sym_nodes[0].params == ["src:cid", "dst:cid"]
         assert sym_nodes[0].tier == "tier2"
+        assert sym_nodes[0].line == 11
+        assert sym_nodes[0].id == "actions.ivy:11:quic.send:symbol"
 
-    def test_tier2_creates_has_param_edges(self):
-        """Actions with parameters should generate HAS_PARAM edges."""
+    def test_tier2_gives_no_line_to_a_declaration_whose_line_is_unknown(self):
+        """An unknown line stays 0, which no reader takes for the file's first line."""
+        model = SemanticModel()
+        ta = TypeAnnotation(name="cid", qualified_name="cid", sort_name="cid")
+        pipeline = AnalysisPipeline(
+            model=model,
+            parser_adapter=StubParserAdapter(success=True),
+            enrichment_adapter=StubEnrichmentAdapter([ta]),
+            compiler_adapter=NullCompilerAdapter(),
+        )
+
+        pipeline.run_tier2("#lang ivy1.7\ntype cid\n", "types.ivy")
+
+        assert [n.line for n in model.get_nodes_by_type(TypeNode)] == [0]
+
+    def test_tier2_makes_no_edge_for_an_actions_parameters(self):
+        """The semantic model's only edges are calls: a parameter's sort gives none."""
         model = SemanticModel()
         ta = TypeAnnotation(
             name="send",
@@ -253,12 +275,8 @@ class TestTier2:
 
         sym_nodes = model.get_nodes_by_type(SymbolNode)
         assert len(sym_nodes) == 1
-        node_id = sym_nodes[0].id
-        outgoing = model.get_outgoing(node_id, SemanticEdgeType.HAS_PARAM)
-        assert len(outgoing) == 2
-        targets = {target for _, target in outgoing}
-        assert "cid" in targets
-        assert "pkt_num" in targets
+        assert sym_nodes[0].params == ["src:cid", "dst:pkt_num"]
+        assert model.edge_count() == 0
 
     def test_tier2_creates_enum_as_type_node(self):
         """Enum types should be TypeNode regardless of sort_name."""
@@ -525,7 +543,6 @@ class TestPipelineState:
             NullAstEnrichmentAdapter,
             NullCompilerAdapter,
         )
-        from tests.helpers.null_parser import NullParserAdapter
 
         m = model or SemanticModel()
         return (
@@ -735,7 +752,7 @@ class TestTier2ParseResultReuse:
         assert tracking_parser.parse_called
 
     def test_a_handed_failed_parse_is_not_parsed_again(self):
-        """A failed parse handed in goes to the failure branch without a second parse."""
+        """A failed parse handed in takes the failure branch without a second parse."""
         model = SemanticModel()
 
         class TrackingParser:
@@ -771,9 +788,11 @@ class TestTier2ParseResultReuse:
 
         assert not tracking_parser.parse_called
         assert returned is bad_result
-        assert model.get_nodes_by_type(TypeNode) == []
+        # The enrichment adapter never reads a failed parse: only the lexer
+        # tier's ``cid`` is there, not its ``quic.cid``.
+        assert [n.qualified_name for n in model.get_nodes_by_type(TypeNode)] == ["cid"]
         nodes = model.get_nodes_in_file("test.ivy")
-        assert [type(n) for n in nodes] == [RfcAnnotation]
+        assert sorted(type(n).__name__ for n in nodes) == ["RfcAnnotation", "TypeNode"]
 
     @staticmethod
     def _tier2_records(caplog) -> list[dict]:
@@ -1071,15 +1090,6 @@ class TestT3FollowsTheTesterTarget:
 
 
 # ---------------------------------------------------------------------------
-# C1: Tier 3 double-decrement regression test
-# ---------------------------------------------------------------------------
-
-
-import threading
-
-import pytest
-
-# ---------------------------------------------------------------------------
 # C2: Bulk compilation graph enrichment thread safety
 # ---------------------------------------------------------------------------
 
@@ -1245,7 +1255,8 @@ class TestAFailedSubmissionKeepsTheSavesTier2Result:
         state = pipeline.get_pipeline_state()
         assert state["tier3Running"] is False
         assert state["tier3CurrentFile"] is None
-        warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
+        records = without_session_notice(caplog.records)
+        warnings = [r for r in records if r.levelno >= logging.WARNING]
         assert len(warnings) == 1
         assert self.FILE in warnings[0].getMessage()
         assert warnings[0].exc_info is not None
@@ -1293,7 +1304,7 @@ class _FakeCompilerManager:
     def get_cached(self, filepath):
         return self._cache.get(filepath)
 
-    def cached_count(self, filepaths):
+    def cached_count(self, filepaths, cancelled=None):
         return sum(1 for f in filepaths if self.get_cached(f) is not None)
 
     def get_stats(self):
@@ -1457,9 +1468,10 @@ _TAGGED_SOURCE = "action send(src:cid)\nrequire seen(src); # [rfc9000:4.1]\n"
 def _analysed_pipeline(filepath, requirement_graph=None):
     """Return a pipeline whose two analysis tiers have written *filepath*'s rows.
 
-    Tier 1 writes the annotation row and Tier 2 an action row with its
-    parameter edge, so the file holds rows of both kinds and one edge before
-    any compile runs. A compile of the file delivers a successful record: the
+    Tier 1 writes the annotation row and Tier 2 an action row. No tier writes
+    an edge (a model build wires the calls), so the action's call to itself is
+    added by hand: the file holds rows of both kinds and one edge before any
+    compile runs. A compile of the file delivers a successful record: the
     on-save compile through the adapter, the bulk compile from the manager.
     """
     model = SemanticModel()
@@ -1485,6 +1497,8 @@ def _analysed_pipeline(filepath, requirement_graph=None):
         graph_provider=lambda: requirement_graph,
     )
     pipeline.analyze(_TAGGED_SOURCE, filepath, trigger="change")
+    send_id = f"{filepath}:0:send:symbol"
+    model.add_edge(send_id, SemanticEdgeType.CALLS, send_id)
     return pipeline, model
 
 
@@ -1891,7 +1905,7 @@ class TestBulkTier3SubmittedCount:
         ), "Should be done after all submitted files complete"
 
     def test_submitted_count_incremented_before_async_call(self):
-        """submitted_count must be >= completed_count when callback fires synchronously."""
+        """submitted_count >= completed_count when the callback fires synchronously."""
         model = SemanticModel()
         mock_compiler = mock.MagicMock()
         mock_compiler.cached_count.return_value = 0
@@ -1934,20 +1948,6 @@ class TestBulkTier3SubmittedCount:
 # ---------------------------------------------------------------------------
 # An on-save result is stale only when its include closure changed
 # ---------------------------------------------------------------------------
-
-
-class _WallClock:
-    """The pipeline module's clock, whose wall time moves only when told."""
-
-    def __init__(self, now: float) -> None:
-        self.now = now
-
-    def time(self) -> float:
-        return self.now
-
-    @staticmethod
-    def monotonic() -> float:
-        return time.monotonic()
 
 
 class TestOnSaveResultStaleOnlyWhenItsClosureChanged:
@@ -2069,7 +2069,7 @@ class TestOnSaveResultStaleOnlyWhenItsClosureChanged:
         self, monkeypatch, caplog
     ):
         # Both saves at one wall-clock time: only their orders tell them apart.
-        clock = _WallClock(100.0)
+        clock = WallClock(100.0)
         monkeypatch.setattr(ap, "time", clock)
         pipeline, _, callbacks = self._pipeline()
         pipeline.analyze(self.SOURCE, self.FILE, "save")
@@ -2099,7 +2099,7 @@ class TestOnSaveResultStaleOnlyWhenItsClosureChanged:
         self, monkeypatch, row_order, result_order, replaces
     ):
         # The wall clock gives each result its duration; the orders decide.
-        clock = _WallClock(100.0)
+        clock = WallClock(100.0)
         monkeypatch.setattr(ap, "time", clock)
         pipeline, _, callbacks = self._pipeline()
         pipeline.run_tier3_background(self.SOURCE, self.FILE)

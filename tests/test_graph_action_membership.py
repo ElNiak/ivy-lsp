@@ -21,6 +21,7 @@ import os
 from pathlib import Path
 from typing import Any, Dict, List
 
+import ivy  # noqa: F401
 import pytest
 
 from ivy_lsp.core.indexer.include_resolver import IncludeResolver
@@ -91,7 +92,6 @@ action a(x:t)
 
 def _parser(tier: str) -> Any:
     if tier == "parser":
-        pytest.importorskip("ivy")
         from ivy_lsp.core.parsing.parser_session import IvyParserWrapper
 
         return IvyParserWrapper()
@@ -174,7 +174,7 @@ async def _coverage_lines(indexer: WorkspaceIndexer, path: str) -> List[int]:
 
 def _mixer_actions(indexer: WorkspaceIndexer) -> List[str]:
     """The symbols Ivy's parser makes of monitors, named ``<target>[afterN]``."""
-    return [s.name for s in indexer._symbol_table.all_symbols() if s.name.endswith("]")]
+    return [s.name for s in indexer.lookup_all_symbols() if s.name.endswith("]")]
 
 
 # ---------------------------------------------------------------------------

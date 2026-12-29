@@ -31,13 +31,6 @@ def test_timed_out_becomes_incomplete_not_fail():
     assert out["status"] == oc.INCOMPLETE
     assert out["reason"] == "timeout"
     assert out["partial"] is True
-    assert oc.next_action(out["status"]) == "retry_with_budget"
-
-
-def test_cancelled_is_incomplete():
-    out = oc.default_outcome("ivy_verify", {"success": False, "cancelled": True})
-    assert out["status"] == oc.INCOMPLETE
-    assert out["reason"] == "cancelled"
 
 
 def _call(handler, **kwargs):

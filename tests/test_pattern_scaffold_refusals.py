@@ -5,8 +5,8 @@ whose catalog entry names no pattern template, or the corpus path and what is
 wrong with it. ``available`` and ``did_you_mean`` draw only from the patterns
 scaffold can fill, read from the catalog. A pattern template the call needs that
 the catalog does not name, or that cannot be read, refuses the whole call, with no
-``files``. Every refusal is ERROR ``internal_error``: a caller's mistake has no
-reason of its own yet, and the corpus side is the server's own fault.
+``files``. A caller's mistake is ERROR ``invalid_argument``; the corpus side is the
+server's own fault, ERROR ``internal_error``.
 """
 
 import os
@@ -19,6 +19,7 @@ from ivy_lsp.infra.config import reset_config
 from ivy_lsp.mcp.outcome import parse_reply_header
 from tests.helpers.mcp_helpers import get_mcp_app
 from tests.helpers.pattern_fixtures import rendered_text, write_pattern_catalog
+from tests.helpers.unreadable_yaml import UNREADABLE_VALUES, kind_said
 
 # The corpus catalog's patterns that name a pattern template, in catalog order.
 _CORPUS_FILLS = ["serdes", "variants", "monitors", "shim", "module", "entity"]
@@ -123,13 +124,17 @@ async def _scaffold(root, **options) -> dict:
     return data
 
 
-def _assert_refused(data: dict, message: str) -> None:
+def _assert_refused(data: dict, message: str, reason: str = "invalid_argument") -> None:
     assert data["success"] is False, data
     assert data["message"] == message
     assert "files" not in data
     assert data["outcome"]["status"] == "ERROR"
-    assert data["outcome"]["reason"] == "internal_error"
+    assert data["outcome"]["reason"] == reason
     assert data["outcome"]["detail"] == message
+
+
+def _assert_corpus_fault(data: dict, message: str) -> None:
+    _assert_refused(data, message, reason="internal_error")
 
 
 def _template_line(template: str, pattern: str, what: str) -> str:
@@ -334,7 +339,7 @@ class TestABadPatternTemplateRefusesTheCall:
 
         data = await _scaffold(tmp_path, pattern="serdes")
 
-        _assert_refused(
+        _assert_corpus_fault(
             data, _template_line("serdes/binary_deser.ivy", "serdes", "does not exist")
         )
 
@@ -348,7 +353,7 @@ class TestABadPatternTemplateRefusesTheCall:
 
         data = await _scaffold(tmp_path, pattern="serdes")
 
-        _assert_refused(
+        _assert_corpus_fault(
             data, _template_line("serdes/binary_deser.ivy", "serdes", "is empty")
         )
 
@@ -363,7 +368,7 @@ class TestABadPatternTemplateRefusesTheCall:
 
         data = await _scaffold(tmp_path, pattern="serdes")
 
-        _assert_refused(
+        _assert_corpus_fault(
             data, _template_line("serdes/binary_deser.ivy", "serdes", "is a directory")
         )
 
@@ -378,7 +383,7 @@ class TestABadPatternTemplateRefusesTheCall:
 
         data = await _scaffold(tmp_path, pattern="serdes")
 
-        _assert_refused(
+        _assert_corpus_fault(
             data,
             _template_line(
                 "serdes/binary_deser.ivy", "serdes", "is not a regular file"
@@ -398,7 +403,7 @@ class TestABadPatternTemplateRefusesTheCall:
 
         data = await _scaffold(tmp_path, pattern="serdes")
 
-        _assert_refused(
+        _assert_corpus_fault(
             data, _template_line("serdes/binary_deser.ivy", "serdes", "is unreadable")
         )
 
@@ -410,7 +415,7 @@ class TestABadPatternTemplateRefusesTheCall:
 
         data = await _scaffold(tmp_path, pattern="serdes")
 
-        _assert_refused(
+        _assert_corpus_fault(
             data,
             "\n".join(
                 [
@@ -434,7 +439,7 @@ class TestAKeyTheCatalogDoesNotNameRefusesTheCall:
 
         data = await _scaffold(tmp_path, pattern="variants")
 
-        _assert_refused(data, _unnamed_line("frame", "variants"))
+        _assert_corpus_fault(data, _unnamed_line("frame", "variants"))
 
     @pytest.mark.asyncio
     async def test_a_serdes_pair_with_one_half_named(self, tmp_path):
@@ -450,7 +455,7 @@ class TestAKeyTheCatalogDoesNotNameRefusesTheCall:
 
         data = await _scaffold(tmp_path, pattern="serdes", wire_format="json")
 
-        _assert_refused(data, _unnamed_line("json_deser", "serdes"))
+        _assert_corpus_fault(data, _unnamed_line("json_deser", "serdes"))
 
     @pytest.mark.asyncio
     async def test_each_unnamed_key_gets_its_own_line(self, tmp_path):
@@ -463,7 +468,7 @@ class TestAKeyTheCatalogDoesNotNameRefusesTheCall:
 
         data = await _scaffold(tmp_path, pattern="monitors")
 
-        _assert_refused(
+        _assert_corpus_fault(
             data,
             _unnamed_line("finalize", "monitors")
             + "\n"
@@ -476,7 +481,7 @@ class TestTheCorpusSide:
     async def test_no_patterns_folder(self, tmp_path):
         data = await _scaffold(tmp_path, pattern="serdes")
 
-        _assert_refused(
+        _assert_corpus_fault(
             data,
             "No pattern templates: protocol-testing/patterns/ does not exist under "
             f"the workspace root {tmp_path}.",
@@ -489,7 +494,7 @@ class TestTheCorpusSide:
 
         data = await _scaffold(tmp_path, pattern="serdes")
 
-        _assert_refused(
+        _assert_corpus_fault(
             data,
             "No pattern templates: protocol-testing/patterns/ is not a directory "
             f"under the workspace root {tmp_path}.",
@@ -501,7 +506,7 @@ class TestTheCorpusSide:
 
         data = await _scaffold(tmp_path, pattern="serdes")
 
-        _assert_refused(data, f"No pattern catalog: {_CATALOG} does not exist.")
+        _assert_corpus_fault(data, f"No pattern catalog: {_CATALOG} does not exist.")
 
     @pytest.mark.asyncio
     async def test_a_catalog_that_is_a_directory(self, tmp_path):
@@ -511,7 +516,9 @@ class TestTheCorpusSide:
 
         data = await _scaffold(tmp_path, pattern="serdes")
 
-        _assert_refused(data, f"No pattern catalog: {_CATALOG} is not a regular file.")
+        _assert_corpus_fault(
+            data, f"No pattern catalog: {_CATALOG} is not a regular file."
+        )
 
     @pytest.mark.asyncio
     async def test_a_catalog_yaml_cannot_parse_names_the_parsers_first_line(
@@ -526,9 +533,22 @@ class TestTheCorpusSide:
 
         data = await _scaffold(tmp_path, pattern="serdes")
 
-        _assert_refused(
+        _assert_corpus_fault(
             data,
             f"No pattern catalog: {_CATALOG} cannot be read as YAML: {first_line}.",
+        )
+
+    @UNREADABLE_VALUES
+    @pytest.mark.asyncio
+    async def test_a_catalog_yaml_cannot_build(self, tmp_path, value):
+        patterns = write_pattern_catalog(tmp_path, "", {})
+        (patterns / "pattern_catalog.yaml").write_bytes(b"patterns: " + value)
+
+        data = await _scaffold(tmp_path, pattern="serdes")
+
+        _assert_corpus_fault(data, data["message"])
+        assert data["message"].startswith(
+            f"No pattern catalog: {_CATALOG} cannot be read as YAML: {kind_said(value)}"
         )
 
     @pytest.mark.asyncio
@@ -542,4 +562,4 @@ class TestTheCorpusSide:
 
         data = await _scaffold(tmp_path, pattern="serdes")
 
-        _assert_refused(data, f"No pattern catalog: {_CATALOG} names no pattern.")
+        _assert_corpus_fault(data, f"No pattern catalog: {_CATALOG} names no pattern.")

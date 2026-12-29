@@ -22,6 +22,7 @@ can never fire.
 from __future__ import annotations
 
 import concurrent.futures
+import concurrent.futures.process
 import json
 from pathlib import Path
 
@@ -29,8 +30,15 @@ import pytest
 
 IVY_ROOT = Path(__file__).resolve().parent.parent
 
-from ivy_lsp.lsp.index_builder import IndexBuilder  # noqa: E402
+from ivy_lsp.lsp.index_builder import IndexBuilder, IndexJob  # noqa: E402
 from ivy_lsp.mcp import outcome as oc  # noqa: E402
+from tests.helpers.log_records import without_session_notice  # noqa: E402
+from tests.helpers.process_pools import (  # noqa: E402
+    PoolRefusedItsQueueThread,
+    PoolRefusedItsThread,
+    failing_pool,
+    pool_refused_a_later_worker,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -114,17 +122,21 @@ class TestPolicyLexerIsNotDegradation:
 
 
 class TestSequentialFallbackIsSurfaced:
-    def test_a_refused_process_pool_reaches_the_outcome(self, tmp_path, monkeypatch):
+    @pytest.mark.parametrize("refusal", [PermissionError, NotImplementedError])
+    def test_a_refused_process_pool_reaches_the_outcome(
+        self, tmp_path, monkeypatch, refusal
+    ):
         """A refused pool must reach the outcome, not just the log.
 
-        ProcessPoolExecutor raises PermissionError under the Bash sandbox and
-        the builder degrades to sequential. Only logging that is how a run
+        ProcessPoolExecutor raises PermissionError under the Bash sandbox, or
+        NotImplementedError where the system has too few semaphores, and the
+        builder degrades to sequential. Only logging that is how a run
         whose parallel path never executed still reported green.
         """
 
         class _Refused:
             def __init__(self, *args, **kwargs):
-                raise PermissionError("sandbox denies process pools")
+                raise refusal("no process pool here")
 
         monkeypatch.setattr(
             concurrent.futures, "ProcessPoolExecutor", _Refused, raising=True
@@ -136,14 +148,99 @@ class TestSequentialFallbackIsSurfaced:
         summary = IndexBuilder(root, config, workers=4).build_protocol(proto)
 
         assert summary["execution_mode"] == "sequential_fallback"
-        assert summary["fallback_reason"] == "PermissionError"
+        assert summary["fallback_reason"] == refusal.__name__
 
         out = _outcome_of(summary)
         witness = out["evidence"]["witness"]
         assert witness["execution_mode"] == "sequential_fallback"
-        assert witness["fallback_reason"] == "PermissionError"
+        assert witness["fallback_reason"] == refusal.__name__
         assert "sandbox_degraded" in out["confidence"]["qualifiers"]
         oc.validate(out)
+
+    @pytest.mark.parametrize("pool", [PoolRefusedItsThread, PoolRefusedItsQueueThread])
+    def test_a_pool_refused_one_of_its_threads_reaches_the_outcome(
+        self, tmp_path, monkeypatch, pool
+    ):
+        monkeypatch.setattr(concurrent.futures, "ProcessPoolExecutor", pool)
+        sources = {f"f{i}.ivy": SAMPLE_IVY for i in range(6)}
+        root, proto, config = _protocol(tmp_path, sources)
+        summary = IndexBuilder(root, config, workers=4).build_protocol(proto)
+
+        assert summary["parse_tiers"] == {"ast": 6}
+        assert summary["errors"] is None
+        assert summary["execution_mode"] == "sequential_fallback"
+        assert summary["fallback_reason"] == "BlockingIOError"
+
+    def test_a_pool_refused_its_thread_at_the_interpreters_end_says_so(
+        self, tmp_path, monkeypatch
+    ):
+        """The refusal's own words reach the caller, not those of a failed close."""
+
+        class _AtTheEnd(PoolRefusedItsThread):
+            words = "can't create new thread at interpreter shutdown"
+
+        monkeypatch.setattr(concurrent.futures, "ProcessPoolExecutor", _AtTheEnd)
+        sources = {f"f{i}.ivy": SAMPLE_IVY for i in range(6)}
+        root, proto, config = _protocol(tmp_path, sources)
+        with pytest.raises(RuntimeError, match="at interpreter shutdown"):
+            IndexBuilder(root, config, workers=4).build_protocol(proto)
+
+    def test_a_pool_refused_a_later_worker_reaches_the_outcome(
+        self, tmp_path, monkeypatch
+    ):
+        """The build then reads every file itself, and ends whole."""
+        pool = pool_refused_a_later_worker(takes=3)
+        monkeypatch.setattr(concurrent.futures, "ProcessPoolExecutor", pool)
+        sources = {f"f{i}.ivy": SAMPLE_IVY for i in range(6)}
+        root, proto, config = _protocol(tmp_path, sources)
+        summary = IndexBuilder(root, config, workers=4).build_protocol(proto)
+
+        assert summary["parse_tiers"] == {"ast": 6}
+        assert summary["errors"] is None
+        assert summary["execution_mode"] == "sequential_fallback"
+        assert summary["fallback_reason"] == "BlockingIOError"
+        # The files that waited for the worker are not read by the pool too.
+        assert len(pool.read) == 1
+
+    @pytest.mark.parametrize("takes", [None, 4], ids=["its-results", "the-hand-out"])
+    def test_a_file_a_broken_pool_did_not_read_is_in_the_index(
+        self, tmp_path, monkeypatch, caplog, takes
+    ):
+        broken = concurrent.futures.process.BrokenProcessPool("a worker died")
+        pool = failing_pool(broken, reads=2, takes=takes)
+        monkeypatch.setattr(concurrent.futures, "ProcessPoolExecutor", pool)
+        sources = {f"f{i}.ivy": SAMPLE_IVY for i in range(6)}
+        root, proto, config = _protocol(tmp_path, sources)
+        summary = IndexBuilder(root, config, workers=4).build_protocol(proto)
+
+        assert len(pool.read) == 2
+        assert summary["files"] == 6
+        assert summary["parse_tiers"] == {"ast": 6}
+        assert summary["errors"] is None
+        assert summary["execution_mode"] == "parallel"
+        records = without_session_notice(caplog.records)
+        warned = [r.getMessage() for r in records if r.levelname == "WARNING"]
+        assert warned == [
+            "The process pool broke and gave no result for 4 of 6 files; "
+            "reading them one by one"
+        ]
+
+    def test_a_workers_own_error_is_an_error_and_its_file_is_not_read_again(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        pool = failing_pool(ValueError("bad file"), reads=5)
+        monkeypatch.setattr(concurrent.futures, "ProcessPoolExecutor", pool)
+        sources = {f"f{i}.ivy": SAMPLE_IVY for i in range(6)}
+        root, proto, config = _protocol(tmp_path, sources)
+        summary = IndexBuilder(root, config, workers=4).build_protocol(proto)
+
+        assert len(pool.read) == 5
+        assert summary["parse_tiers"]["ast"] == 5
+        assert [text.partition(":")[0] for text in summary["errors"]] == [
+            "worker error"
+        ]
+        assert "bad file" in summary["errors"][0]
+        assert not [r for r in caplog.records if "one by one" in r.getMessage()]
 
     def test_a_deliberate_sequential_build_is_not_a_fallback(self, tmp_path):
         root, proto, config = _protocol(tmp_path, {"types.ivy": SAMPLE_IVY})
@@ -215,7 +312,6 @@ class TestRefusedTierDowngrade:
         out = _outcome_of(summary)
         assert out["status"] == oc.ERROR
         assert out["reason"] == "schema_downgrade"
-        assert oc.next_action(out["status"]) == "fix_environment"
         assert out["detail"] == summary["errors"][0]
         assert out["evidence"]["witness"]["refused_protocols"] == ["demo"]
         oc.validate(out)
@@ -428,3 +524,37 @@ def test_the_outcome_survives_json_round_trip():
         }
     )
     assert json.loads(json.dumps(out)) == out
+
+
+class TestAStoppedBuildIsNotAResult:
+    """A stop ends INCOMPLETE ``cancelled``, whatever the other protocols gave."""
+
+    @pytest.mark.parametrize(
+        "others, detail",
+        [
+            ({}, "stopped, and no new index written: demo"),
+            (
+                {"a": "ok"},
+                "stopped, and no new index written: demo; the others: a (ok)",
+            ),
+            (
+                {"a": "refused_tier_downgrade", "b": "skipped_fresh"},
+                "stopped, and no new index written: demo; "
+                "the others: a (refused_tier_downgrade), b (skipped_fresh)",
+            ),
+        ],
+    )
+    def test_the_outcome_names_what_was_stopped_and_how_the_others_ended(
+        self, tmp_path, others, detail
+    ):
+        root, proto, config = _protocol(tmp_path, {"types.ivy": SAMPLE_IVY})
+        job = IndexJob(root, ["demo"])
+        job.stop()
+        summary = IndexBuilder(root, config, job=job).build_protocol(proto)
+        assert (summary["status"], summary["files"]) == ("stopped", 0)
+        rest = [{**summary, "protocol": p, "status": s} for p, s in others.items()]
+
+        out = oc.compute_index_outcome({"summaries": [*rest, summary]})
+        assert (out["status"], out["reason"]) == (oc.INCOMPLETE, "cancelled")
+        assert out["detail"] == detail
+        oc.validate(out)

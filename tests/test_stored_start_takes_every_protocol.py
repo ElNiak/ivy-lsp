@@ -1,10 +1,11 @@
-"""A Language Server's stored start holds every protocol's requirement graph, or is not taken.
+"""A Language Server's stored start holds every protocol's graph, or is not taken.
 
 The stored start fills the indexer from each protocol's stored index instead of
 scanning the workspace. Its requirement graph is every protocol's stored graph,
 merged by the rule the stdio route uses: one protocol with no stored graph, or
-one whose graph that rule refuses, leaves the stored start unusable, and the
-server scans the workspace exactly as it does when no stored index has loaded.
+one whose graph that rule refuses, leaves the stored start unusable. So does one
+with sources and no stored index that was loaded. The server scans the workspace
+exactly as it does when no stored index has loaded.
 Nothing is filled before that decision, so a refused start leaves no stored row
 or symbol behind.
 
@@ -31,7 +32,7 @@ from ivy_lsp.core.indexer.include_resolver import IncludeResolver
 from ivy_lsp.core.parsing import tiered_extractor
 from ivy_lsp.core.parsing.fallback_parser import FallbackOnlyParser
 from ivy_lsp.core.parsing.symbols import IvySymbol
-from ivy_lsp.core.workspace.context import WorkspaceContext
+from ivy_lsp.core.workspace.context import StalenessInfo, WorkspaceContext
 from ivy_lsp.core.workspace.detection import WorkspaceLayer
 from ivy_lsp.lsp.index_builder import INDEX_FORMAT_VERSION
 from ivy_lsp.lsp.server import IvyLanguageServer
@@ -93,7 +94,7 @@ class _Workspace:
         staleness: str = "fresh",
         manifest: Optional[dict] = None,
     ) -> SimpleNamespace:
-        """One protocol's stored index: a row and a symbol only a stored start supplies."""
+        """A protocol's stored index: a row and symbol only a stored start supplies."""
         rel = self._rel(proto)
         requirement_graph = None
         if graph:
@@ -104,7 +105,7 @@ class _Workspace:
                     kind="require",
                     formula_text="true",
                     line=2,
-                    col=0,
+                    start_col=0,
                     file=rel,
                     monitor_action=f"{proto}_step",
                     mixin_kind="before",
@@ -117,7 +118,7 @@ class _Workspace:
         return SimpleNamespace(
             index_dir=os.path.join(self.root, "protocol-testing", proto, ".ivy-index"),
             manifest=dict(_ACCEPTABLE_MANIFEST if manifest is None else manifest),
-            staleness=SimpleNamespace(status=staleness),
+            staleness=StalenessInfo(staleness, 0, 0),
             symbols={rel: [symbol.to_dict()]},
             includes=SimpleNamespace(to_edges=dict),
             exports={},
@@ -148,7 +149,7 @@ class _Workspace:
         server._parser = FallbackOnlyParser()
         server._workspace_context = context
         with (
-            patch.object(server, "_make_progress_callback", return_value=None),
+            patch.object(server, "make_progress_callback", return_value=None),
             patch.object(server, "window_log_message"),
             patch.object(server, "window_show_message"),
             patch.object(server, "_send_model_ready_notification"),
@@ -250,6 +251,40 @@ class TestAStoredStartThatCannotBeTakenWhole:
         assert len(lines) == 1, lines
         assert reason in lines[0]
 
+    def test_a_protocol_with_no_stored_index_scans(self, ws, caplog):
+        """The scan reads it live; the line names it and the call that builds it."""
+        caplog.set_level(logging.INFO)
+        context = ws.loaded_context({p: ws.stored(p) for p in ("apt", "bgp")})
+
+        server = ws.start(context)
+
+        assert ws.stored_row_files(server) == set()
+        assert not {f"stored_{p}_only" for p in _PROTOCOLS} & ws.symbol_names(server)
+        assert "quic_step" in ws.symbol_names(server)
+        lines = _not_taken_lines(caplog)
+        assert len(lines) == 1, lines
+        named = 'quic(no stored index; build it with ivy_index(protocol="quic"), or '
+        assert named in lines[0]
+
+    def test_a_protocol_with_a_faulty_marker_scans(self, ws, caplog):
+        """One faulty marker does not end the start: the scan reads its protocol."""
+        caplog.set_level(logging.INFO)
+        faulty = Path(ws.root, "protocol-testing", "quic", ".ivyworkspace")
+        faulty.write_text('{"version": 3, "exclude_paths": 7}')
+        Path(ws.root, ".ivyworkspace").write_text('{"version": 3}')
+        context = ws.loaded_context({p: ws.stored(p) for p in ("apt", "bgp")})
+
+        server = ws.start(context)
+
+        assert {f"{p}_step" for p in _PROTOCOLS} <= ws.symbol_names(server)
+        assert ws.stored_row_files(server) == set()
+        lines = _not_taken_lines(caplog)
+        assert len(lines) == 1, lines
+        assert "quic(no stored index; " in lines[0]
+        levels = [r.levelname for r in caplog.records if str(faulty) in r.getMessage()]
+        assert levels == ["WARNING"]
+        assert "indexing failed" not in caplog.text
+
     def test_no_stored_index_scans_and_says_so(self, ws, caplog):
         caplog.set_level(logging.INFO)
 
@@ -257,7 +292,19 @@ class TestAStoredStartThatCannotBeTakenWhole:
 
         lines = _not_taken_lines(caplog)
         assert len(lines) == 1, lines
-        assert "no stored index" in lines[0]
+        for proto in _PROTOCOLS:
+            assert f'ivy_index(protocol="{proto}")' in lines[0]
+
+    def test_a_workspace_with_no_protocol_scans_and_says_so(self, ws, caplog):
+        caplog.set_level(logging.INFO)
+        for module in ws.modules.values():
+            os.remove(module)
+
+        ws.start(ws.loaded_context({}))
+
+        lines = _not_taken_lines(caplog)
+        assert len(lines) == 1, lines
+        assert "(no stored index)" in lines[0]
 
 
 class TestTheLoadOfTheStoredIndexesReturns:

@@ -8,6 +8,8 @@ Nothing it derives is stored.
 
 from __future__ import annotations
 
+import errno
+import os
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,6 +18,9 @@ import pytest
 
 from ivy_lsp.mcp.tools import record_reader as rr
 from tests import record_fixtures as fx
+from tests.helpers.access_denied import deny_entering, deny_listing, deny_reading
+from tests.helpers.broken_folder import broken_folder
+from tests.helpers.unreadable_yaml import UNREADABLE_VALUES, kind_said
 
 
 @pytest.fixture
@@ -57,9 +62,88 @@ def test_read_home_counts_an_unreadable_record_and_reads_the_rest(root):
     assert "t-000000000002" in record.unreadable[0]
 
 
+@UNREADABLE_VALUES
+def test_read_home_counts_a_record_yaml_cannot_build(root, value):
+    fx.ticket(root, "t-000000000001")
+    path = fx.state(root) / "tickets" / "t-000000000002.yaml"
+    path.write_bytes(b"text: " + value)
+    record = _read(root)
+    assert list(record.tickets) == ["t-000000000001"]
+    [line] = record.unreadable
+    said = kind_said(value)
+    assert line.startswith(f"ticket t-000000000002: unreadable: {said}")
+
+
+def test_read_home_names_a_record_it_may_not_read_and_its_remedy(root, monkeypatch):
+    fx.ticket(root, "t-000000000001")
+    fx.ticket(root, "t-000000000002")
+    path = fx.state(root) / "tickets" / "t-000000000002.yaml"
+    deny_reading(monkeypatch, path)
+    record = _read(root)
+    assert list(record.tickets) == ["t-000000000001"]
+    assert record.unreadable == (
+        f"ticket t-000000000002: unreadable: {path} cannot be read or entered. "
+        "Change its permissions.",
+    )
+
+
+@pytest.mark.parametrize("tickets", ["a link to nothing", "a file"])
+def test_read_home_names_a_record_folder_it_cannot_read(root, tickets):
+    fx.effort(root, "e-000000000001")
+    folder = fx.state(root) / "tickets"
+    if tickets == "a file":
+        folder.write_text("")
+    else:
+        folder.symlink_to(root / "gone")
+    record = _read(root)
+    assert (record.tickets, list(record.efforts)) == ({}, ["e-000000000001"])
+    what = {
+        "a link to nothing": "is a link that leads nowhere. Repair or remove the link.",
+        "a file": "is not a folder. Move or remove it.",
+    }[tickets]
+    assert record.unreadable == (f"every ticket: unreadable: {folder} {what}",)
+
+
+def test_read_home_names_a_record_folder_it_may_not_list(root, monkeypatch):
+    fx.ticket(root, "t-000000000001")
+    folder = fx.state(root) / "tickets"
+    deny_listing(monkeypatch, folder)
+    record = _read(root)
+    assert record.tickets == {}
+    assert record.unreadable == (
+        f"every ticket: unreadable: {folder} cannot be read or entered. "
+        "Change its permissions.",
+    )
+
+
+def test_read_home_gives_the_systems_words_for_another_failed_listing(
+    root, monkeypatch
+):
+    def failed(path):
+        raise OSError(5, "Input/output error", path)
+
+    monkeypatch.setattr(rr.os, "listdir", failed)
+    folder = fx.state(root) / "tickets"
+    assert (
+        f"every ticket: unreadable: [Errno 5] Input/output error: '{folder}'"
+        in _read(root).unreadable
+    )
+
+
+def test_read_home_names_a_state_folder_link_that_leads_nowhere(root):
+    fx.state(root).symlink_to(root / "gone")
+    lines = _read(root).unreadable
+    assert [line.split(":")[0] for line in lines] == [
+        "every determination",
+        "every ticket",
+        "every effort",
+    ]
+
+
 def test_read_home_of_a_home_with_no_record(root):
     record = _read(root)
     assert (record.determinations, record.tickets, record.efforts) == ({}, {}, {})
+    assert record.unreadable == ()
 
 
 def test_read_home_names_no_home_for_an_unknown_protocol(root):
@@ -428,3 +512,117 @@ def test_store_size_sums_preserved_outputs_and_skips_temporaries(root):
     (store / "prompt" / ("b" * 64)).write_bytes(b"y" * 5)
     (store / "prompt" / f".{'c' * 64}.42.tmp").write_bytes(b"z" * 100)
     assert rr.store_size(_read(root)) == 15
+
+
+def test_store_size_counts_neither_a_folder_nor_a_link_to_nothing(root):
+    store = fx.state(root) / "preserved" / "tool_output"
+    (store / "a-folder").mkdir(parents=True)
+    (store / "a-link").symlink_to(store / "gone")
+    (store / ("d" * 64)).write_bytes(b"x" * 10)
+    assert rr.store_size(_read(root)) == 10
+
+
+def test_a_store_behind_a_link_names_the_closed_folder_it_leads_through(
+    root, monkeypatch
+):
+    away = root / "away"
+    (away / "kept").mkdir(parents=True)
+    fx.state(root).mkdir()
+    (fx.state(root) / "preserved").symlink_to(away / "kept")
+    record = _read(root)
+    deny_entering(monkeypatch, away)
+
+    line = rr.store_line(record, [])
+
+    assert line == (
+        f"Store: not counted, {away} cannot be read or entered. Change its permissions."
+    )
+
+
+def test_a_store_that_fails_for_another_cause_names_no_remedy(root, monkeypatch):
+    record = _read(root)
+
+    def _broken(folder):
+        raise OSError(errno.EIO, "Input/output error", folder)
+
+    monkeypatch.setattr(os, "listdir", _broken)
+    warnings: list[str] = []
+
+    line = rr.store_line(record, warnings)
+
+    folder = fx.state(root) / "preserved" / "prompt"
+    why = f"not counted, [Errno 5] Input/output error: '{folder}'."
+    assert (line, warnings) == (f"Store: {why}", [f"store {why}"])
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        PermissionError(errno.EPERM, "Operation not permitted", "/home/t.yaml"),
+        PermissionError(errno.EACCES, "Permission denied"),
+    ],
+    ids=["a-lock-on-the-file", "no-path-named"],
+)
+def test_a_refusal_with_no_folder_to_open_is_no_closed_fault(exc):
+    assert rr.closed_fault(exc) is None
+
+
+@pytest.mark.parametrize("shape", ["a file", "a link to itself", "a link to nothing"])
+def test_a_store_that_is_no_folder_holds_no_bytes(root, shape):
+    fx.state(root).mkdir()
+    broken_folder(fx.state(root) / "preserved", shape)
+    assert rr.store_size(_read(root)) == 0
+
+
+def test_a_store_that_may_not_be_read_is_not_an_empty_one(root, monkeypatch):
+    record = _read(root)
+
+    def _denied(folder):
+        raise PermissionError(errno.EACCES, "Permission denied", folder)
+
+    # The folder is not there: os.path.isdir gives the same answer, False, for one
+    # inside a folder that may not be entered.
+    monkeypatch.setattr(os, "listdir", _denied)
+    with pytest.raises(PermissionError):
+        rr.store_size(record)
+
+
+# ---------------------------------------------------------------------------
+# A ticket's close
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "ticket, closed",
+    [
+        ({}, False),
+        ({"close": None}, False),
+        ({"close": "settled by hand"}, False),
+        ({"close": {}}, True),
+        ({"close": {"word": "done"}}, True),
+    ],
+)
+def test_a_ticket_is_closed_only_by_a_close_that_is_a_mapping(ticket, closed):
+    assert rr.is_closed(ticket) is closed
+
+
+@pytest.mark.parametrize("close", [None, "settled by hand"])
+def test_a_ticket_with_no_close_that_counts_stands_open(root, close):
+    fx.ticket(root, "t-000000000001", close=close)
+    record = _read(root)
+    assert rr.standing(record, "t-000000000001") == "open"
+
+
+@pytest.mark.parametrize("closed_at", [None, ""])
+def test_an_effort_with_no_closing_time_is_open(closed_at):
+    assert rr.is_open_effort({"closed_at": closed_at})
+    assert rr.is_open_effort({})
+    assert not rr.is_open_effort({"closed_at": "2026-10-11T10:00:00+00:00"})
+
+
+@pytest.mark.parametrize("claim", [None, "taken by hand"])
+def test_a_ticket_with_no_claim_that_counts_is_not_claimed(root, claim):
+    assert not rr.is_claimed({"claim": claim})
+    assert rr.is_claimed({"claim": {"session_id": None}})
+    fx.ticket(root, "t-000000000001", claim=claim)
+    assert rr.standing(_read(root), "t-000000000001") == "open"

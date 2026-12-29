@@ -100,7 +100,7 @@ def test_merge_offline_models_with_edges():
     model = SemanticModel()
     model.add_node(_FakeNode("a", "alpha", file="/quic/a.ivy"))
     model.add_node(_FakeNode("b", "beta", file="/quic/b.ivy"))
-    model.add_edge("a", SemanticEdgeType.INCLUDES, "b")
+    model.add_edge("a", SemanticEdgeType.CALLS, "b")
 
     merged = SemanticModel()
     merged.merge_from(model)
@@ -108,4 +108,4 @@ def test_merge_offline_models_with_edges():
     assert merged.edge_count() == 1
     outgoing = merged.get_outgoing("a")
     assert len(outgoing) == 1
-    assert outgoing[0] == (SemanticEdgeType.INCLUDES, "b")
+    assert outgoing[0] == (SemanticEdgeType.CALLS, "b")

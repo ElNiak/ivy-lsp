@@ -7,15 +7,37 @@ instead of maintaining their own data structures.
 
 from __future__ import annotations
 
+import copy
+import os
 import threading
 from collections import defaultdict
-from typing import Any, Dict, List, Optional, Set, Tuple, Type
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Type
 
 from ivy_lsp.core.semantic.edges import SemanticEdgeType
+from ivy_lsp.infra.utils.path_normalize import PathResolver
+from ivy_lsp.infra.utils.serialization import StalePickleFormat
 
 # ---------------------------------------------------------------------------
 # Model
 # ---------------------------------------------------------------------------
+
+# The format a stored model is pickled at. __setstate__ rejects a pickle with
+# no stamp or another one instead of upgrading it. An index of another
+# INDEX_FORMAT_VERSION is refused whole before its pickles are read, so this
+# guard meets only a model pickle that sits beside a manifest of this engine's
+# format without having been written at it.
+#
+# 2: every file, and the file part of every id and edge end, is relative to the
+# protocol directory; a model pickled at 1 names the absolute paths of the
+# checkout that built it.
+#
+# 3: the row of a line's RFC tags has the id ``file:line:tags``; in a model pickled at 2
+# it ends in ``:0``, as the id of a requirement on that line now does, so one of the two
+# would take the other's place in a model that holds both.
+#
+# 4: the row of a line's RFC tags says what its verdict on the line was read from, and
+# has a place for the predicate's normal form; one pickled at 3 has neither.
+SEMANTIC_MODEL_FORMAT = 4
 
 
 class SemanticModel:
@@ -31,6 +53,7 @@ class SemanticModel:
     def __init__(self) -> None:
         """Initialize empty node/edge stores with a reentrant lock."""
         self._lock = threading.RLock()
+        self._format: int = SEMANTIC_MODEL_FORMAT
 
         # Primary storage
         self._nodes: Dict[str, Any] = {}
@@ -68,7 +91,23 @@ class SemanticModel:
         return state
 
     def __setstate__(self, state: dict) -> None:
-        """Rebuild the RLock, and an empty row-text record, after deserialization."""
+        """Rebuild the RLock, and an empty row-text record, after deserialization.
+
+        Rejects a state whose ``_format`` is missing or is not
+        ``SEMANTIC_MODEL_FORMAT``, as ``RequirementGraph.__setstate__`` does,
+        before any of it is applied. The caller (``_load_pickle`` in
+        ``workspace/context.py``) quarantines the file, names it ``stale`` and
+        returns ``None``, so the model is rebuilt, never upgraded in place.
+
+        Raises:
+            StalePickleFormat: If the state's format stamp is missing or
+                different.
+        """
+        if state.get("_format") != SEMANTIC_MODEL_FORMAT:
+            raise StalePickleFormat(
+                "Stale SemanticModel pickle format: expected "
+                f"{SEMANTIC_MODEL_FORMAT!r}, got {state.get('_format')!r}"
+            )
         self.__dict__.update(state)
         self._lock = threading.RLock()
         self._row_texts = {}
@@ -324,7 +363,9 @@ class SemanticModel:
         """Merge all nodes and edges from *other* into this model.
 
         Used to combine per-protocol SemanticModels (from offline indexes)
-        into a single workspace-wide model for the MCP server.
+        into a single workspace-wide model. A stored model is merged through
+        :meth:`placed_in`: its own paths are relative to its protocol, so two
+        protocols' files of one name would be one file.
 
         Both ``add_node`` and ``add_edge`` are idempotent, so merging
         the same model twice is safe.  If two protocols produce nodes
@@ -362,6 +403,68 @@ class SemanticModel:
                     self._outgoing[src].append((etype, dst))
                     self._incoming[dst].append((etype, src))
             self._version += 1
+
+    # -- The two forms of a path --------------------------------------------
+
+    def relative_to(self, protocol_dir: str) -> "SemanticModel":
+        """Return a copy whose paths are relative to *protocol_dir*.
+
+        The form a stored index holds, and the only one that is written: a
+        node's file, the file part of its id, and both ends of an edge. A node
+        with no file, such as an RFC requirement, keeps its id. This model and
+        its nodes are not changed.
+
+        Args:
+            protocol_dir: The protocol directory, named as the model's files
+                name it.
+
+        Returns:
+            The copy. A file outside *protocol_dir* is named through ``..``.
+        """
+        return self._with_files(lambda path: os.path.relpath(path, protocol_dir))
+
+    def placed_in(self, protocol_dir: str) -> "SemanticModel":
+        """Return a copy of a stored model whose paths are the files' real ones.
+
+        The inverse of :meth:`relative_to`, and what a merge takes: a stored
+        model says where a file lies in its protocol, and the reader says where
+        the protocol lies now. A link is followed, so a row's file reads as the
+        index names it and as every event does.
+
+        Args:
+            protocol_dir: The absolute protocol directory, as the reader names it.
+
+        Returns:
+            The copy. The stored model stays relative.
+        """
+        return self._with_files(PathResolver(protocol_dir).to_absolute)
+
+    def _with_files(self, name_of: Callable[[str], str]) -> "SemanticModel":
+        # A copy of the model, every node copied, each file renamed by *name_of*.
+        # ``RfcAnnotation.node_id``, a linked node's id, is copied as it is: no
+        # code fills it.
+        twin = SemanticModel()
+        names: Dict[str, str] = {}
+        ids: Dict[str, str] = {}
+        with self._lock:
+            for old_id, node in self._nodes.items():
+                node = copy.copy(node)
+                file = getattr(node, "file", None)
+                if file:
+                    if file not in names:
+                        names[file] = name_of(file)
+                    # The id opens with the file; a file's name may hold a colon.
+                    if old_id.startswith(f"{file}:"):
+                        node.id = names[file] + old_id[len(file) :]
+                    node.file = names[file]
+                ids[old_id] = node.id
+                twin.add_node(node)
+            for source, targets in self._outgoing.items():
+                for edge_type, target in targets:
+                    twin.add_edge(
+                        ids.get(source, source), edge_type, ids.get(target, target)
+                    )
+        return twin
 
     # -- Queries ------------------------------------------------------------
 
@@ -430,51 +533,3 @@ class SemanticModel:
         """Return total number of edges."""
         with self._lock:
             return len(self._edges)
-
-    # -- Domain query methods ---------------------------------------------------
-
-    def get_coverage_stats(self) -> Dict[str, Any]:
-        """Count requirement nodes carrying a ``COVERS`` edge -- **not RFC coverage**.
-
-        **Never compare these numbers with ``ivy_coverage``'s.** Despite the
-        name, this answers a different question and will disagree, by design,
-        on all three counts:
-
-        * **Different denominator.** ``total_requirements`` counts
-          ``RequirementNode``s found in *source*; every RFC coverage surface
-          counts entries in the requirement *manifest*. The key is deliberately
-          not ``total`` for that reason -- a caller keying on ``total`` gets a
-          ``KeyError`` here rather than a plausible wrong number.
-        * **No exact-match rule.** Any ``COVERS`` edge counts. The coverage
-          surfaces credit only a tag that exactly identifies a manifest id
-          (:func:`~ivy_lsp.core.semantic.rfc_annotations.exact_manifest_id`),
-          so a coarse tag reaching several requirements by prefix expansion
-          credits none of them there and all of them here.
-        * **No vacuous demotion.** A requirement whose every witness is
-          ``require true`` is counted covered here. The coverage surfaces demote
-          it (:func:`~ivy_lsp.core.semantic.rfc_annotations.credit_exact_ids`).
-
-        This method is deliberately kept (ticket 03 D5, over a recommendation to
-        delete it) because the "does the graph link this node to anything"
-        question is worth asking. Two hazards ride with that decision: it has
-        **no production caller**, and its only test covers the **empty** case,
-        so none of the divergent logic above is exercised by the suite. Treat a
-        number from here as untested until that changes.
-        """
-        from ivy_lsp.core.analysis.requirement_graph import RequirementNode
-
-        with self._lock:
-            reqs = list(self._nodes_by_type.get(RequirementNode, {}).values())
-            covered = [
-                r
-                for r in reqs
-                if any(
-                    et == SemanticEdgeType.COVERS
-                    for et, _ in self._outgoing.get(r.id, [])
-                )
-            ]
-            return {
-                "total_requirements": len(reqs),
-                "covered": len(covered),
-                "uncovered": len(reqs) - len(covered),
-            }

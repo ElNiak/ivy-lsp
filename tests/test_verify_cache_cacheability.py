@@ -15,32 +15,38 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from ivy_lsp.core.ivy_run import IvyRunner, ServerInterpreter
+from ivy_lsp.infra.progress import progress
 from ivy_lsp.mcp import outcome as _outcome
 from ivy_lsp.mcp.tools import verification
 from ivy_lsp.mcp.tools import verification_cache as vc
+from tests.helpers.bgp_workspace import bgp_workspace, ledger_keys
+from tests.helpers.clocks import SubRunClock
 from tests.helpers.mcp_helpers import get_mcp_app
-from tests.test_action_fan_out import _by_action, _fan_out
-from tests.test_action_fan_out import _timeout_run as _action_timeout_run
-from tests.test_isolate_fanout import _check_run, _Clock, _payload
-from tests.test_isolate_fanout import _register as _register_isolates
-from tests.test_isolate_fanout import _stub_checks, _timeout_run
-from tests.test_per_action_verify import (
-    _IMPORTABLE_PATCH,
-    _bgp_workspace,
-    _checkable,
-    _ledger_keys,
-    _probe,
-    _refusal_run,
+from tests.helpers.verify_runs import (
+    IMPORTABLE_PATCH,
+    check_run,
+    checkable_isolate,
+    checks_by_action,
+    checks_by_isolate,
+    ok_probe,
+    refusal_run,
+    timeout_run,
 )
-from tests.test_per_action_verify import _register as _register_actions
-from tests.test_per_action_verify import _seed_probe
+from tests.helpers.verify_tool import (
+    fan_out_actions,
+    payload_or_header,
+    registered_verify,
+    registered_verify_listing,
+    seed_probe,
+)
 
 pytestmark = pytest.mark.unit
 
 
 def _aborted_run(isolate):
     """A run that died without timing out and without refuting a check."""
-    run = _check_run(isolate, passed=0)
+    run = check_run(isolate, passed=0)
     run["success"] = False
     run["check_results"]["isolate_summary"] = []
     run["raw_output"] = ""
@@ -64,13 +70,17 @@ def _slots(cache):
 
 async def _verify_twice(ivy_verify, stub, **kwargs):
     with (
-        patch.object(verification, "shared_ivy_check", stub),
-        patch.object(verification, "ivy_entry_importable", return_value=True),
+        patch.object(IvyRunner, "check", stub),
+        patch.object(ServerInterpreter, "importable", return_value=True),
     ):
-        first = _payload(
+        first = payload_or_header(
             await ivy_verify(relative_path="entry.ivy", use_cache=True, **kwargs)
         )
-        second = _payload(
+        # The first run's record ages out (progress_retention), so the second
+        # call reaches the verify cache, which these tests pin, and is not
+        # answered from the record.
+        progress.clear()
+        second = payload_or_header(
             await ivy_verify(relative_path="entry.ivy", use_cache=True, **kwargs)
         )
     return first, second
@@ -82,8 +92,8 @@ async def _verify_twice(ivy_verify, stub, **kwargs):
 
 
 async def test_a_timed_out_run_is_run_again_rather_than_served(tmp_path):
-    ivy_verify, _ = _register_isolates(tmp_path, ["iso_a"])
-    stub = _stub_checks({"iso_a": _timeout_run("iso_a")})
+    ivy_verify, _ = registered_verify_listing(tmp_path, ["iso_a"])
+    stub = checks_by_isolate({"iso_a": timeout_run("iso_a")})
 
     first, second = await _verify_twice(ivy_verify, stub, isolate="iso_a")
 
@@ -94,8 +104,8 @@ async def test_a_timed_out_run_is_run_again_rather_than_served(tmp_path):
 
 
 async def test_an_aborted_run_is_run_again_rather_than_served(tmp_path):
-    ivy_verify, _ = _register_isolates(tmp_path, ["iso_a"])
-    stub = _stub_checks({"iso_a": _aborted_run("iso_a")})
+    ivy_verify, _ = registered_verify_listing(tmp_path, ["iso_a"])
+    stub = checks_by_isolate({"iso_a": _aborted_run("iso_a")})
 
     first, second = await _verify_twice(ivy_verify, stub, isolate="iso_a")
 
@@ -107,14 +117,14 @@ async def test_an_aborted_run_is_run_again_rather_than_served(tmp_path):
 @pytest.mark.parametrize(
     ("run", "status", "reason"),
     [
-        (_check_run("iso_a"), _outcome.PASS, None),
-        (_check_run("iso_a", passed=1, failed=1), _outcome.FAIL, "check_failed"),
+        (check_run("iso_a"), _outcome.PASS, None),
+        (check_run("iso_a", passed=1, failed=1), _outcome.FAIL, "check_failed"),
     ],
     ids=["pass", "check_failed"],
 )
 async def test_a_verdict_on_the_model_is_still_served(tmp_path, run, status, reason):
-    ivy_verify, _ = _register_isolates(tmp_path, ["iso_a"])
-    stub = _stub_checks({"iso_a": run})
+    ivy_verify, _ = registered_verify_listing(tmp_path, ["iso_a"])
+    stub = checks_by_isolate({"iso_a": run})
 
     _first, second = await _verify_twice(ivy_verify, stub, isolate="iso_a")
 
@@ -125,8 +135,8 @@ async def test_a_verdict_on_the_model_is_still_served(tmp_path, run, status, rea
 
 
 async def test_an_unknown_action_is_still_served(tmp_path):
-    ivy_verify, _ = _register_actions(tmp_path)
-    stub = AsyncMock(return_value=_refusal_run("nope"))
+    ivy_verify, _ = registered_verify(tmp_path)
+    stub = AsyncMock(return_value=refusal_run("nope"))
 
     _first, second = await _verify_twice(ivy_verify, stub, isolate="c", action="nope")
 
@@ -136,23 +146,23 @@ async def test_an_unknown_action_is_still_served(tmp_path):
 
 
 async def test_a_timed_out_run_is_still_dated_in_the_ledger(tmp_path):
-    proto, _src = _bgp_workspace(tmp_path)
+    proto, _src = bgp_workspace(tmp_path)
     mcp = get_mcp_app(workspace_root=str(tmp_path))
-    stub = AsyncMock(return_value=_timeout_run("c"))
+    stub = AsyncMock(return_value=timeout_run("c"))
     args = {
         "relative_path": "protocol-testing/bgp/bgp_tests/t.ivy",
         "isolate": "c",
         "use_cache": True,
     }
     with (
-        patch("ivy_lsp.mcp.tools.verification.shared_ivy_check", stub),
-        patch(_IMPORTABLE_PATCH, return_value=True),
+        patch("ivy_lsp.core.ivy_run.IvyRunner.check", stub),
+        patch(IMPORTABLE_PATCH, return_value=True),
     ):
         await mcp.call_tool("ivy_verify", args)
         await mcp.call_tool("ivy_verify", args)
 
     assert stub.await_count == 2
-    assert len(_ledger_keys(proto)) == 2, "a result the cache refused went undated"
+    assert len(ledger_keys(proto)) == 2, "a result the cache refused went undated"
 
 
 # ---------------------------------------------------------------------------
@@ -162,19 +172,19 @@ async def test_a_timed_out_run_is_still_dated_in_the_ledger(tmp_path):
 
 async def test_a_timed_out_isolate_keeps_the_fan_out_out_of_the_cache(tmp_path):
     (ivy_verify, _), cache = _with_visible_cache(
-        _register_isolates, tmp_path, ["iso_a", "iso_b"]
+        registered_verify_listing, tmp_path, ["iso_a", "iso_b"]
     )
-    stub = _stub_checks(
+    stub = checks_by_isolate(
         {
-            "iso_a": _check_run("iso_a", passed=1, failed=1),
-            "iso_b": _timeout_run("iso_b"),
+            "iso_a": check_run("iso_a", passed=1, failed=1),
+            "iso_b": timeout_run("iso_b"),
         }
     )
     with (
-        patch.object(verification, "shared_ivy_check", stub),
-        patch.object(verification, "ivy_entry_importable", return_value=True),
+        patch.object(IvyRunner, "check", stub),
+        patch.object(ServerInterpreter, "importable", return_value=True),
     ):
-        data = _payload(
+        data = payload_or_header(
             await ivy_verify(relative_path="entry.ivy", fan_out=True, use_cache=True)
         )
 
@@ -186,23 +196,23 @@ async def test_a_timed_out_isolate_keeps_the_fan_out_out_of_the_cache(tmp_path):
 
 async def test_a_skipped_isolate_keeps_the_fan_out_out_of_the_cache(tmp_path):
     (ivy_verify, _), cache = _with_visible_cache(
-        _register_isolates, tmp_path, ["iso_a", "iso_b"]
+        registered_verify_listing, tmp_path, ["iso_a", "iso_b"]
     )
-    clock = _Clock()
-    stub = _stub_checks(
+    clock = SubRunClock()
+    stub = checks_by_isolate(
         {
-            "iso_a": _check_run("iso_a", passed=1, failed=1),
-            "iso_b": _check_run("iso_b"),
+            "iso_a": check_run("iso_a", passed=1, failed=1),
+            "iso_b": check_run("iso_b"),
         },
         clock=clock,
         spend=100.0,
     )
     with (
-        patch.object(verification, "shared_ivy_check", stub),
+        patch.object(IvyRunner, "check", stub),
         patch.object(verification, "time", clock),
-        patch.object(verification, "ivy_entry_importable", return_value=True),
+        patch.object(ServerInterpreter, "importable", return_value=True),
     ):
-        data = _payload(
+        data = payload_or_header(
             await ivy_verify(
                 relative_path="entry.ivy", fan_out=True, use_cache=True, timeout=100.0
             )
@@ -215,14 +225,14 @@ async def test_a_skipped_isolate_keeps_the_fan_out_out_of_the_cache(tmp_path):
 
 async def test_a_fan_out_whose_isolates_all_reached_a_verdict_is_cached(tmp_path):
     (ivy_verify, _), cache = _with_visible_cache(
-        _register_isolates, tmp_path, ["iso_a", "iso_b"]
+        registered_verify_listing, tmp_path, ["iso_a", "iso_b"]
     )
-    stub = _stub_checks(
-        {"iso_a": _check_run("iso_a"), "iso_b": _check_run("iso_b", failed=1)}
+    stub = checks_by_isolate(
+        {"iso_a": check_run("iso_a"), "iso_b": check_run("iso_b", failed=1)}
     )
     with (
-        patch.object(verification, "shared_ivy_check", stub),
-        patch.object(verification, "ivy_entry_importable", return_value=True),
+        patch.object(IvyRunner, "check", stub),
+        patch.object(ServerInterpreter, "importable", return_value=True),
     ):
         await ivy_verify(relative_path="entry.ivy", fan_out=True, use_cache=True)
 
@@ -241,14 +251,16 @@ async def test_a_fan_out_whose_isolates_all_reached_a_verdict_is_cached(tmp_path
 async def test_a_timed_out_action_keeps_the_action_fan_out_out_of_the_cache(tmp_path):
     probe_cache = vc.create_probe_cache()
     (ivy_verify, abs_path), cache = _with_visible_cache(
-        _register_actions, tmp_path, probe_cache=probe_cache
+        registered_verify, tmp_path, probe_cache=probe_cache
     )
-    await _seed_probe(probe_cache, abs_path, _probe({"c": _checkable("a", "b")}))
-    stub = _by_action(
-        {"a": _check_run("c", passed=1, failed=1), "b": _action_timeout_run("c")}
+    await seed_probe(
+        probe_cache, abs_path, ok_probe({"c": checkable_isolate("a", "b")})
+    )
+    stub = checks_by_action(
+        {"a": check_run("c", passed=1, failed=1), "b": timeout_run("c")}
     )
 
-    data = await _fan_out(ivy_verify, stub, use_cache=True)
+    data = await fan_out_actions(ivy_verify, stub, use_cache=True)
 
     assert data["outcome"]["status"] == _outcome.FAIL
     assert _slots(cache) == {("c", "a")}

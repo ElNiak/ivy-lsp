@@ -228,7 +228,8 @@ class TestLineEndSplits:
                 "   The Error Sub-\n"
                 "   code field MUST be set\n"
                 "\n"
-                "RFC 4271                         BGP-4                      January 2006\n"
+                "RFC 4271                         BGP-4"
+                "                      January 2006\n"
                 "\n"
                 "   to zero.  Each Subcode is defined below.\n"
             ),

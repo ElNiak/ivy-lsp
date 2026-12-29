@@ -2,19 +2,10 @@
 
 import json
 import os
-import sys
-from pathlib import Path
 
 import pytest
 
-IVY_ROOT = Path(__file__).resolve().parent.parent
-if str(IVY_ROOT) not in sys.path:
-    sys.path.insert(0, str(IVY_ROOT))
-
-from _silent_handlers import find_silent_broad_handlers  # noqa: E402
-
-from ivy_lsp.mcp.tools import verification_cache  # noqa: E402
-from ivy_lsp.mcp.tools.verification_cache import (  # noqa: E402
+from ivy_lsp.mcp.tools.verification_cache import (
     RESULT_FINGERPRINTS_FILENAME,
     CacheEntry,
     append_fingerprint,
@@ -300,9 +291,3 @@ def test_a_matching_hash_does_not_excuse_an_edited_include(tmp_path):
 @pytest.mark.unit
 def test_a_missing_file_has_no_hash(tmp_path):
     assert content_sha_for(str(tmp_path / "nope.ivy")) == ""
-
-
-@pytest.mark.unit
-def test_verification_cache_has_no_silent_broad_handlers():
-    """Map #9's 16 ruling 1: a file the per-action landing touched stays clean."""
-    assert find_silent_broad_handlers(verification_cache.__file__) == []

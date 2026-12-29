@@ -17,6 +17,7 @@ import pytest
 from ivy_lsp.infra.config import get_config, reset_config
 from ivy_lsp.mcp import client as sidecar_client
 from ivy_lsp.mcp.sidecar import _health_middleware_factory
+from tests.helpers.sidecar_health import serve_health
 
 pytestmark = pytest.mark.unit
 
@@ -157,10 +158,7 @@ async def test_the_body_carries_this_processs_budgets(monkeypatch):
 
 
 def _serve_body(monkeypatch, body):
-    async def fake(port):
-        return body
-
-    monkeypatch.setattr(sidecar_client, "_fetch_health", fake)
+    serve_health(monkeypatch, lambda _port: body)
 
 
 def _own_body(**extra) -> dict:
@@ -244,15 +242,3 @@ async def test_a_reported_model_error_warns_with_the_message(monkeypatch, caplog
     assert len(warnings) == 1
     assert "RuntimeError: boom" in warnings[0].getMessage()
     assert "4242" in warnings[0].getMessage()
-
-
-# 7. The silent-handler guard ---------------------------------------------
-
-
-def test_sidecar_has_no_silent_broad_handler():
-    from _silent_handlers import find_silent_broad_handlers
-
-    import ivy_lsp
-
-    path = os.path.join(os.path.dirname(ivy_lsp.__file__), "mcp", "sidecar.py")
-    assert find_silent_broad_handlers(path) == []

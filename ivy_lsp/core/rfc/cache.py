@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
-import logging
 import time
 from pathlib import Path
 from typing import NamedTuple, Optional
 
-logger = logging.getLogger(__name__)
+from ivy_lsp.infra.observability import get_logger
+
+logger = get_logger(__name__)
 
 
 class CachedRecord(NamedTuple):
@@ -159,14 +160,23 @@ class RfcCache:
         return fetch_time
 
     def get_local(self, rfc_id: str) -> Optional[dict]:
-        """Check local RFC directory for a matching file."""
+        """Check local RFC directory for a matching file.
+
+        An id has no capitals, but a user's file name may: ``MQTT-3.1.1.txt`` is
+        found for ``mqtt-3.1.1``. A name without them comes first.
+        """
         if self._local_dir is None:
             return None
 
         rfc_id = self.normalize_id(rfc_id)
+        try:
+            files = sorted(self._local_dir.iterdir(), reverse=True)
+        except (FileNotFoundError, NotADirectoryError):
+            return None
         for ext in (".txt", ".text", ""):
-            path = self._local_dir / f"{rfc_id}{ext}"
-            if path.is_file():
+            for path in files:
+                if path.name.lower() != f"{rfc_id}{ext}" or not path.is_file():
+                    continue
                 text = path.read_text(encoding="utf-8", errors="replace")
                 content_hash = hashlib.sha256(text.encode()).hexdigest()
                 return {

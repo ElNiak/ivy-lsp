@@ -9,7 +9,6 @@ LSP :class:`WorkspaceSymbol` objects.
 from __future__ import annotations
 
 import asyncio
-import logging
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,13 +17,17 @@ from typing import TYPE_CHECKING, List, Optional
 from lsprotocol import types as lsp
 
 from ivy_lsp.core.parsing.symbols import IvySymbol
+from ivy_lsp.infra.observability import get_logger
+from ivy_lsp.infra.utils.folder_exclusion import is_excluded_path
+from ivy_lsp.infra.utils.linked_folders import linked_folder_of
 from ivy_lsp.infra.utils.name_utils import get_last_component
 from ivy_lsp.infra.utils.position_utils import make_range
+from ivy_lsp.lsp.client_address import at_client_addresses
 
 if TYPE_CHECKING:
     from ivy_lsp.lsp.navigation.library_lookup import LibraryLookup
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 MAX_RESULTS = 100
 
@@ -203,7 +206,7 @@ def compute_workspace_symbols(
         and active_workspace.is_set()
         and hasattr(indexer, "resolver")
     ):
-        file_to_layer = indexer.resolver._file_to_layer
+        file_to_layer = indexer.resolver.file_to_layer
         stdlib_marker = os.sep + os.path.join("ivy", "include")
         flat = [
             f
@@ -224,13 +227,19 @@ def compute_workspace_symbols(
     elif active_filepath:
         # No workspace active — derive protocol scope from active file.
         protocol_root = _derive_protocol_root(active_filepath)
+        if protocol_root is None:
+            # A file is known by its real path, so one of a protocol folder that is
+            # a link does not name its protocol.
+            root = getattr(indexer, "workspace_root", "")
+            linked = linked_folder_of(os.path.realpath(active_filepath), root)
+            protocol_root = linked and linked[0]
         if protocol_root:
             flat = [
                 f
                 for f in flat
                 if f.file_path
-                and os.path.normpath(os.path.abspath(f.file_path)).startswith(
-                    protocol_root
+                and is_excluded_path(
+                    os.path.normpath(os.path.abspath(f.file_path)), [protocol_root]
                 )
             ]
 
@@ -246,8 +255,8 @@ def compute_workspace_symbols(
 
         resolver = getattr(indexer, "resolver", None)
         current_layer = None
-        if active_filepath and resolver and hasattr(resolver, "_file_to_layer"):
-            current_layer = resolver._file_to_layer.get(
+        if active_filepath and resolver and hasattr(resolver, "file_to_layer"):
+            current_layer = resolver.file_to_layer.get(
                 os.path.normpath(os.path.abspath(active_filepath))
             )
 
@@ -256,7 +265,7 @@ def compute_workspace_symbols(
             scope_priority = 0 if fp in scope_files else 1
             layer_priority = 0
             if scope_priority == 1 and current_layer and resolver:
-                r_layer = resolver._file_to_layer.get(os.path.normpath(fp))
+                r_layer = resolver.file_to_layer.get(os.path.normpath(fp))
                 if r_layer == current_layer:
                     layer_priority = 0  # same layer
                 else:
@@ -361,7 +370,7 @@ def register(server) -> None:
 
         # Resolve active file path from last didOpen/didChange URI.
         active_filepath = None
-        last_uri = getattr(server, "_last_active_uri", None)
+        last_uri = getattr(server, "last_active_uri", None)
         if last_uri:
             from ivy_lsp.infra.utils import uri_to_path
 
@@ -369,7 +378,7 @@ def register(server) -> None:
 
         # Retrieve active workspace from server's workspace context (if any).
         active_workspace = None
-        ws_ctx = getattr(server, "_workspace_context", None)
+        ws_ctx = getattr(server, "workspace_context", None)
         if ws_ctx is not None:
             active_workspace = getattr(ws_ctx, "active_workspace", None)
 
@@ -381,19 +390,21 @@ def register(server) -> None:
         )
 
         loop = asyncio.get_running_loop()
-        import functools
 
         from ivy_lsp.lsp.navigation.library_lookup import LibraryLookup
 
         result = await loop.run_in_executor(
             None,
-            functools.partial(
-                compute_workspace_symbols,
-                server.indexer,
-                params.query or "",
-                active_filepath,
-                active_workspace,
-                library=LibraryLookup.of_server(server),
+            lambda: at_client_addresses(
+                server,
+                compute_workspace_symbols(
+                    server.indexer,
+                    params.query or "",
+                    active_filepath,
+                    active_workspace,
+                    library=LibraryLookup.of_server(server),
+                ),
+                last_uri,
             ),
         )
 

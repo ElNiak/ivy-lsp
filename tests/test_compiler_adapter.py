@@ -9,7 +9,6 @@ import threading
 from unittest.mock import patch
 
 import pytest
-from test_compile_queue_manager import WAIT, _queue
 
 from ivy_lsp.core.adapters.compiler_adapter import CompilerAdapter
 from ivy_lsp.core.adapters.protocols import CompileResult
@@ -20,6 +19,7 @@ from ivy_lsp.core.semantic.snapshots import (
     SortInfo,
     SymbolInfo,
 )
+from tests.helpers.compile_queue import WAIT, compile_queue
 
 
 class TestSnapshots:
@@ -49,7 +49,7 @@ class TestCompilerAdapter:
     """The adapter over a real manager, its child faked."""
 
     def test_a_successful_compile_returns_both_snapshots(self):
-        with _queue(timeout=5.0) as (mgr, h):
+        with compile_queue(timeout=5.0) as (mgr, h):
             h.plan("/w/t.ivy", finish_after=0.0)
             result = CompilerAdapter(mgr).compile("#lang ivy1.7\ntype t\n", "/w/t.ivy")
 
@@ -60,7 +60,7 @@ class TestCompilerAdapter:
 
     def test_a_compile_error_returns_the_childs_errors(self):
         failed = CompiledModuleIR.empty("/w/t.ivy", errors=["t.ivy(2): error: boom"])
-        with _queue(timeout=5.0) as (mgr, h):
+        with compile_queue(timeout=5.0) as (mgr, h):
             h.plan("/w/t.ivy", finish_after=0.0, payload=failed)
             result = CompilerAdapter(mgr).compile("#lang ivy1.7\ntype t\n", "/w/t.ivy")
 
@@ -80,7 +80,7 @@ def _background(payload=None):
         results.append(result)
         called.set()
 
-    with _queue(timeout=5.0) as (mgr, h):
+    with compile_queue(timeout=5.0) as (mgr, h):
         h.plan("/w/t.ivy", finish_after=0.0, payload=payload)
         CompilerAdapter(mgr).compile_background(
             "#lang ivy1.7\n", "/w/t.ivy", callback=capture
@@ -113,7 +113,7 @@ class _Delivers:
     def __init__(self, ir: CompiledModuleIR) -> None:
         self.ir = ir
 
-    def compile_sync(self, source, filepath):
+    def compile_sync(self, source, filepath, cancelled=None):
         return self.ir
 
     def compile_async(self, source, filepath, callback):

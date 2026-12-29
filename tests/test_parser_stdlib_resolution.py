@@ -24,54 +24,79 @@ def test_include_resolver_still_exposes_resolve_stdlib():
     assert callable(getattr(IncludeResolver, "resolve_stdlib", None))
 
 
-def test_stdlib_path_prefers_the_injected_resolver(monkeypatch):
-    # Record rather than raise: _stdlib_path catches broad Exception, so an
-    # assertion thrown in here would be swallowed and the guard could never
-    # fire.
+@pytest.fixture
+def installed(tmp_path, monkeypatch):
+    """An installed standard library holding ``order``, and each read of its path."""
+    folder = tmp_path / "installed"
+    folder.mkdir()
+    (folder / "order.ivy").write_text("#lang ivy1.7\n\ntype installed_copy\n")
+    # Record rather than raise: the engine turns an exception raised here into
+    # an unresolved include, so an assertion could never fail the test.
     consulted: list[bool] = []
     monkeypatch.setattr(
         "ivy.ivy_utils.get_std_include_dir",
-        lambda: consulted.append(True) or "/installed",
+        lambda: consulted.append(True) or str(folder),
     )
-    wrapper = IvyParserWrapper(stdlib_resolve_callback=lambda name: f"/ws/{name}.ivy")
-
-    assert wrapper._stdlib_path("order") == "/ws/order.ivy"
-    assert consulted == [], "the installed package must not be consulted"
+    return consulted
 
 
-def test_a_resolver_miss_is_final(monkeypatch):
+def _parse_include(tmp_path, name, **callbacks):
+    """Parse a file that includes *name* and has no such file beside it."""
+    folder = tmp_path / "src"
+    folder.mkdir()
+    source = f"#lang ivy1.7\n\ninclude {name}\n"
+    wrapper = IvyParserWrapper(**callbacks)
+    return wrapper.parse(source, str(folder / "main.ivy"))
+
+
+def _declared(result):
+    """Return the names *result*'s declarations define."""
+    assert result.success, result.errors
+    return [entry[0] for decl in result.ast.decls for entry in decl.defines()]
+
+
+def test_stdlib_path_prefers_the_injected_resolver(tmp_path, installed):
+    copy = tmp_path / "order.ivy"
+    copy.write_text("#lang ivy1.7\n\ntype workspace_copy\n")
+    result = _parse_include(
+        tmp_path,
+        "order",
+        stdlib_resolve_callback=lambda name: str(tmp_path / f"{name}.ivy"),
+    )
+
+    assert _declared(result) == ["workspace_copy"]
+    assert installed == [], "the installed package must not be consulted"
+
+
+def test_a_resolver_miss_is_final(tmp_path, installed):
     """A resolver that says "not here" must not be second-guessed.
 
     Falling back to the installed package on a miss would reintroduce exactly
     the two-copies mismatch the resolver exists to prevent.
     """
-    consulted: list[bool] = []
-    monkeypatch.setattr(
-        "ivy.ivy_utils.get_std_include_dir",
-        lambda: consulted.append(True) or "/installed",
+    result = _parse_include(
+        tmp_path, "order", stdlib_resolve_callback=lambda name: None
     )
-    wrapper = IvyParserWrapper(stdlib_resolve_callback=lambda name: None)
 
-    assert wrapper._stdlib_path("order") is None
-    assert consulted == [], "a resolver miss must not reopen the installed copy"
+    assert result.success is False
+    assert "module order.ivy not found" in str(result.errors[0])
+    assert installed == [], "a resolver miss must not reopen the installed copy"
 
 
-def test_without_a_resolver_the_installed_package_is_still_used(tmp_path, monkeypatch):
+def test_without_a_resolver_the_installed_package_is_still_used(tmp_path, installed):
     """Callers that supply nothing keep the previous behaviour."""
-    (tmp_path / "order.ivy").write_text("#lang ivy1.7\n")
-    monkeypatch.setattr("ivy.ivy_utils.get_std_include_dir", lambda: str(tmp_path))
-    wrapper = IvyParserWrapper()
-
-    assert wrapper._stdlib_path("order") == str(tmp_path / "order.ivy")
+    assert _declared(_parse_include(tmp_path, "order")) == ["installed_copy"]
+    assert installed == [True]
 
 
 def test_a_module_absent_from_the_installed_package_resolves_to_none(
-    tmp_path, monkeypatch
+    tmp_path, installed
 ):
-    monkeypatch.setattr("ivy.ivy_utils.get_std_include_dir", lambda: str(tmp_path))
-    wrapper = IvyParserWrapper()
+    result = _parse_include(tmp_path, "nope")
 
-    assert wrapper._stdlib_path("nope") is None
+    assert result.success is False
+    assert "module nope.ivy not found" in str(result.errors[0])
+    assert installed == [True]
 
 
 def test_tiered_extractor_passes_the_stdlib_callback_to_the_parser(monkeypatch):

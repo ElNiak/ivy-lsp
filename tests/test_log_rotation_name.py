@@ -1,118 +1,126 @@
-"""The engine names its own log as the launcher would (journal map ticket 18).
+"""The engine names its own log as the launcher would.
 
 ``start-ivy-server.sh`` names the main log ``ivy-<mode>-<ts>-<pid>.log`` and
-hands it over as ``IVY_LSP_LOG_FILE``. A spawn with no environment -- Serena's
-``IvyLanguageServer`` -- reaches ``_setup_log_rotation``'s fallback, which
-used to write ``ivy-lsp.log`` (19 of 24 measured session directories, 33.5
-MB). Ticket 10's landing assumption: the fallback uses the launcher's name,
-so every session directory reads the same way.
+hands it over as ``IVY_LSP_LOG_FILE``. A spawn with no environment, as Serena's
+``IvyLanguageServer`` makes, names no file, and the engine then uses the launcher's
+name in the session's directory, so every session directory reads the same way.
+
+Each test runs the real ``ivy_lsp.__main__.main()`` in a child and looks at the files
+it left.
 """
 
 from __future__ import annotations
 
-import logging
 import os
 import re
-from logging.handlers import RotatingFileHandler
-from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 
-from ivy_lsp.__main__ import _launcher_style_log_name, _setup_log_rotation
-from ivy_lsp.infra.config import reset_config
-from ivy_lsp.infra.observability import reset_session_logger, reset_session_pin
+from tests.helpers.entry_point import ivy_lsp_root, read_or_unreadable, run_lsp_child
 
-_NAME = re.compile(r"^ivy-(mcp|lsp)-\d{4}-\d{2}-\d{2}T\d{6}-\d+\.log$")
+pytestmark = pytest.mark.unit
 
+_SESSION = "session-name"
+_START_LINE = "Rotating log configured"
+_LAST_RESORT = "/tmp/ivy-lsp.log"
 
-@pytest.fixture(autouse=True)
-def _reset():
-    reset_config()
-    reset_session_logger()
-    reset_session_pin()
-    yield
-    reset_config()
-    reset_session_logger()
-    reset_session_pin()
+# Python runs it before the child's own code. It opens the last resort's file under
+# the test's folder instead, so that the test neither reads nor leaves one in /tmp.
+_REDIRECT = f"""
+import logging.handlers
+import os
 
-
-def _rotation_handlers() -> list[RotatingFileHandler]:
-    return [
-        h for h in logging.getLogger().handlers if isinstance(h, RotatingFileHandler)
-    ]
+_open = logging.handlers.RotatingFileHandler.__init__
 
 
-def _setup_and_remove(monkeypatch, tmp_path, argv: list[str]) -> str:
-    monkeypatch.delenv("IVY_LSP_LOG_FILE", raising=False)
-    monkeypatch.setenv("IVY_OBSERVABILITY_DIR", str(tmp_path / "obs"))
-    monkeypatch.setenv("IVY_SESSION_ID", "session-name")
-    before = set(map(id, _rotation_handlers()))
-    with patch("sys.argv", argv):
-        path = _setup_log_rotation()
-    for handler in _rotation_handlers():
-        if id(handler) not in before:
-            logging.getLogger().removeHandler(handler)
-            handler.close()
-    return path
+def _redirected(self, filename, *args, **kwargs):
+    if filename == {_LAST_RESORT!r}:
+        filename = os.environ["TEST_LAST_RESORT"]
+    _open(self, filename, *args, **kwargs)
 
 
-def test_the_fallback_name_matches_the_launcher_for_mcp(monkeypatch, tmp_path):
-    path = _setup_and_remove(monkeypatch, tmp_path, ["ivy_lsp", "--mcp"])
-    session_dir = tmp_path / "obs" / "sessions" / "session-name"
-    assert path.startswith(str(session_dir) + "/")
-    name = path[len(str(session_dir)) + 1 :]
-    assert _NAME.match(name), name
-    assert name.startswith("ivy-mcp-")
-    assert not (session_dir / "ivy-lsp.log").exists()
+logging.handlers.RotatingFileHandler.__init__ = _redirected
+"""
 
 
-def test_the_fallback_name_matches_the_launcher_for_lsp(monkeypatch, tmp_path):
-    path = _setup_and_remove(monkeypatch, tmp_path, ["ivy_lsp"])
-    name = path.rsplit("/", 1)[1]
-    assert _NAME.match(name), name
-    assert name.startswith("ivy-lsp-")
-    assert name != "ivy-lsp.log"
+def _session_logs(tmp_path) -> list[str]:
+    """The names of the log files in the child's session directory."""
+    session_dir = tmp_path / "child" / "obs" / "sessions" / _SESSION
+    return sorted(p.name for p in session_dir.glob("*.log"))
 
 
-def test_an_explicit_log_file_still_wins(monkeypatch, tmp_path):
-    monkeypatch.setenv("IVY_LSP_LOG_FILE", str(tmp_path / "given.log"))
-    monkeypatch.setenv("IVY_OBSERVABILITY_DIR", str(tmp_path / "obs"))
-    before = set(map(id, _rotation_handlers()))
-    with patch("sys.argv", ["ivy_lsp", "--mcp"]):
-        path = _setup_log_rotation()
-    for handler in _rotation_handlers():
-        if id(handler) not in before:
-            logging.getLogger().removeHandler(handler)
-            handler.close()
-    assert path == str(tmp_path / "given.log")
+@pytest.mark.parametrize("delegator, mode", [(True, "mcp"), (False, "lsp")])
+def test_the_fallback_name_matches_the_launcher(tmp_path, delegator, mode):
+    returncode, files, pid = run_lsp_child(
+        tmp_path,
+        hold="return",
+        delegator=delegator,
+        env={"IVY_LSP_LOG_FILE": None, "IVY_SESSION_ID": _SESSION},
+    )
+
+    assert returncode == 0, read_or_unreadable(files["stderr"])
+    (name,) = _session_logs(tmp_path)
+    assert re.fullmatch(rf"ivy-{mode}-\d{{4}}-\d{{2}}-\d{{2}}T\d{{6}}-{pid}\.log", name)
 
 
-def test_an_unresolved_session_logs_to_the_tempdir_and_names_no_session_dir(
-    monkeypatch, tmp_path
-):
-    """Journal map ticket 11, ruling 4: no ``sessions/unknown/``, ever."""
-    import tempfile
+def test_an_explicit_log_file_still_wins(tmp_path):
+    _returncode, files, _pid = run_lsp_child(
+        tmp_path, hold="return", env={"IVY_SESSION_ID": _SESSION}
+    )
 
-    for var in ("IVY_SESSION_ID", "CLAUDE_SESSION_ID", "CLAUDE_CODE_SESSION_ID"):
-        monkeypatch.delenv(var, raising=False)
-    monkeypatch.delenv("IVY_WORKSPACE_ROOT", raising=False)
-    monkeypatch.delenv("IVY_LSP_LOG_FILE", raising=False)
-    monkeypatch.setenv("IVY_OBSERVABILITY_DIR", str(tmp_path / "obs"))
-    before = set(map(id, _rotation_handlers()))
-    with patch("sys.argv", ["ivy_lsp", "--mcp"]):
-        path = _setup_log_rotation()
-    for handler in _rotation_handlers():
-        if id(handler) not in before:
-            logging.getLogger().removeHandler(handler)
-            handler.close()
-    assert path == str(Path(tempfile.gettempdir()) / f"ivy-lsp-{os.getpid()}.log")
-    assert not (tmp_path / "obs").exists()
-    Path(path).unlink(missing_ok=True)
+    assert _START_LINE in files["log"].read_text()
+    assert _session_logs(tmp_path) == []
 
 
-def test_the_name_is_the_launchers_format():
-    with patch("sys.argv", ["ivy_lsp", "--mcp"]):
-        assert _NAME.match(_launcher_style_log_name())
-    with patch("sys.argv", ["ivy_lsp", "--lsp-only"]):
-        assert _launcher_style_log_name().startswith("ivy-lsp-")
+def test_an_unresolved_session_logs_to_the_tempdir_and_names_no_session_dir(tmp_path):
+    """A process that cannot say whose it is names no session directory at all."""
+    temp = tmp_path / "temp"
+    temp.mkdir()
+    returncode, files, pid = run_lsp_child(
+        tmp_path,
+        hold="return",
+        env={
+            "IVY_LSP_LOG_FILE": None,
+            "IVY_WORKSPACE_ROOT": None,
+            "IVY_SESSION_ID": None,
+            "CLAUDE_SESSION_ID": None,
+            "CLAUDE_CODE_SESSION_ID": None,
+            # No record of Claude Code's names this child's parent there.
+            "CLAUDE_CONFIG_DIR": str(tmp_path / "no-claude"),
+            "TMPDIR": str(temp),
+        },
+    )
+
+    assert returncode == 0, read_or_unreadable(files["stderr"])
+    assert _START_LINE in (temp / f"ivy-lsp-{pid}.log").read_text()
+    assert not (tmp_path / "child" / "obs").exists()
+
+
+def test_a_session_folder_that_cannot_be_made_logs_to_the_last_resort(tmp_path):
+    """The server starts all the same, and its first lines say where it logs and why."""
+    site = tmp_path / "site"
+    site.mkdir()
+    (site / "sitecustomize.py").write_text(_REDIRECT)
+    blocked = tmp_path / "a-file"
+    blocked.write_text("")
+    last_resort = tmp_path / "last-resort.log"
+
+    returncode, files, _pid = run_lsp_child(
+        tmp_path,
+        hold="return",
+        env={
+            "IVY_LSP_LOG_FILE": None,
+            "IVY_SESSION_ID": _SESSION,
+            "IVY_OBSERVABILITY_DIR": str(blocked),
+            "PYTHONPATH": os.pathsep.join([str(site), ivy_lsp_root()]),
+            "TEST_LAST_RESORT": str(last_resort),
+        },
+    )
+
+    stderr = read_or_unreadable(files["stderr"])
+    assert returncode == 0, stderr
+    lines = last_resort.read_text().splitlines()
+    (started,) = [line for line in lines if _START_LINE in line]
+    assert f'"log_file": "{_LAST_RESORT}"' in started
+    assert "Session log path resolution failed (NotADirectoryError" in stderr
+    assert f"; trying {_LAST_RESORT}" in stderr

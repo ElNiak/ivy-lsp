@@ -41,8 +41,10 @@ from ivy_lsp.lsp.commands_extended import register_extended_commands
 from ivy_lsp.lsp.offline_index_loader import populate_from_offline_index
 from ivy_lsp.lsp.server import IvyLanguageServer
 from ivy_lsp.lsp.ui.monitoring import handle_compilation_progress
+from tests.helpers.deep_index import index_to_the_end
+from tests.helpers.fake_compiler_manager import FakeCompilerManager
 from tests.helpers.session_rows import enable_session_rows, read_rows, rows_of
-from tests.test_bulk_compilation import FakeCompilerManager
+from tests.helpers.started_threads import wait_for
 
 _GROUPS = {"apt": {"apt", "apt_tests"}, "bgp": {"bgp"}}
 
@@ -134,11 +136,9 @@ class _Workspace:
     def activate(self, group: str) -> None:
         self.resolver.set_active_workspace(set(_GROUPS[group]))
 
-    def indexer(self, parser: Optional[object] = None) -> WorkspaceIndexer:
+    def indexer(self) -> WorkspaceIndexer:
         """An indexer after its first scan, with test scopes computed."""
-        indexer = WorkspaceIndexer(
-            str(self.root), parser or FallbackOnlyParser(), self.resolver
-        )
+        indexer = WorkspaceIndexer(str(self.root), FallbackOnlyParser(), self.resolver)
         indexer._fast_index_all_files()
         indexer._compute_test_scopes()
         return indexer
@@ -237,6 +237,7 @@ class _CommandHost:
         self.analysis_pipeline = MagicMock()
         self.analysis_pipeline.get_pipeline_state.return_value = {}
         self.bulk_analysis_cancel = threading.Event()
+        self.shutdown_event = threading.Event()
         self.handlers: Dict[str, object] = {}
 
     def feature(self, name: str):
@@ -246,23 +247,29 @@ class _CommandHost:
 
         return _register
 
-    def _make_progress_callback(self, *_args, **_kwargs):
+    def make_progress_callback(self, *_args, **_kwargs):
         return None
 
+    async def recompile_all(self):
+        """Send ``ivy/recompileAll``; keep the loop until its compile has ended."""
+        reply = await self.handlers["ivy/recompileAll"]()
+        await asyncio.wait(asyncio.all_tasks() - {asyncio.current_task()})
+        return reply
 
-def _record_the_deep_index_start(indexer: WorkspaceIndexer, monkeypatch):
-    """Replace the deep index with a record of the scopes it would start from."""
+
+def _indexer_noting_its_scopes(layered: _Workspace):
+    """An indexer, and the active scopes that stood when its deep index first parsed."""
     seen: Dict[str, List[str]] = {}
-    started = threading.Event()
+    parser = MagicMock()
+    indexer = WorkspaceIndexer(str(layered.root), parser, layered.resolver)
 
-    def _record(progress=None) -> None:
-        # The thread hands the deep index the record of the run it opened.
-        seen["scopes"] = sorted(indexer.active_test_scopes())
-        seen["entry_points"] = sorted(indexer.active_entry_points())
-        started.set()
+    def _parse(_source, _filename):
+        seen.setdefault("scopes", sorted(indexer.active_test_scopes()))
+        seen.setdefault("entry_points", sorted(indexer.active_entry_points()))
+        return MagicMock(success=False, ast=None, errors=[])
 
-    monkeypatch.setattr(indexer, "_deep_index_from_tests", _record)
-    return seen, started
+    parser.parse.side_effect = _parse
+    return indexer, seen
 
 
 # -- Entry points and test scopes ---------------------------------------------
@@ -381,57 +388,52 @@ def test_the_covered_files_are_the_active_layers_and_the_included_files(layered)
 # -- The deep index -----------------------------------------------------------
 
 
-def test_the_deep_index_parses_the_active_test_scopes_only(layered, monkeypatch):
-    monkeypatch.setenv("IVY_LSP_PARSE_WORKERS", "1")
-    reset_config()
+def test_the_deep_index_parses_the_active_test_scopes_only(layered, parse_workers):
+    parse_workers(1)
     layered.activate("bgp")
     parser = MagicMock()
     parser.parse.return_value = MagicMock(success=False, ast=None, errors=[])
-    indexer = layered.indexer(parser=parser)
+    indexer = WorkspaceIndexer(str(layered.root), parser, layered.resolver)
 
-    indexer._deep_index_from_tests_impl()
+    index_to_the_end(indexer)
 
-    assert indexer._deep_index_progress.total_test_files == 1
+    assert indexer.get_deep_index_progress()["total_test_files"] == 1
     parsed = [call.args[1] for call in parser.parse.call_args_list]
     assert parsed == layered.paths("bgp_test")
 
 
-def test_the_deep_index_leaves_out_an_included_file_with_exports(layered, monkeypatch):
+def test_the_deep_index_leaves_out_an_included_file_with_exports(
+    layered, parse_workers
+):
     """The scan reads a dependency file that has exports; the deep index skips it."""
-    monkeypatch.setenv("IVY_LSP_PARSE_WORKERS", "1")
-    reset_config()
+    parse_workers(1)
     layered.activate("apt")
     parser = MagicMock()
     parser.parse.return_value = MagicMock(success=False, ast=None, errors=[])
-    indexer = layered.indexer(parser=parser)
+    indexer = WorkspaceIndexer(str(layered.root), parser, layered.resolver)
+
+    index_to_the_end(indexer)
+
     assert layered.files["quic_shim"] in _scanned(indexer)
-
-    indexer._deep_index_from_tests_impl()
-
     parsed = sorted(call.args[1] for call in parser.parse.call_args_list)
     assert parsed == layered.paths(*_APT_SCOPES)
-    assert indexer._deep_index_progress.total_test_files == 3
+    assert indexer.get_deep_index_progress()["total_test_files"] == 3
 
 
-def test_the_deep_index_starts_after_the_test_scopes_are_computed(layered, monkeypatch):
+def test_the_deep_index_starts_after_the_test_scopes_are_computed(layered):
     layered.activate("apt")
-    parser = MagicMock()
-    indexer = WorkspaceIndexer(str(layered.root), parser, layered.resolver)
-    seen, started = _record_the_deep_index_start(indexer, monkeypatch)
+    indexer, seen = _indexer_noting_its_scopes(layered)
 
-    indexer.index_workspace()
+    index_to_the_end(indexer)
 
-    assert started.wait(10), "the deep index never started"
+    assert seen, "the deep index parsed no file"
     assert seen["scopes"] == layered.paths(*_APT_SCOPES)
     assert seen["entry_points"] == layered.paths(*_APT_ENTRY_POINTS)
 
 
-def test_the_offline_loader_computes_test_scopes_before_its_deep_index(
-    layered, monkeypatch
-):
+def test_the_offline_loader_computes_test_scopes_before_its_deep_index(layered):
     layered.activate("apt")
-    indexer = WorkspaceIndexer(str(layered.root), MagicMock(), layered.resolver)
-    seen, started = _record_the_deep_index_start(indexer, monkeypatch)
+    indexer, seen = _indexer_noting_its_scopes(layered)
     protocol_dir = layered.root / "protocol-testing" / "apt"
     rows = {
         "apt_stack/apt_entry.ivy": ["apt_run"],
@@ -455,7 +457,8 @@ def test_the_offline_loader_computes_test_scopes_before_its_deep_index(
         requirement_graph=ScopedRequirementModel(),
     )
 
-    assert started.wait(10), "the deep index never started"
+    wait_for(lambda: not indexer.deep_index_window().open)
+    assert seen, "the deep index parsed no file"
     assert seen["scopes"] == layered.paths("apt_entry", "apt_test")
     assert seen["entry_points"] == layered.paths("apt_test")
 
@@ -475,7 +478,7 @@ def test_the_bulk_analysis_is_handed_the_covered_files(layered):
 
     server._analysis_pipeline.run_bulk_t1_t2.side_effect = _record
     with (
-        patch.object(server, "_make_progress_callback", return_value=None),
+        patch.object(server, "make_progress_callback", return_value=None),
         patch.object(server, "_send_model_ready_notification"),
         patch.object(server, "_start_bulk_compilation_via_pipeline"),
     ):
@@ -501,7 +504,7 @@ def test_the_bulk_compile_takes_the_active_entry_points_only(layered):
         layered.root, _selection("apt", _GROUPS["apt"])
     )
 
-    with patch.object(server, "_make_progress_callback", return_value=None):
+    with patch.object(server, "make_progress_callback", return_value=None):
         server._start_bulk_compilation_via_pipeline()
 
     handed = server._analysis_pipeline.run_bulk_tier3.call_args.args[0]
@@ -521,7 +524,7 @@ def test_an_unlayered_workspace_compiles_every_test_entry_point(layered):
         server = _bare_server(workspace.indexer())
         server._workspace_context = _context(layered.root)  # nothing selected
 
-        with patch.object(server, "_make_progress_callback", return_value=None):
+        with patch.object(server, "make_progress_callback", return_value=None):
             server._start_bulk_compilation_via_pipeline()
     finally:
         resolver.cleanup_staging()
@@ -568,7 +571,7 @@ def test_a_layered_workspace_with_no_selection_skips_the_bulk_compile(
 
     with (
         patch.object(server._analysis_pipeline, "run_bulk_tier3") as run,
-        patch.object(server, "_make_progress_callback", return_value=None) as bar,
+        patch.object(server, "make_progress_callback", return_value=None) as bar,
     ):
         server._start_bulk_compilation_via_pipeline()
 
@@ -602,7 +605,7 @@ def test_a_skip_sends_no_compilation_progress_and_the_monitor_says_skipped(layer
     )
     assert handle_compilation_progress(server)["skipped"] is None
 
-    with patch.object(server, "_make_progress_callback", return_value=None):
+    with patch.object(server, "make_progress_callback", return_value=None):
         server._start_bulk_compilation_via_pipeline()
 
     sent = [call.args[0] for call in server.protocol.notify.call_args_list]
@@ -616,7 +619,7 @@ def test_recompile_all_compiles_the_test_entry_points_only(layered):
     assert host.indexer.requirement_graph.has_test_scope(layered.files["apt_entry"])
     register_extended_commands(host)
 
-    reply = asyncio.run(host.handlers["ivy/recompileAll"]())
+    reply = asyncio.run(host.recompile_all())
 
     assert reply["testFileCount"] == 2
     handed = host.analysis_pipeline.run_bulk_tier3.call_args.args[0]
@@ -640,7 +643,7 @@ def test_recompile_all_on_a_skipped_server_compiles_every_test_and_ends_the_skip
     server = _bare_server(indexer)
     server._workspace_context = _context(layered.root)  # nothing selected
     server._analysis_pipeline = pipeline
-    with patch.object(server, "_make_progress_callback", return_value=None):
+    with patch.object(server, "make_progress_callback", return_value=None):
         server._start_bulk_compilation_via_pipeline()
     assert manager.compile_calls == []
     assert handle_compilation_progress(server)["skipped"] == "no workspace selected"
@@ -648,7 +651,7 @@ def test_recompile_all_on_a_skipped_server_compiles_every_test_and_ends_the_skip
     host.analysis_pipeline = pipeline
     register_extended_commands(host)
 
-    reply = asyncio.run(host.handlers["ivy/recompileAll"]())
+    reply = asyncio.run(host.recompile_all())
 
     assert reply["testFileCount"] == 4
     assert sorted(manager.compile_calls) == layered.paths(
@@ -917,7 +920,7 @@ def test_the_indexing_milestone_counts_the_covered_files(layered, caplog):
     server._workspace_context = None
     caplog.set_level(logging.INFO)
     with (
-        patch.object(server, "_make_progress_callback", return_value=None),
+        patch.object(server, "make_progress_callback", return_value=None),
         patch.object(server, "window_log_message"),
         patch.object(server, "window_show_message"),
         patch.object(server, "_send_model_ready_notification"),

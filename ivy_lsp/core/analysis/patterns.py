@@ -8,23 +8,28 @@ in ``mcp_server.py``.
 from __future__ import annotations
 
 import difflib
-import json
-import logging
 import os
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import yaml
 
-logger = logging.getLogger(__name__)
+from ivy_lsp.infra.observability import get_logger
+from ivy_lsp.infra.utils.response_cap import cap_response
+from ivy_lsp.infra.utils.serialization import (
+    UNREADABLE_YAML_ERRORS,
+    unreadable_yaml_reason,
+)
 
-# Maximum response size (2 MB)
-MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+logger = get_logger(__name__)
 
 # A template placeholder, `{name}`, and a template header line declaring one,
 # `#   {name}  - <description>`. Ivy comments are not told apart from code.
 _PLACEHOLDER = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
 _DECLARATION_LINE = re.compile(r"^#\s+\{([A-Za-z_][A-Za-z0-9_]*)\}\s+-\s+(.*)$")
+
+# The name of a role or a variant, which scaffold writes into Ivy source.
+_IVY_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 # The patterns folder and its catalog, under the workspace root, as a refusal
 # names them.
@@ -35,31 +40,35 @@ _CATALOG = f"{_PATTERNS_DIR}/pattern_catalog.yaml"
 # a call reads for each. A catalog pattern outside these is never filled.
 _READ_PATTERNS = ("serdes", "variants", "monitors", "shim", "module", "entity")
 
+# The wire formats a shim is scaffolded for.
+_SHIM_FORMATS = ("binary", "udp", "tcp")
 
-def _cap_list(response: dict, list_key: str) -> dict:
-    """Truncate the main list if serialized size exceeds MAX_RESPONSE_BYTES."""
-    encoded = json.dumps(response)
-    if len(encoded) <= MAX_RESPONSE_BYTES:
-        return response
-    items = response.get(list_key, [])
-    lo, hi = 0, len(items)
-    while lo < hi:
-        mid = (lo + hi + 1) // 2
-        response[list_key] = items[:mid]
-        if len(json.dumps(response)) <= MAX_RESPONSE_BYTES:
-            lo = mid
-        else:
-            hi = mid - 1
-    response[list_key] = items[:lo]
-    if lo < len(items):
-        response["truncated"] = True
-        response["totalCount"] = len(items)
-    return response
+
+class PatternArgumentError(ValueError):
+    """The call names a value a pattern handler does not take, or leaves one out.
+
+    A fault of the workspace's own pattern files is no such error: it is a
+    reply whose ``success`` is False.
+
+    Attributes:
+        extra: More keys for the reply, such as the values that would do.
+    """
+
+    def __init__(self, message: str, **extra: Any) -> None:
+        """Carry the refusal's text and its extra reply keys.
+
+        Args:
+            message: Names the argument and what it accepts.
+            **extra: More keys for the reply.
+        """
+        super().__init__(message)
+        self.extra = extra
 
 
 def handle_pattern_analysis(
     root: str,
     params: dict,
+    files_of: Callable[[str], Tuple[List[str], Optional[dict]]],
 ) -> dict:
     """Analyze patterns in a protocol model.
 
@@ -70,9 +79,15 @@ def handle_pattern_analysis(
             - mode (str): "detect" | "validate" | "compare"
             - pattern (str, optional): Specific pattern to analyze
             - reference_protocol (str, optional): For compare mode
+        files_of: Given a protocol's absolute folder, returns the absolute paths
+            of the .ivy files to read there and None; or no path and the reply
+            that says why there is none, which is then this call's reply.
 
     Returns:
         Dict with detected patterns, validation issues, or comparison.
+
+    Raises:
+        PatternArgumentError: A param is missing or holds a value not taken.
     """
     try:
         from ivy_lsp.core.analysis.pattern_library import (
@@ -90,31 +105,50 @@ def handle_pattern_analysis(
     ref_protocol = params.get("reference_protocol")
 
     if not protocol:
-        return {"success": False, "message": "protocol parameter required"}
+        raise PatternArgumentError("protocol parameter required")
 
     # Resolve protocol directory
     protocol_dir = _find_protocol_dir(root, protocol)
     if not protocol_dir:
-        return {
-            "success": False,
-            "message": f"Protocol directory not found for '{protocol}'",
-        }
+        raise PatternArgumentError(
+            f"Protocol directory not found for '{protocol}'. 'protocol' takes the "
+            "name of a folder under protocol-testing/."
+        )
 
-    result = analyze_protocol(protocol_dir)
+    kind: PatternKind | None = None
+    if mode == "detect" and pattern_filter:
+        try:
+            kind = PatternKind(pattern_filter)
+        except ValueError:
+            raise PatternArgumentError(
+                f"Unknown pattern: {pattern_filter}. Valid patterns: "
+                f"{sorted(k.value for k in PatternKind)}"
+            ) from None
+    ref_dir: Optional[str] = None
+    if mode == "compare":
+        if not ref_protocol:
+            raise PatternArgumentError("reference_protocol required for compare mode")
+        ref_dir = _find_protocol_dir(root, ref_protocol)
+        if not ref_dir:
+            raise PatternArgumentError(
+                f"Reference protocol directory not found: '{ref_protocol}'. "
+                "'reference_protocol' takes the name of a folder under "
+                "protocol-testing/."
+            )
+    if mode not in ("detect", "validate", "compare"):
+        raise PatternArgumentError(f"Unknown mode: {mode}")
+
+    ivy_files, refusal = files_of(protocol_dir)
+    if refusal is not None:
+        return refusal
+    result = analyze_protocol(protocol_dir, ivy_files)
 
     if mode == "detect":
         detected = result.detected
-        if pattern_filter:
-            try:
-                kind = PatternKind(pattern_filter)
-                detected = [p for p in detected if p.kind == kind]
-            except ValueError:
-                return {
-                    "success": False,
-                    "message": f"Unknown pattern: {pattern_filter}",
-                }
+        if kind is not None:
+            detected = [p for p in detected if p.kind == kind]
 
-        return _cap_list(
+        return cap_response(
             {
                 "success": True,
                 "protocol": protocol,
@@ -158,31 +192,18 @@ def handle_pattern_analysis(
             "issue_count": len(issues),
         }
 
-    elif mode == "compare":
-        if not ref_protocol:
-            return {
-                "success": False,
-                "message": "reference_protocol required for compare mode",
-            }
+    assert ref_dir is not None  # compare, whose reference is resolved above
+    ref_files, refusal = files_of(ref_dir)
+    if refusal is not None:
+        return refusal
+    ref_result = analyze_protocol(ref_dir, ref_files)
+    comparison = compare_protocols(result, ref_result)
 
-        ref_dir = _find_protocol_dir(root, ref_protocol)
-        if not ref_dir:
-            return {
-                "success": False,
-                "message": f"Reference protocol directory not found: '{ref_protocol}'",
-            }
-
-        ref_result = analyze_protocol(ref_dir)
-        comparison = compare_protocols(result, ref_result)
-
-        return {
-            "success": True,
-            "mode": "compare",
-            **comparison,
-        }
-
-    else:
-        return {"success": False, "message": f"Unknown mode: {mode}"}
+    return {
+        "success": True,
+        "mode": "compare",
+        **comparison,
+    }
 
 
 def handle_pattern_scaffold(
@@ -211,8 +232,13 @@ def handle_pattern_scaffold(
 
     Returns:
         Dict with generated source code, target file paths, and the
-        placeholders each file leaves unfilled; or ``success`` False with a
-        ``message`` naming why nothing was generated.
+        placeholders each file leaves unfilled; or, for a fault of the pattern
+        files, ``success`` False with a ``message`` naming why nothing was
+        generated.
+
+    Raises:
+        PatternArgumentError: A param is missing or holds a value not taken;
+            for a pattern, ``extra`` holds ``available`` and ``did_you_mean``.
     """
     protocol = params.get("protocol", "")
     pattern = params.get("pattern", "")
@@ -222,7 +248,14 @@ def handle_pattern_scaffold(
     roles = params.get("roles")
 
     if not protocol or not pattern:
-        return {"success": False, "message": "protocol and pattern required"}
+        raise PatternArgumentError("protocol and pattern required")
+    for argument, names in (("variant_names", variant_names), ("roles", roles)):
+        for name in names or []:
+            if not _IVY_NAME.fullmatch(name):
+                raise PatternArgumentError(
+                    f"Invalid '{argument}': {name!r} is not an Ivy name of letters, "
+                    "digits and '_', which starts with a letter or '_'."
+                )
 
     patterns_dir = os.path.join(root, _PATTERNS_DIR)
     if not os.path.exists(patterns_dir):
@@ -249,7 +282,7 @@ def handle_pattern_scaffold(
     resolved = _resolve_pattern(pattern, catalog)
     if resolved is None:
         close = difflib.get_close_matches(pattern, fillable, n=3, cutoff=0.6)
-        return _refusal(
+        raise PatternArgumentError(
             f"Unknown pattern: {pattern}. {scaffold_fills}",
             available=fillable,
             did_you_mean=close or None,
@@ -258,14 +291,14 @@ def handle_pattern_scaffold(
     pattern_info = catalog[pattern]
     templates = _templates_of(pattern_info)
     if not templates:
-        return _refusal(
+        raise PatternArgumentError(
             f"{pattern} has no pattern template: analyze and validate detect it, "
             f"but scaffold has nothing to fill. {scaffold_fills}",
             available=fillable,
             did_you_mean=None,
         )
     if pattern not in _READ_PATTERNS:
-        return _refusal(
+        raise PatternArgumentError(
             f"scaffold has no reading for {pattern}'s pattern templates. "
             f"{scaffold_fills}",
             available=fillable,
@@ -274,7 +307,7 @@ def handle_pattern_scaffold(
 
     refusal = _option_refusal(pattern, templates, wire_format, role_type)
     if refusal is not None:
-        return _refusal(refusal)
+        raise PatternArgumentError(refusal)
 
     reads = _call_templates(pattern, protocol, wire_format, role_type)
     unnamed = [key for key, _ in reads if not isinstance(templates.get(key), str)]
@@ -343,9 +376,9 @@ def _find_protocol_dir(root: str, protocol: str) -> Optional[str]:
     return None
 
 
-def _refusal(message: str, **extra: Any) -> Dict[str, Any]:
-    """A scaffold reply that generated nothing, its ``message`` naming why."""
-    return {"success": False, "message": message, **extra}
+def _refusal(message: str) -> Dict[str, Any]:
+    """A scaffold reply for pattern files at fault, its ``message`` naming why."""
+    return {"success": False, "message": message}
 
 
 def _load_catalog(patterns_dir: str) -> Tuple[Dict[Any, Any], Optional[str]]:
@@ -366,8 +399,9 @@ def _load_catalog(patterns_dir: str) -> Tuple[Dict[Any, Any], Optional[str]]:
     try:
         with open(path, encoding="utf-8") as fh:
             catalog = yaml.safe_load(fh)
-    except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
-        first_line = (str(exc).splitlines() or [type(exc).__name__])[0]
+    except UNREADABLE_YAML_ERRORS as exc:
+        reason = unreadable_yaml_reason(exc)
+        first_line = (reason.splitlines() or [type(exc).__name__])[0]
         return {}, f"cannot be read as YAML: {first_line}"
     patterns = catalog.get("patterns") if isinstance(catalog, dict) else None
     if not isinstance(patterns, dict) or not patterns:
@@ -407,7 +441,8 @@ def _option_refusal(
 
     The accepted values are read from the pattern's template keys: serdes takes
     the wire format each ``<format>_ser`` or ``<format>_deser`` key names, and
-    entity each key as a role type, both in catalog order.
+    entity each key as a role type, both in catalog order. shim takes the wire
+    formats :func:`_call_templates` reads for it.
     """
     if pattern == "serdes":
         formats: List[str] = []
@@ -429,6 +464,11 @@ def _option_refusal(
                 f"role_type '{role_type}' names no entity pattern template: "
                 f"entity takes role_type {_either(role_types)}."
             )
+    elif pattern == "shim" and wire_format not in _SHIM_FORMATS:
+        return (
+            f"wire_format '{wire_format}' names no shim pattern template: "
+            f"shim takes wire_format {_either(list(_SHIM_FORMATS))}."
+        )
     return None
 
 
@@ -454,8 +494,8 @@ def _call_templates(
             for key in ("before_after", "finalize", "export_weight")
         ]
     if pattern == "shim":
-        # Any wire format but "tcp" reads as UDP.
-        transport = wire_format if wire_format in ("udp", "tcp") else "udp"
+        # "binary", the argument's default, reads as UDP.
+        transport = "tcp" if wire_format == "tcp" else "udp"
         return [(transport, f"{protocol}/{protocol}_shims/{protocol}_shim.ivy")]
     if pattern == "module":
         return [("parameterized", f"{stack}/{protocol}_module.ivy")]

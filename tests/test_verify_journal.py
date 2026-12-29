@@ -2,19 +2,27 @@
 
 from __future__ import annotations
 
+import logging
 import os
-from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
+import pytest
 import yaml
 
+from ivy_lsp.mcp.tools import verify_journal
 from ivy_lsp.mcp.tools.verify_journal import (  # noqa: E402
     ALL_ISOLATES,
+    journal_cancelled_verify,
     journal_verify_result,
     unevaluated_isolates,
     verify_result_events,
+)
+from tests.helpers.journal_state import (
+    JournalContext,
+    activate_workflow,
+    journal_entries,
+    journal_state_dir,
 )
 
 
@@ -106,12 +114,6 @@ def test_entry_without_name_is_skipped() -> None:
     assert verify_result_events(_result(summary), None) == []
 
 
-def _state_dir(tmp_path: Path, protocol: str = "bgp") -> str:
-    state = tmp_path / "protocol-testing" / protocol / ".panther-ivy"
-    state.mkdir(parents=True)
-    return str(state)
-
-
 def _entry(status: str, isolate: str) -> dict:
     return {
         "ts": "2026-09-05T00:00:00+00:00",
@@ -126,7 +128,7 @@ def _entry(status: str, isolate: str) -> dict:
 def test_append_journal_entries_writes_batch_under_one_lock(tmp_path: Path) -> None:
     from ivy_lsp.mcp.tools import workflow_state
 
-    state_path = _state_dir(tmp_path)
+    state_path = journal_state_dir(tmp_path)
     lock_calls: list[str] = []
     real_lock = workflow_state.journal_lock
 
@@ -153,7 +155,7 @@ def test_append_journal_entries_writes_batch_under_one_lock(tmp_path: Path) -> N
 def test_append_journal_entries_rotates_past_200(tmp_path: Path) -> None:
     from ivy_lsp.mcp.tools import workflow_state
 
-    state_path = _state_dir(tmp_path)
+    state_path = journal_state_dir(tmp_path)
     warnings: list[str] = []
     workflow_state._append_journal_entries(
         state_path, [_entry("PASS", f"iso_{i}") for i in range(199)], warnings
@@ -164,31 +166,6 @@ def test_append_journal_entries_rotates_past_200(tmp_path: Path) -> None:
     assert rotated is True
     assert size == 101
     assert os.path.isdir(os.path.join(state_path, "journal-archive"))
-
-
-@dataclass
-class _Ctx:
-    """Minimal ToolContext stand-in.
-
-    Mirrors tests/test_mcp_journal_payload_validation.py.
-    """
-
-    root: str
-    active_workspace: Any = None
-    include_resolver: Any = field(default_factory=MagicMock)
-
-
-def _activate(state_path: str, workflow: str = "refine", phase: str = "verify") -> None:
-    with open(os.path.join(state_path, "active-workflow"), "w") as f:
-        yaml.safe_dump({"workflow": workflow, "phase": phase}, f)
-
-
-def _journal_entries(state_path: str) -> list[dict]:
-    path = os.path.join(state_path, "workflow-journal.yaml")
-    if not os.path.exists(path):
-        return []
-    with open(path) as f:
-        return yaml.safe_load(f) or []
 
 
 _TWO_ISOLATES = [
@@ -202,8 +179,8 @@ def test_writer_appends_one_event_per_isolate_with_workflow_and_phase(
 ) -> None:
     from ivy_lsp.mcp.tools import workflow_state
 
-    state_path = _state_dir(tmp_path)
-    _activate(state_path)
+    state_path = journal_state_dir(tmp_path)
+    activate_workflow(state_path)
     lock_calls: list[str] = []
     real_lock = workflow_state.journal_lock
 
@@ -214,7 +191,7 @@ def test_writer_appends_one_event_per_isolate_with_workflow_and_phase(
     result = _result(_TWO_ISOLATES)
     with patch.object(workflow_state, "journal_lock", counting_lock):
         warnings = journal_verify_result(
-            _Ctx(root=str(tmp_path)),
+            JournalContext(root=str(tmp_path)),
             "protocol-testing/bgp/bgp_tests/x.ivy",
             None,
             result,
@@ -223,7 +200,7 @@ def test_writer_appends_one_event_per_isolate_with_workflow_and_phase(
 
     assert warnings == []
     assert len(lock_calls) == 1
-    entries = _journal_entries(state_path)
+    entries = journal_entries(state_path)
     # journal map ticket 14: the writer names what it wrote and where, on the
     # result the tool returns, so the plugin's stamp hook can find the rows; the
     # rows themselves are written with session_id null.
@@ -243,13 +220,87 @@ def test_writer_appends_one_event_per_isolate_with_workflow_and_phase(
     assert all(len(e["event_id"]) == 12 for e in entries)
 
 
+def test_the_line_that_reports_the_appended_events_names_the_verified_file(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The home is the workflow's own, so the line alone says which file ran."""
+    activate_workflow(journal_state_dir(tmp_path))
+    verified = "protocol-testing/minip/minip_tests/x.ivy"
+    with caplog.at_level(logging.INFO, logger=verify_journal.__name__):
+        warnings = journal_verify_result(
+            JournalContext(root=str(tmp_path)),
+            verified,
+            None,
+            _result(_TWO_ISOLATES),
+            "bgp",
+        )
+    assert warnings == []
+    home = tmp_path / "protocol-testing" / "bgp"
+    line = f"verify_result: 2 event(s) appended for {home}, verified file {verified}"
+    assert line in [r.getMessage() for r in caplog.records]
+
+
+def test_a_cancelled_call_on_an_action_names_the_action(tmp_path: Path) -> None:
+    state_path = journal_state_dir(tmp_path)
+    activate_workflow(state_path)
+    answer: dict = {}
+    call = {
+        "relative_path": "x.ivy",
+        "isolate": "iso_a",
+        "action": "ext:frame.send",
+        "seed": 0,
+        "protocol": "bgp",
+    }
+    assert journal_cancelled_verify(JournalContext(str(tmp_path)), call, answer) == []
+
+    (row,) = journal_entries(state_path)
+    assert row["payload"] == {
+        "status": "INCOMPLETE",
+        "isolate": "iso_a",
+        "reason": "cancelled",
+        "action": "frame.send",
+    }
+    assert answer["journal_event_ids"] == [row["event_id"]]
+
+
+@pytest.mark.parametrize("isolate, rows", [(None, ["*"]), ("iso_a", [])])
+def test_a_cancelled_fan_out_never_speaks_for_its_isolate(
+    tmp_path: Path, isolate: str | None, rows: list[str]
+) -> None:
+    """The rows of a fan-out over one isolate's actions are its actions'."""
+    state_path = journal_state_dir(tmp_path)
+    activate_workflow(state_path)
+    call = {
+        "relative_path": "x.ivy",
+        "isolate": isolate,
+        "fan_out": True,
+        "protocol": "bgp",
+    }
+    warnings = journal_cancelled_verify(JournalContext(str(tmp_path)), call, {})
+
+    assert [e["payload"]["isolate"] for e in journal_entries(state_path)] == rows
+    assert len(warnings) == 1 - len(rows)
+
+
+def test_a_cancelled_call_that_named_no_protocol_writes_no_row(tmp_path: Path) -> None:
+    state_path = journal_state_dir(tmp_path)
+    activate_workflow(state_path)
+    answer: dict = {}
+    (warning,) = journal_cancelled_verify(
+        JournalContext(str(tmp_path)), {"relative_path": "x.ivy"}, answer
+    )
+    assert warning.startswith("verify_result not journalled: ")
+    assert journal_entries(state_path) == []
+    assert answer == {}
+
+
 def test_writer_without_active_workflow_writes_nothing_and_warns(
     tmp_path: Path,
 ) -> None:
-    state_path = _state_dir(tmp_path)
+    state_path = journal_state_dir(tmp_path)
     result = _result(_TWO_ISOLATES)
     warnings = journal_verify_result(
-        _Ctx(root=str(tmp_path)),
+        JournalContext(root=str(tmp_path)),
         "protocol-testing/bgp/bgp_tests/x.ivy",
         None,
         result,
@@ -262,7 +313,34 @@ def test_writer_without_active_workflow_writes_nothing_and_warns(
     # must be able to tell "nothing to stamp" from "stamped zero of a list".
     assert "journal_event_ids" not in result
     assert "journal_protocol_dir" not in result
-    assert _journal_entries(state_path) == []
+    assert journal_entries(state_path) == []
+
+
+@pytest.mark.parametrize(
+    "damaged",
+    [
+        b"workflow: [unclosed\n",
+        b"workflow: caf\xe9\n",
+        b"workflow: refine\nstarted: 2026-99-99\n",
+    ],
+    ids=["broken-yaml", "not-utf-8", "impossible-date"],
+)
+def test_writer_reads_a_damaged_workflow_file_as_no_active_workflow(
+    tmp_path: Path, damaged: bytes
+) -> None:
+    state_path = journal_state_dir(tmp_path)
+    Path(state_path, "active-workflow").write_bytes(damaged)
+    warnings = journal_verify_result(
+        JournalContext(root=str(tmp_path)),
+        "protocol-testing/bgp/bgp_tests/x.ivy",
+        None,
+        _result(_TWO_ISOLATES),
+        "bgp",
+    )
+    assert warnings == [
+        "verify_result not journalled: no active workflow for protocol bgp"
+    ]
+    assert journal_entries(state_path) == []
 
 
 def test_writer_without_a_protocol_warns_and_writes_nothing(tmp_path: Path) -> None:
@@ -273,24 +351,28 @@ def test_writer_without_a_protocol_warns_and_writes_nothing(tmp_path: Path) -> N
     protocol. Nothing is written even when the path would have resolved, and
     even when that protocol has an active workflow.
     """
-    state_path = _state_dir(tmp_path)
-    _activate(state_path)
+    state_path = journal_state_dir(tmp_path)
+    activate_workflow(state_path)
     result = _result(_TWO_ISOLATES)
     warnings = journal_verify_result(
-        _Ctx(root=str(tmp_path)), "protocol-testing/bgp/x.ivy", None, result
+        JournalContext(root=str(tmp_path)), "protocol-testing/bgp/x.ivy", None, result
     )
     assert warnings == [
         "verify_result not journalled: no protocol named -- pass protocol=<the "
         "workflow's protocol> to file the verify_result in its home"
     ]
-    assert _journal_entries(state_path) == []
+    assert journal_entries(state_path) == []
     assert "journal_event_ids" not in result
 
 
 def test_writer_with_an_unknown_protocol_warns(tmp_path: Path) -> None:
     (tmp_path / "protocol-testing").mkdir()
     warnings = journal_verify_result(
-        _Ctx(root=str(tmp_path)), "scratch/x.ivy", None, _result(_TWO_ISOLATES), "nope"
+        JournalContext(root=str(tmp_path)),
+        "scratch/x.ivy",
+        None,
+        _result(_TWO_ISOLATES),
+        "nope",
     )
     assert warnings == [
         "verify_result not journalled: protocol 'nope' names no directory under "
@@ -304,16 +386,20 @@ def test_writer_files_in_the_named_home_not_the_files_protocol(tmp_path: Path) -
     A minip workflow verifying a bgp file files its verify_result in minip,
     where the G4 gate_dispatched the hook writes for the same call lands too.
     """
-    bgp = _state_dir(tmp_path, "bgp")
-    minip = _state_dir(tmp_path, "minip")
-    _activate(minip)
+    bgp = journal_state_dir(tmp_path, "bgp")
+    minip = journal_state_dir(tmp_path, "minip")
+    activate_workflow(minip)
     result = _result(_TWO_ISOLATES)
     warnings = journal_verify_result(
-        _Ctx(root=str(tmp_path)), "protocol-testing/bgp/x.ivy", None, result, "minip"
+        JournalContext(root=str(tmp_path)),
+        "protocol-testing/bgp/x.ivy",
+        None,
+        result,
+        "minip",
     )
     assert warnings == []
-    assert len(_journal_entries(minip)) == 2
-    assert _journal_entries(bgp) == []
+    assert len(journal_entries(minip)) == 2
+    assert journal_entries(bgp) == []
     assert result["journal_protocol_dir"] == str(
         tmp_path / "protocol-testing" / "minip"
     )
@@ -324,74 +410,82 @@ def test_writer_accepts_the_plugin_home(tmp_path: Path) -> None:
     root = tmp_path / "protocol-testing"
     home = root / ".panther-ivy"
     home.mkdir(parents=True)
-    _activate(str(home), workflow="meta", phase="init")
+    activate_workflow(str(home), workflow="meta", phase="init")
     result = _result(_TWO_ISOLATES)
     warnings = journal_verify_result(
-        _Ctx(root=str(tmp_path)), "protocol-testing/bgp/x.ivy", None, result, "plugin"
+        JournalContext(root=str(tmp_path)),
+        "protocol-testing/bgp/x.ivy",
+        None,
+        result,
+        "plugin",
     )
     assert warnings == []
-    assert [e["workflow"] for e in _journal_entries(str(home))] == ["meta", "meta"]
+    assert [e["workflow"] for e in journal_entries(str(home))] == ["meta", "meta"]
     assert result["journal_protocol_dir"] == str(root)
 
 
 def test_writer_empty_summary_warns_without_touching_journal(tmp_path: Path) -> None:
-    state_path = _state_dir(tmp_path)
-    _activate(state_path)
+    state_path = journal_state_dir(tmp_path)
+    activate_workflow(state_path)
     warnings = journal_verify_result(
-        _Ctx(root=str(tmp_path)), "protocol-testing/bgp/x.ivy", None, _result([]), "bgp"
+        JournalContext(root=str(tmp_path)),
+        "protocol-testing/bgp/x.ivy",
+        None,
+        _result([]),
+        "bgp",
     )
     assert warnings == ["verify_result not journalled: isolate_summary is empty"]
-    assert _journal_entries(state_path) == []
+    assert journal_entries(state_path) == []
 
 
 def test_writer_timeout_without_isolate_writes_incomplete_under_all(
     tmp_path: Path,
 ) -> None:
-    state_path = _state_dir(tmp_path)
-    _activate(state_path)
+    state_path = journal_state_dir(tmp_path)
+    activate_workflow(state_path)
     warnings = journal_verify_result(
-        _Ctx(root=str(tmp_path)),
+        JournalContext(root=str(tmp_path)),
         "protocol-testing/bgp/x.ivy",
         None,
         _result([], timed_out=True),
         "bgp",
     )
     assert warnings == []
-    assert [e["payload"] for e in _journal_entries(state_path)] == [
+    assert [e["payload"] for e in journal_entries(state_path)] == [
         {"status": "INCOMPLETE", "isolate": ALL_ISOLATES, "reason": "timeout"}
     ]
 
 
 def test_writer_timeout_with_isolate_writes_incomplete(tmp_path: Path) -> None:
-    state_path = _state_dir(tmp_path)
-    _activate(state_path)
+    state_path = journal_state_dir(tmp_path)
+    activate_workflow(state_path)
     warnings = journal_verify_result(
-        _Ctx(root=str(tmp_path)),
+        JournalContext(root=str(tmp_path)),
         "protocol-testing/bgp/x.ivy",
         "iso_a",
         _result([], timed_out=True),
         "bgp",
     )
     assert warnings == []
-    assert [e["payload"] for e in _journal_entries(state_path)] == [
+    assert [e["payload"] for e in journal_entries(state_path)] == [
         {"status": "INCOMPLETE", "isolate": "iso_a", "reason": "timeout"}
     ]
 
 
 def test_writer_quarantines_unreadable_journal(tmp_path: Path) -> None:
-    state_path = _state_dir(tmp_path)
-    _activate(state_path)
+    state_path = journal_state_dir(tmp_path)
+    activate_workflow(state_path)
     with open(os.path.join(state_path, "workflow-journal.yaml"), "w") as f:
         f.write("not: [a list\n")
     warnings = journal_verify_result(
-        _Ctx(root=str(tmp_path)),
+        JournalContext(root=str(tmp_path)),
         "protocol-testing/bgp/x.ivy",
         None,
         _result(_TWO_ISOLATES),
         "bgp",
     )
     assert any("started a fresh journal" in w for w in warnings), warnings
-    assert len(_journal_entries(state_path)) == 2
+    assert len(journal_entries(state_path)) == 2
     quarantined = [
         p
         for p in os.listdir(state_path)
@@ -404,7 +498,7 @@ def test_writer_does_not_create_state_dir_when_no_workflow(tmp_path: Path) -> No
     proto = tmp_path / "protocol-testing" / "bgp"
     proto.mkdir(parents=True)
     warnings = journal_verify_result(
-        _Ctx(root=str(tmp_path)),
+        JournalContext(root=str(tmp_path)),
         "protocol-testing/bgp/x.ivy",
         None,
         _result(_TWO_ISOLATES),
@@ -419,13 +513,13 @@ def test_writer_does_not_create_state_dir_when_no_workflow(tmp_path: Path) -> No
 def test_writer_never_raises(tmp_path: Path) -> None:
     from ivy_lsp.mcp.tools import verify_journal
 
-    state_path = _state_dir(tmp_path)
-    _activate(state_path)
+    state_path = journal_state_dir(tmp_path)
+    activate_workflow(state_path)
     with patch.object(
         verify_journal, "_append_journal_entries", side_effect=OSError("disk full")
     ):
         warnings = journal_verify_result(
-            _Ctx(root=str(tmp_path)),
+            JournalContext(root=str(tmp_path)),
             "protocol-testing/bgp/x.ivy",
             None,
             _result(_TWO_ISOLATES),
@@ -439,8 +533,8 @@ def test_writer_keeps_warnings_collected_before_a_failing_append(
 ) -> None:
     from ivy_lsp.mcp.tools import verify_journal
 
-    state_path = _state_dir(tmp_path)
-    _activate(state_path)
+    state_path = journal_state_dir(tmp_path)
+    activate_workflow(state_path)
 
     def append_then_fail(_state_path: str, _entries: list, warnings: list) -> None:
         warnings.append("[ivy-journal] pre-existing")
@@ -450,7 +544,7 @@ def test_writer_keeps_warnings_collected_before_a_failing_append(
         verify_journal, "_append_journal_entries", side_effect=append_then_fail
     ):
         warnings = journal_verify_result(
-            _Ctx(root=str(tmp_path)),
+            JournalContext(root=str(tmp_path)),
             "protocol-testing/bgp/x.ivy",
             None,
             _result(_TWO_ISOLATES),
@@ -549,10 +643,10 @@ def test_missing_success_key_is_not_aborted() -> None:
 
 
 def test_writer_skips_unevaluated_isolate_and_warns(tmp_path: Path) -> None:
-    state_path = _state_dir(tmp_path)
-    _activate(state_path)
+    state_path = journal_state_dir(tmp_path)
+    activate_workflow(state_path)
     warnings = journal_verify_result(
-        _Ctx(root=str(tmp_path)),
+        JournalContext(root=str(tmp_path)),
         "protocol-testing/bgp/x.ivy",
         None,
         _result(
@@ -566,7 +660,7 @@ def test_writer_skips_unevaluated_isolate_and_warns(tmp_path: Path) -> None:
     assert warnings == [
         "verify_result not journalled: no evaluated checks for isolates iso_b"
     ]
-    assert [e["payload"] for e in _journal_entries(state_path)] == [
+    assert [e["payload"] for e in journal_entries(state_path)] == [
         {"status": "PASS", "isolate": "iso_a"}
     ]
 
@@ -574,26 +668,26 @@ def test_writer_skips_unevaluated_isolate_and_warns(tmp_path: Path) -> None:
 def test_writer_aborted_run_without_isolate_writes_incomplete_under_all(
     tmp_path: Path,
 ) -> None:
-    state_path = _state_dir(tmp_path)
-    _activate(state_path)
+    state_path = journal_state_dir(tmp_path)
+    activate_workflow(state_path)
     warnings = journal_verify_result(
-        _Ctx(root=str(tmp_path)),
+        JournalContext(root=str(tmp_path)),
         "protocol-testing/bgp/x.ivy",
         None,
         _aborted_result([{"name": "iso_a", "passed": 1, "failed": 0, "by_type": {}}]),
         "bgp",
     )
     assert warnings == []
-    assert [e["payload"] for e in _journal_entries(state_path)] == [
+    assert [e["payload"] for e in journal_entries(state_path)] == [
         {"status": "INCOMPLETE", "isolate": ALL_ISOLATES, "reason": "aborted"}
     ]
 
 
 def test_writer_all_unevaluated_warns_once_and_writes_nothing(tmp_path: Path) -> None:
-    state_path = _state_dir(tmp_path)
-    _activate(state_path)
+    state_path = journal_state_dir(tmp_path)
+    activate_workflow(state_path)
     warnings = journal_verify_result(
-        _Ctx(root=str(tmp_path)),
+        JournalContext(root=str(tmp_path)),
         "protocol-testing/bgp/x.ivy",
         None,
         _result(
@@ -617,7 +711,7 @@ def test_writer_all_unevaluated_warns_once_and_writes_nothing(tmp_path: Path) ->
 # said FAIL / diagnostic_error. One run, two surfaces, contradicting words.
 # ---------------------------------------------------------------------------
 
-# The real run_ivy_check shape for a module-not-found run, transcribed from
+# A check's real shape for a module-not-found run, transcribed from
 # tests/test_verify_outcome.py::_MODULE_NOT_FOUND_RESULT. An invented shape is
 # how Task 3c's tripwire stayed green while the defect shipped.
 _MODULE_NOT_FOUND_RESULT = {
@@ -649,7 +743,7 @@ def test_load_failure_journals_fail_with_the_outcome_reason() -> None:
     """compute_verify_outcome calls this FAIL / diagnostic_error; so does the journal.
 
     The journal said NOT_RUN here, whose PROJECT.md reading is
-    retry_with_budget. Retrying a missing module helps nobody.
+    a retry. Retrying a missing module helps nobody.
     """
     assert verify_result_events(_MODULE_NOT_FOUND_RESULT, "this") == [
         {"status": "FAIL", "isolate": "this", "reason": "diagnostic_error"}
@@ -710,32 +804,32 @@ def test_writer_load_failure_without_isolate_writes_fail_under_all(
     tmp_path: Path,
 ) -> None:
     """A model that never loaded is journalled as the load failure it was."""
-    state_path = _state_dir(tmp_path)
-    _activate(state_path)
+    state_path = journal_state_dir(tmp_path)
+    activate_workflow(state_path)
     warnings = journal_verify_result(
-        _Ctx(root=str(tmp_path)),
+        JournalContext(root=str(tmp_path)),
         "protocol-testing/bgp/x.ivy",
         None,
         _MODULE_NOT_FOUND_RESULT,
         "bgp",
     )
     assert warnings == []
-    assert [e["payload"] for e in _journal_entries(state_path)] == [
+    assert [e["payload"] for e in journal_entries(state_path)] == [
         {"status": "FAIL", "isolate": ALL_ISOLATES, "reason": "diagnostic_error"}
     ]
 
 
 def test_writer_load_failure_with_isolate_writes_fail(tmp_path: Path) -> None:
-    state_path = _state_dir(tmp_path)
-    _activate(state_path)
+    state_path = journal_state_dir(tmp_path)
+    activate_workflow(state_path)
     warnings = journal_verify_result(
-        _Ctx(root=str(tmp_path)),
+        JournalContext(root=str(tmp_path)),
         "protocol-testing/bgp/x.ivy",
         "this",
         _MODULE_NOT_FOUND_RESULT,
         "bgp",
     )
     assert warnings == []
-    assert [e["payload"] for e in _journal_entries(state_path)] == [
+    assert [e["payload"] for e in journal_entries(state_path)] == [
         {"status": "FAIL", "isolate": "this", "reason": "diagnostic_error"}
     ]

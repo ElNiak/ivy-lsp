@@ -123,7 +123,7 @@ class TestWiring:
 
 
 class TestRelationNamesWrittenWithDots:
-    """A relation's name written with dots is read whole, in its declaration and its axiom."""
+    """A dotted relation name is read whole, in its declaration and its axiom."""
 
     def test_fires_on_a_relation_written_with_dots(self):
         src = """#lang ivy1.7

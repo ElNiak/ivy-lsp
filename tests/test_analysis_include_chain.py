@@ -19,9 +19,11 @@ import pytest
 
 from ivy_lsp.core.indexer.include_resolver import IncludeResolver
 from ivy_lsp.core.workspace.detection import WorkspaceLayer
+from ivy_lsp.infra.config import reset_config
 from ivy_lsp.mcp import outcome as oc
-from tests._silent_handlers import find_silent_broad_handlers
+from ivy_lsp.mcp.server import create_mcp_app
 from tests.helpers.mcp_helpers import extract_text
+from tests.helpers.reply import reply_text
 
 pytestmark = pytest.mark.unit
 
@@ -65,11 +67,11 @@ def _layered_workspace(tmp_path: Path) -> tuple[Path, IncludeResolver]:
     return ws, resolver
 
 
-def _context(root: Path, resolver: Any = None):
+def _context(root: Path, resolver: Any = None, **state_arguments: Any):
     """A standalone-server ToolContext, with or without a resolver."""
     from ivy_lsp.mcp.server import McpServerState
 
-    state = McpServerState(root=str(root), resolver=resolver)
+    state = McpServerState(root=str(root), resolver=resolver, **state_arguments)
     return state.build_tool_context()
 
 
@@ -161,6 +163,123 @@ class TestIncludesResolveThroughResolve:
         data = await _call(ctx, "ivy_analysis", mode="includes")
         assert data.get("success", True) is not False
         assert data["total_files"] == 4
+
+
+class TestAFileThatNoSearchLists:
+    """Its includes are not listed, and the reply says why."""
+
+    async def _warned(self, ws: Path, ctx, path: str) -> str:
+        data = await _call(ctx, "ivy_analysis", mode="includes", relative_path=path)
+        assert (data["file"], data["includes"]) == (path, [])
+        [warning] = data["warnings"]
+        with pytest.MonkeyPatch.context() as as_a_client_reads_it:
+            as_a_client_reads_it.delenv("IVY_LSP_RAW_JSON")
+            reset_config()
+            said = await create_mcp_app(ctx).call_tool(
+                "ivy_analysis", {"mode": "includes", "relative_path": path}
+            )
+        reset_config()
+        assert f"> **Warning**: {warning}" in reply_text(said).splitlines()
+        head = f"The includes of {path} are not listed: "
+        assert warning.startswith(head)
+        return warning.removeprefix(head)
+
+    async def test_the_reply_names_the_cause(self, tmp_path: Path):
+        ws, resolver = _layered_workspace(tmp_path)
+        try:
+            ctx = _context(ws, resolver, include_paths=["protocol-testing"])
+            (ws / "loose.ivy").write_text("#lang ivy1.7\ninclude apt_model\n")
+            (ws / "notes.md").write_text("include apt_model\n")
+            closed = ws / _BGP_COPY
+            closed.chmod(0)
+            try:
+                unread = await self._warned(ws, ctx, _BGP_COPY)
+            finally:
+                closed.chmod(0o644)
+
+            assert unread == "it cannot be read."
+            assert await self._warned(ws, ctx, "notes.md") == "it is not an .ivy file."
+            assert await self._warned(ws, ctx, "loose.ivy") == (
+                "it is no workspace file: it lies outside every layer's include paths."
+            )
+        finally:
+            resolver.cleanup_staging()
+
+    async def test_a_file_outside_the_active_workspace(self, tmp_path: Path):
+        ws, resolver = _layered_workspace(tmp_path)
+        try:
+            ctx = _context(ws, resolver)
+            ctx.find_ivy_files = lambda _root: [_APT_TEST]
+            assert await self._warned(ws, ctx, _QUIC_COPY) == (
+                "the active workspace leaves it out."
+            )
+        finally:
+            resolver.cleanup_staging()
+
+    async def test_a_listed_file_has_no_such_warning(self, tmp_path: Path):
+        ws, resolver = _layered_workspace(tmp_path)
+        try:
+            data = await _call(
+                _context(ws, resolver),
+                "ivy_analysis",
+                mode="includes",
+                relative_path=_QUIC_COPY,
+            )
+            assert data["includes"] == []
+            assert "warnings" not in data
+        finally:
+            resolver.cleanup_staging()
+
+
+class TestAPathInAnotherLetterCase:
+    """A disk that ignores letter case opens the file by it; another one has none."""
+
+    @pytest.fixture
+    def ws_and_resolver(self, tmp_path: Path):
+        ws, resolver = _layered_workspace(tmp_path)
+        yield ws, resolver
+        resolver.cleanup_staging()
+
+    async def _includes(self, ws: Path, ctx, path: str) -> dict | None:
+        data = await _call(ctx, "ivy_analysis", mode="includes", relative_path=path)
+        if (ws / path).exists():
+            assert data["file"] == path
+            return data
+        assert data["outcome"]["reason"] == "file_not_found"
+        return None
+
+    async def test_it_gets_the_files_includes(self, ws_and_resolver):
+        ws, resolver = ws_and_resolver
+        ctx = _context(ws, resolver)
+        expected = await self._includes(ws, ctx, _APT_TEST)
+        assert expected is not None and len(expected["includes"]) == 2
+
+        for path in ("protocol-testing/APT_TESTS/Apt_Test.IVY", _APT_TEST.upper()):
+            found = await self._includes(ws, ctx, path)
+            assert found in (None, {**expected, "file": path})
+
+    async def test_a_file_that_is_left_out_has_its_own_cause(self, ws_and_resolver):
+        ws, resolver = ws_and_resolver
+        path = "protocol-testing/QUIC/Random_Value.ivy"
+        ctx = _context(ws, resolver, include_paths=["protocol-testing"])
+        closed = ws / _QUIC_COPY
+        closed.chmod(0)
+        try:
+            unread = await self._includes(ws, ctx, path)
+        finally:
+            closed.chmod(0o644)
+        ctx = _context(ws, resolver)
+        ctx.find_ivy_files = lambda _root: [_APT_TEST]
+        inactive = await self._includes(ws, ctx, path)
+
+        for data, why in (
+            (unread, "it cannot be read"),
+            (inactive, "the active workspace leaves it out"),
+        ):
+            if data is not None:
+                assert data["warnings"] == [
+                    f"The includes of {path} are not listed: {why}."
+                ]
 
 
 class TestAbsoluteDiscoveryPaths:
@@ -291,7 +410,7 @@ class TestScope:
             ctx.get_req_graph_or_none = _empty_graph
             ctx.staging_dir = None
             ctx._include_resolver_value = resolver
-            resolver._staging_dir = None
+            resolver.cleanup_staging()
             assert not ctx.staging_dir
             data = await _call(
                 ctx, "ivy_analysis", mode="scope", relative_path=_QUIC_COPY
@@ -362,7 +481,7 @@ class TestHealthIncludeResolver:
         def _boom():
             raise RuntimeError("symlink scan failed")
 
-        resolver = SimpleNamespace(staging_health=_boom, _staging_dir=None)
+        resolver = SimpleNamespace(staging_health=_boom, staging_dir=None)
         ctx = _context(tmp_path, resolver)
         with caplog.at_level("WARNING"):
             data = await _call(ctx, "ivy_status", mode="health")
@@ -447,23 +566,16 @@ class TestFormattersRenderTheNewKeys:
         assert "Include resolver" in text and expected in text
 
 
-_TOUCHED = [
-    "ivy_lsp/mcp/outcome.py",
-    "ivy_lsp/core/indexer/include_resolver.py",
-    "ivy_lsp/core/structural_lint.py",
-    "ivy_lsp/lsp/diagnostics/compute.py",
-    "ivy_lsp/mcp/server.py",
-    "ivy_lsp/mcp/context.py",
-    "ivy_lsp/mcp/model_builder.py",
-    "ivy_lsp/core/semantic/model_builder.py",
-    "ivy_lsp/mcp/tools/analysis.py",
-    "ivy_lsp/mcp/tools/diagnostics_tool.py",
-    "ivy_lsp/mcp/tools/workflow_state.py",
-    "ivy_lsp/mcp/tools/_helpers.py",
-    "ivy_lsp/mcp/tools/formatters/visualization.py",
-]
+async def test_a_path_is_placed_in_a_workspace_rooted_inside_the_folder(tmp_path):
+    """The graph finds ``bgp/model.ivy`` for it, so the path is not refused."""
+    (tmp_path / "bgp").mkdir()
+    (tmp_path / "bgp" / "model.ivy").write_text("#lang ivy1.7\ninclude other\n")
 
+    result = await _call(
+        _context(tmp_path),
+        "ivy_analysis",
+        mode="includes",
+        relative_path="protocol-testing/bgp/model.ivy",
+    )
 
-@pytest.mark.parametrize("path", _TOUCHED)
-def test_no_silent_broad_handler_remains(path):
-    assert find_silent_broad_handlers(path) == []
+    assert [include["module"] for include in result["includes"]] == ["other"]

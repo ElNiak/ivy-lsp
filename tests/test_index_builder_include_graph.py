@@ -23,44 +23,24 @@ from typing import Dict
 
 import pytest
 
-from ivy_lsp.core.indexer.include_resolver import IncludeResolver
 from ivy_lsp.core.indexer.workspace_indexer import WorkspaceIndexer
 from ivy_lsp.core.parsing.fallback_parser import FallbackOnlyParser
 from ivy_lsp.core.parsing.tiered_extractor import tier1_available
-from ivy_lsp.core.workspace.context import WorkspaceContext
-from ivy_lsp.core.workspace.detection import WorkspaceConfig, WorkspaceLayer
 from ivy_lsp.infra.config import reset_config
 from ivy_lsp.infra.utils.hashing import file_sha256
 from ivy_lsp.lsp.index_builder import INDEX_FORMAT_VERSION, IndexBuilder
 from ivy_lsp.lsp.offline_index_loader import populate_from_offline_index
 from ivy_lsp.mcp.model_builder import merge_stored_requirement_graphs
-
-STDLIB = "ivy/include/1.7"
-
-# P's layer depends on Q's, as apt's depends on quic's. P's only test reaches
-# Q's export two includes away, and Q's exporting file reaches the standard
-# library and a file whose name P also has, which resolves from Q's file's own
-# folder. The standard library file includes another, which a full parse of
-# P's test pulls in but which no scan reaches.
-_LAYERS = [
-    WorkspaceLayer(id="q", include_paths=["protocol-testing/q"], priority=1),
-    WorkspaceLayer(
-        id="p", include_paths=["protocol-testing/p"], priority=2, depends_on=["q"]
-    ),
-]
-
-_FILES = {
-    "protocol-testing/q/q_lib.ivy": "include q_dep\ntype q_lib_type\n",
-    "protocol-testing/q/q_dep.ivy": (
-        "include std_lib\ninclude common\naction q_send\nexport q_send\n"
-    ),
-    "protocol-testing/q/common.ivy": "type q_common\n",
-    "protocol-testing/p/p_stack/p_types.ivy": "type p_type\n",
-    "protocol-testing/p/p_stack/common.ivy": "type p_common\n",
-    "protocol-testing/p/p_tests/p_cross_test.ivy": "include q_lib\ninclude p_types\n",
-    f"{STDLIB}/std_lib.ivy": "include std_dep\ntype std_type\n",
-    f"{STDLIB}/std_dep.ivy": "type std_dep_type\n",
-}
+from tests.helpers.two_protocols import (
+    STDLIB,
+    TWO_PROTOCOL_FILES,
+    build_indexes,
+    loaded_context,
+    server_resolver,
+    two_protocol_config,
+    use_stdlib,
+    write_ivy_files,
+)
 
 _TEST = "p_tests/p_cross_test.ivy"
 _OWN = {_TEST, "p_stack/p_types.ivy", "p_stack/common.ivy"}
@@ -84,83 +64,30 @@ def _fresh_config():
     reset_config()
 
 
-def _write(root: Path, files: Dict[str, str]) -> None:
-    for relative, body in files.items():
-        path = root / relative
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("#lang ivy1.7\n" + body)
-
-
-def _config(root: Path) -> WorkspaceConfig:
-    return WorkspaceConfig(
-        workspace_root=str(root),
-        detected_by="test",
-        exclude_paths=["ivy"],
-        workspace_layers=list(_LAYERS),
-    )
-
-
-def _use_stdlib(monkeypatch, stdlib_dir: Path) -> None:
-    """Make the builder's resolver find the standard library at *stdlib_dir*."""
-    monkeypatch.setattr(
-        "ivy_lsp.core.indexer.include_resolver.ivy_stdlib_dir",
-        lambda: str(stdlib_dir),
-    )
-
-
-def _build(root: Path, *protocols: str) -> None:
-    builder = IndexBuilder(str(root), _config(root))
-    for protocol in protocols:
-        summary = builder.build_protocol(str(root / "protocol-testing" / protocol))
-        assert summary["status"] == "ok", summary
-
-
 def _stored(root: Path, protocol: str, name: str):
     with open(root / "protocol-testing" / protocol / ".ivy-index" / name) as fh:
         return json.load(fh)
 
 
-def _context(root: Path) -> WorkspaceContext:
-    context = WorkspaceContext(
-        workspace_root=str(root),
-        project_type="fallback",
-        workspace_config=_config(root),
-    )
-    context.load_indexes()
-    return context
-
-
 def _stored_graph(root: Path, protocol: str):
-    graph = _context(root).protocol_indexes[protocol].requirement_graph
+    graph = loaded_context(root).protocol_indexes[protocol].requirement_graph
     assert graph is not None
     return graph
-
-
-def _server_resolver(root: Path) -> IncludeResolver:
-    resolver = IncludeResolver(
-        str(root),
-        ivy_include_path=str(root / STDLIB),
-        exclude_paths=["ivy"],
-        workspace_layers=list(_LAYERS),
-    )
-    resolver.create_staging_directory()
-    resolver.build_layered_staging()
-    return resolver
 
 
 @pytest.fixture
 def workspace(tmp_path, monkeypatch):
     """P and Q under one root, the standard library inside it; nothing built."""
     root = tmp_path.resolve() / "workspace"
-    _write(root, _FILES)
-    _use_stdlib(monkeypatch, root / STDLIB)
+    write_ivy_files(root, TWO_PROTOCOL_FILES)
+    use_stdlib(monkeypatch, root / STDLIB)
     return root
 
 
 @pytest.fixture
 def built(workspace):
     """The workspace with both protocols' stored indexes built."""
-    _build(workspace, "q", "p")
+    build_indexes(workspace, "q", "p")
     return workspace
 
 
@@ -216,7 +143,7 @@ def test_two_files_with_one_basename_resolve_from_the_including_files_folder(
     tmp_path, monkeypatch
 ):
     root = tmp_path.resolve() / "workspace"
-    _write(
+    write_ivy_files(
         root,
         {
             "protocol-testing/p/p_stack/dir_a/common.ivy": "type a_common\n",
@@ -225,8 +152,8 @@ def test_two_files_with_one_basename_resolve_from_the_including_files_folder(
             f"{STDLIB}/std_lib.ivy": "type std_type\n",
         },
     )
-    _use_stdlib(monkeypatch, root / STDLIB)
-    _build(root, "p")
+    use_stdlib(monkeypatch, root / STDLIB)
+    build_indexes(root, "p")
 
     edges = _stored(root, "p", "includes.json")
     assert edges["p_stack/dir_b/user.ivy"] == ["p_stack/dir_b/common.ivy"]
@@ -236,13 +163,15 @@ def test_a_target_outside_the_workspace_root_is_left_out_and_logged(
     tmp_path, monkeypatch, caplog
 ):
     root = tmp_path.resolve() / "workspace"
-    _write(root, {k: v for k, v in _FILES.items() if not k.startswith(STDLIB)})
+    write_ivy_files(
+        root, {k: v for k, v in TWO_PROTOCOL_FILES.items() if not k.startswith(STDLIB)}
+    )
     outside = tmp_path.resolve() / "outside_stdlib"
-    _write(outside, {"std_lib.ivy": "type std_type\n"})
-    _use_stdlib(monkeypatch, outside)
+    write_ivy_files(outside, {"std_lib.ivy": "type std_type\n"})
+    use_stdlib(monkeypatch, outside)
 
     with caplog.at_level(logging.WARNING, logger="ivy_lsp.lsp.index_builder"):
-        _build(root, "p")
+        build_indexes(root, "p")
 
     edges = _stored(root, "p", "includes.json")
     assert edges["../q/q_dep.ivy"] == ["../q/common.ivy"]
@@ -269,17 +198,17 @@ def test_a_target_outside_the_workspace_root_is_left_out_and_logged(
 
 
 def _cold_indexer(root: Path) -> WorkspaceIndexer:
-    indexer = WorkspaceIndexer(str(root), FallbackOnlyParser(), _server_resolver(root))
+    indexer = WorkspaceIndexer(str(root), FallbackOnlyParser(), server_resolver(root))
     indexer.index_workspace()
     return indexer
 
 
 def _stored_indexer(root: Path) -> WorkspaceIndexer:
     """An indexer filled as a Language Server's stored start fills it."""
-    indexer = WorkspaceIndexer(str(root), FallbackOnlyParser(), _server_resolver(root))
-    context = _context(root)
+    indexer = WorkspaceIndexer(str(root), FallbackOnlyParser(), server_resolver(root))
+    context = loaded_context(root)
     merge = merge_stored_requirement_graphs(
-        context.protocol_indexes, str(root), tier1_available()
+        context.protocol_indexes, str(root), tier1_available
     )
     assert merge.graph is not None, merge.skipped
     populate_from_offline_index(context, indexer, requirement_graph=merge.graph)
@@ -313,11 +242,20 @@ def test_a_stored_start_holds_the_scopes_a_cold_start_holds(built):
     } <= closure
 
 
-def test_a_start_from_one_protocols_index_still_walks_the_other_protocols_files(
+def test_one_protocols_stored_includes_still_walk_the_other_protocols_files(
     workspace,
 ):
-    _build(workspace, "p")
-    stored = _stored_indexer(workspace)
+    """No start is made from p alone; its stored include graph names q's files."""
+    build_indexes(workspace, "p")
+    context = loaded_context(workspace)
+    stored = WorkspaceIndexer(
+        str(workspace), FallbackOnlyParser(), server_resolver(workspace)
+    )
+    populate_from_offline_index(
+        context,
+        stored,
+        requirement_graph=context.protocol_indexes["p"].requirement_graph,
+    )
     test = os.path.join(str(workspace), "protocol-testing", "p", _TEST)
 
     reached = stored.include_graph.get_transitive_includes(test)
@@ -343,10 +281,10 @@ def test_a_stored_edge_joins_to_the_other_protocols_row_key(built):
 
 
 def _staleness(root: Path):
-    builder_view = IndexBuilder(str(root), _config(root)).check_status(
+    builder_view = IndexBuilder(str(root), two_protocol_config(root)).check_status(
         str(root / "protocol-testing" / "p")
     )
-    context_view = _context(root).protocol_indexes["p"].staleness
+    context_view = loaded_context(root).protocol_indexes["p"].staleness
     return builder_view, context_view
 
 
@@ -397,7 +335,7 @@ def test_an_index_of_another_format_counts_its_foreign_files_as_changed(built):
     manifest["version"] = INDEX_FORMAT_VERSION - 1
     manifest_path.write_text(json.dumps(manifest))
 
-    builder_view = IndexBuilder(str(built), _config(built)).check_status(
+    builder_view = IndexBuilder(str(built), two_protocol_config(built)).check_status(
         str(built / "protocol-testing" / "p")
     )
 
@@ -413,7 +351,7 @@ def test_an_index_of_another_format_counts_its_foreign_files_as_changed(built):
 
 
 def test_a_stored_scope_remaps_to_canonical_paths(built):
-    index = _context(built).protocol_indexes["p"]
+    index = loaded_context(built).protocol_indexes["p"]
     assert index.requirement_graph is not None
     index.requirement_graph.remap_paths(os.path.dirname(index.index_dir))
     test = _real(built, "protocol-testing/p/" + _TEST)

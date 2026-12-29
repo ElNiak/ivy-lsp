@@ -2,14 +2,29 @@
 
 from __future__ import annotations
 
-import logging
 import os
 import re
 from typing import Any, Dict, List, Literal, Optional
 
-from ivy_lsp.mcp.tools._helpers import existing_protocol_dir_or_error, one_based_line
+from ivy_lsp.infra.observability import get_logger
+from ivy_lsp.mcp.outcome import ERROR
+from ivy_lsp.mcp.tools import error_response, invalid_argument
+from ivy_lsp.mcp.tools._helpers import (
+    _typed,
+    existing_protocol_dir_or_error,
+    files_honouring_exclude_paths,
+    folder_not_searched,
+    one_based_line,
+    outside_the_active_workspace,
+    protocol_files_or_no_match,
+)
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
+
+_TOOL = "ivy_propagation"
+
+#: The type changes impact mode tells apart.
+_CHANGE_TYPES = ("add_field", "add_variant")
 
 
 def _build_serdes_class_index(detected: List[Any]) -> Dict[str, Any]:
@@ -24,13 +39,79 @@ def _build_serdes_class_index(detected: List[Any]) -> Dict[str, Any]:
     }
 
 
-def _get_analysis(protocol_dir: str, _analysis: Any = None) -> Any:
+def _get_analysis(
+    protocol_dir: str, ivy_files: List[str], _analysis: Any = None
+) -> Any:
     """Return *_analysis* if provided, otherwise run ``analyze_protocol``."""
     if _analysis is not None:
         return _analysis
     from ivy_lsp.core.analysis.pattern_library import analyze_protocol
 
-    return analyze_protocol(protocol_dir)
+    return analyze_protocol(protocol_dir, ivy_files)
+
+
+#: The keywords of a declaration that can name a type: an instance may be made from
+#: a module that declares one.
+_TYPE_KEYWORDS = ("type", "alias", "instance", "variant")
+
+
+def _is_declared_type(type_name: str, ivy_files: List[str]) -> bool:
+    """Whether one of *ivy_files* declares *type_name*, a type of any kind.
+
+    An object, an isolate, a class or a module is one when it declares ``type
+    this``. The word ``this`` is the name of none: it stands for whatever it is
+    written in.
+    """
+    if type_name == "this":
+        return False
+
+    from ivy_lsp.core.parsing.fallback_scanner import fallback_scan
+
+    def declares(rows: List[Any]) -> bool:
+        return any(
+            row.name == type_name
+            and row.decl_keyword in _TYPE_KEYWORDS
+            or declares(row.children)
+            for row in rows
+        )
+
+    for path in ivy_files:
+        try:
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                source = fh.read()
+        except OSError:
+            continue
+        # The scan reads the whole file, so a file without the name is passed over.
+        if type_name in source and (
+            declares(fallback_scan(source, path)[0])
+            or type_name in _names_of_type_this(source, path)
+        ):
+            return True
+    return False
+
+
+def _names_of_type_this(source: str, path: str) -> set[str]:
+    """The names of each object, isolate, class or module that is a type itself.
+
+    Each has its name as written and, for a dotted one, the last part of it. One is
+    a type when ``type this`` stands in its own body, not in a body inside it. The
+    scan's rows cannot tell: they nest nothing under an isolate.
+    """
+    from ivy_lsp.core.parsing.object_scopes import token_scopes
+    from ivy_lsp.core.parsing.token_stream import tokenize_ivy
+
+    try:
+        tokens = tokenize_ivy(source, path).tokens
+    except ImportError as exc:
+        logger.warning("No type of %s is read with Ivy missing: %s", path, exc)
+        return set()
+    scopes = token_scopes(tokens)
+    written = {
+        around[-1].name
+        for token, after, around in zip(tokens, tokens[1:], scopes)
+        if token.type == "TYPE" and after.type == "THIS" and around and around[-1].name
+    }
+    return written | {name.rsplit(".", 1)[-1] for name in written}
 
 
 def _find_containing_structs(type_name: str, detected: List[Any]) -> List[str]:
@@ -53,19 +134,25 @@ def _find_containing_structs(type_name: str, detected: List[Any]) -> List[str]:
 def find_variants_impl(
     type_name: str,
     protocol_dir: str,
+    ivy_files: List[str],
     _analysis: Any = None,
 ) -> Dict[str, Any]:
     """Return the structure of an Ivy type (struct fields or variant members).
 
     Args:
         type_name: Unqualified Ivy object name (e.g. ``"ping_packet"``).
-        protocol_dir: Absolute path to the protocol directory to scan.
+        protocol_dir: Absolute path to the folder the reply's paths start from.
+        ivy_files: Absolute paths of the files to read.
         _analysis: Pre-computed ``analyze_protocol`` result (avoids re-scan).
+
+    Returns:
+        The type's shape, or ``type_name`` and an ``error``: no file declares the
+        type, or its declaration has neither of the two forms read here.
     """
     from ivy_lsp.core.analysis.pattern_library import PatternKind
     from ivy_lsp.core.patterns import INSTANCE_RE
 
-    result = _get_analysis(protocol_dir, _analysis)
+    result = _get_analysis(protocol_dir, ivy_files, _analysis)
 
     for pat in result.detected:
         if pat.kind != PatternKind.VARIANTS:
@@ -119,10 +206,15 @@ def find_variants_impl(
     if variant_result is not None:
         return variant_result
 
-    return {
-        "type_name": type_name,
-        "error": f"type '{type_name}' not found in {protocol_dir}",
-    }
+    error = f"type '{type_name}' not found in {protocol_dir}"
+    if _is_declared_type(type_name, ivy_files):
+        error = (
+            f"type '{type_name}' is declared in {protocol_dir}, but as no struct or "
+            "variant that is read here: a struct is an object with a line "
+            "`type this = struct`, a variant a type that objects extend with "
+            f"`variant this of {type_name} = struct`. Ask for a dotted name whole"
+        )
+    return {"type_name": type_name, "error": error}
 
 
 # ---------------------------------------------------------------------------
@@ -205,7 +297,6 @@ def _extract_tag_map(ser_source: str) -> Dict[int, str]:
 def _find_serializer_source(
     type_name: str,
     detected: List[Any],
-    protocol_dir: str,
 ) -> Optional[str]:
     """Locate the serializer file for the packet type that contains *type_name*.
 
@@ -273,9 +364,7 @@ def _find_variant_type(
     if not members:
         return None
 
-    ser_source = _find_serializer_source(
-        type_name, analysis_result.detected, protocol_dir
-    )
+    ser_source = _find_serializer_source(type_name, analysis_result.detected)
     tag_map: Dict[int, str] = {}
     if ser_source is not None:
         tag_map = _extract_tag_map(ser_source)
@@ -306,10 +395,11 @@ def change_impact_impl(
     type_name: str,
     change_type: str,
     protocol_dir: str,
+    ivy_files: List[str],
 ) -> Dict[str, Any]:
     """Categorize protocol files by impact of a change to *type_name*.
 
-    Splits every ``.ivy`` file in *protocol_dir* into three buckets:
+    Splits *ivy_files* into three buckets:
 
     - **auto_propagate**: the type definition file and its serializer /
       deserializer files (mechanical edits).
@@ -320,7 +410,8 @@ def change_impact_impl(
     Args:
         type_name: Unqualified Ivy type name (e.g. ``"ping_packet"``).
         change_type: Kind of change (``"add_field"``, ``"add_variant"``, etc.).
-        protocol_dir: Absolute path to the protocol directory.
+        protocol_dir: Absolute path to the folder the reply's paths start from.
+        ivy_files: Absolute paths of the files to read.
 
     Returns:
         Dict with keys ``type_name``, ``change_type``, ``auto_propagate``,
@@ -328,15 +419,15 @@ def change_impact_impl(
     """
     from ivy_lsp.core.analysis.pattern_library import PatternKind, detect_all_patterns
 
-    analysis = _get_analysis(protocol_dir)
-    variant_info = find_variants_impl(type_name, protocol_dir, _analysis=analysis)
+    analysis = _get_analysis(protocol_dir, ivy_files)
+    variant_info = find_variants_impl(type_name, protocol_dir, ivy_files, analysis)
 
     type_def_file: Optional[str] = variant_info.get("file")
-    if type_def_file is None or "error" in variant_info:
+    if type_def_file is None:
         return {
             "type_name": type_name,
             "change_type": change_type,
-            "error": f"type '{type_name}' not found in {protocol_dir}",
+            "error": variant_info["error"],
         }
 
     auto_entries: List[Dict[str, str]] = [
@@ -351,7 +442,7 @@ def change_impact_impl(
         }
     ]
 
-    serdes = serdes_correlation_impl(type_name, protocol_dir, _analysis=analysis)
+    serdes = serdes_correlation_impl(type_name, protocol_dir, ivy_files, analysis)
     if serdes["correlations"]:
         for corr in serdes["correlations"]:
             if corr.get("serializer"):
@@ -371,7 +462,7 @@ def change_impact_impl(
                     }
                 )
     elif variant_info.get("kind") == "variant":
-        ser_source = _find_serializer_source(type_name, analysis.detected, protocol_dir)
+        ser_source = _find_serializer_source(type_name, analysis.detected)
         if ser_source is not None:
             _add_ser_deser_from_containing_struct(
                 type_name, analysis.detected, protocol_dir, auto_entries
@@ -503,18 +594,24 @@ def _categorize_file(patterns: List[Any], rel_path: str) -> str:
 def serdes_correlation_impl(
     type_name: str,
     protocol_dir: str,
+    ivy_files: List[str],
     _analysis: Any = None,
 ) -> Dict[str, Any]:
     """Return the serializer/deserializer files correlated with *type_name*.
 
     Args:
         type_name: Unqualified Ivy message type name (e.g. ``"ping_packet"``).
-        protocol_dir: Absolute path to the protocol directory to scan.
+        protocol_dir: Absolute path to the folder the reply's paths start from.
+        ivy_files: Absolute paths of the files to read.
         _analysis: Pre-computed ``analyze_protocol`` result (avoids re-scan).
+
+    Returns:
+        ``type_name`` and its ``correlations``, empty when no file instantiates a
+        serializer or a deserializer for the type.
     """
     from ivy_lsp.core.analysis.pattern_library import PatternKind
 
-    result = _get_analysis(protocol_dir, _analysis)
+    result = _get_analysis(protocol_dir, ivy_files, _analysis)
 
     class_index = _build_serdes_class_index(result.detected)
 
@@ -560,27 +657,104 @@ def serdes_correlation_impl(
     return {"type_name": type_name, "correlations": correlations}
 
 
-def _resolve_protocol_dir(
+def _resolve_scope(
     ctx: Any, protocol: Optional[str]
-) -> tuple[Optional[str], Optional[dict]]:
-    """Resolve the scope directory from the workspace root and an optional protocol.
+) -> tuple[str, List[str], Optional[dict]]:
+    """Resolve the scope's folder and the files that the workspace's searches find.
 
     Without a ``protocol`` the scope is the whole workspace root. An explicit
     one must be a bare identifier naming a directory under
     ``protocol-testing/``: a misspelt name is an argument error, never a
-    silent widening to the whole root.
+    silent widening to the whole root. A scope with no file that the searches
+    read is refused as well: it says nothing of a type.
 
     Returns:
-        ``(directory, None)``, or ``(None, error_response)`` naming ``protocol``.
+        ``(directory, absolute file paths, None)``, or ``("", [], error reply)``.
     """
-    if not protocol:
-        return ctx.root, None
-    return existing_protocol_dir_or_error(ctx.root, protocol)
+    if protocol:
+        protocol_dir, refusal = existing_protocol_dir_or_error(
+            ctx.root, protocol, _TOOL
+        )
+        if protocol_dir is None:
+            return "", [], refusal
+        files, refusal = protocol_files_or_no_match(
+            ctx, _TOOL, os.path.basename(protocol_dir)
+        )
+        if refusal is not None:
+            return "", [], refusal
+    else:
+        protocol_dir, files = ctx.root, files_honouring_exclude_paths(ctx)
+        if not files:
+            detail = f"no .ivy file under root {ctx.root} is searched"
+            if ctx.discovery_filtered_to_active():
+                detail += " in the active workspace"
+            unsearched = folder_not_searched(ctx, "protocol-testing")
+            if unsearched is not None:
+                detail += f"; {unsearched}"
+            refusal = error_response(detail)
+            return "", [], _typed(refusal, _TOOL, ERROR, "no_files_matched")
+    return protocol_dir, [os.path.join(ctx.root, f) for f in files], None
+
+
+def _change_type_refusal(change_type: str) -> Optional[dict]:
+    """Refuse a *change_type* that impact mode does not tell apart, else None."""
+    if not change_type:
+        return invalid_argument(_TOOL, "change_type is required for impact mode")
+    if change_type not in _CHANGE_TYPES:
+        return invalid_argument(
+            _TOOL,
+            f"Invalid 'change_type' {change_type!r}. "
+            f"Valid: {', '.join(_CHANGE_TYPES)}.",
+        )
+    return None
+
+
+def _typed_unknown_type(result: dict, takes: str = "a struct or variant type") -> dict:
+    """Type a result whose ``type_name`` names nothing that *takes* describes.
+
+    ``error`` is set for that cause alone, so any result carrying it is the
+    caller's to put right.
+    """
+    if "error" in result:
+        detail = (
+            f"Invalid 'type_name': {result['error']}; it takes the bare name of "
+            f"{takes}."
+        )
+        result["outcome"] = invalid_argument(_TOOL, detail)["outcome"]
+    return result
+
+
+def _answer(
+    type_name: str,
+    mode: str,
+    change_type: str,
+    protocol_dir: str,
+    ivy_files: List[str],
+) -> dict:
+    """Answer one call from the scope's files; ``ivy_propagation`` lists the modes."""
+    if mode == "variants":
+        return _typed_unknown_type(
+            find_variants_impl(type_name, protocol_dir, ivy_files)
+        )
+    if mode == "serdes":
+        analysis = _get_analysis(protocol_dir, ivy_files)
+        result = serdes_correlation_impl(type_name, protocol_dir, ivy_files, analysis)
+        if not result["correlations"]:
+            # Nothing to correlate: a type with no serializer, or no type.
+            found = find_variants_impl(type_name, protocol_dir, ivy_files, analysis)
+            if "error" in found and not _is_declared_type(type_name, ivy_files):
+                return _typed_unknown_type(found, "a type")
+        return result
+    if mode == "impact":
+        return _typed_unknown_type(
+            change_impact_impl(type_name, change_type, protocol_dir, ivy_files)
+        )
+    return invalid_argument(_TOOL, f"unknown mode: {mode}")
 
 
 def register_propagation_tools(mcp: Any, ctx: Any) -> None:
     """Register propagation analysis MCP tools."""
-    from ivy_lsp.mcp.tools import error_response, safe_tool
+    from ivy_lsp.mcp.tools import safe_tool
 
     @mcp.tool()
     @safe_tool(ctx=ctx)
@@ -593,22 +767,29 @@ def register_propagation_tools(mcp: Any, ctx: Any) -> None:
         """Analyzes Ivy type structure and propagation impact across protocol files.
 
         Modes:
-        - variants: enumerate struct fields or variant members with tags → {type_name, kind, fields: [{name, type, tag?}]}
-        - serdes: find serializer/deserializer files for a message type → {type_name, correlations: [{file, role: ser|deser, functions[]}]}
-        - impact: categorize files by impact of a type change → {type_name, change_type, auto_propagate[], manual_review[]}
+        - variants: enumerate struct fields or variant members with tags → {type_name, \
+kind, fields: [{name, type, tag?}]}
+        - serdes: find serializer/deserializer files for a message type → {type_name, \
+correlations: [{file, role: ser|deser, functions[]}]}
+        - impact: categorize files by impact of a type change → {type_name, \
+change_type, auto_propagate[], manual_review[]}
 
-        Use variants to understand type shape, then serdes or impact for change planning.
+        A warning counts the files that an active workspace keeps out of the answer.
+
+        Use variants to understand type shape, then serdes or impact for change \
+planning.
         """
-        protocol_dir, refusal = _resolve_protocol_dir(ctx, protocol)
+        if mode == "impact":
+            refusal = _change_type_refusal(change_type)
+            if refusal is not None:
+                return refusal
+        protocol_dir, ivy_files, refusal = _resolve_scope(ctx, protocol)
         if refusal is not None:
             return refusal
-        assert protocol_dir is not None
-        if mode == "variants":
-            return find_variants_impl(type_name, protocol_dir)
-        if mode == "serdes":
-            return serdes_correlation_impl(type_name, protocol_dir)
-        if mode == "impact":
-            if not change_type:
-                return error_response("change_type is required for impact mode")
-            return change_impact_impl(type_name, change_type, protocol_dir)
-        return error_response(f"unknown mode: {mode}")
+        result = _answer(type_name, mode, change_type, protocol_dir, ivy_files)
+        scope = os.path.relpath(protocol_dir, ctx.root)
+        unread = outside_the_active_workspace(ctx, scope, ivy_files)
+        if unread is not None:
+            # Before the lists: the reply's body is cut at its end.
+            result = {"warnings": [unread], **result}
+        return result

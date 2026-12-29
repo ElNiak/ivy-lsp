@@ -35,7 +35,7 @@ def _flatten(
 
 
 def _matches(qualified: str, name: str) -> bool:
-    """Match as a workspace lookup does: a dotted name whole, a plain one at any depth."""
+    """Match as a workspace lookup: a dotted name whole, a plain one at any depth."""
     if "." in name:
         return qualified == name
     return qualified == name or qualified.endswith("." + name)
@@ -60,7 +60,7 @@ class LibraryLookup:
     @classmethod
     def of_server(cls, server: Any) -> Optional["LibraryLookup"]:
         """Return the lookup over *server*'s workspace context, if it has one."""
-        context = getattr(server, "_workspace_context", None)
+        context = getattr(server, "workspace_context", None)
         return cls(context) if context is not None else None
 
     def _tables(self, filepath: Optional[str]) -> List[SymbolTable]:
@@ -79,6 +79,8 @@ class LibraryLookup:
         word: str,
         filepath: Optional[str],
         listed: Iterable[Tuple[str, int]] = (),
+        *,
+        suffixes: bool = True,
     ) -> List[SymbolLocation]:
         """Return the library declarations *word* names, one per ``file:line``.
 
@@ -91,6 +93,10 @@ class LibraryLookup:
             filepath: The file the request comes from; its protocol's library
                 declarations are read, or every protocol's when it is in none.
             listed: ``(file, 0-based line)`` pairs already answered, left out.
+            suffixes: Whether a word no declaration names whole is read by its
+                shorter suffixes; False reads it whole alone, as a method call's
+                resolved member (``vector[t].append``) is read, whose last part
+                alone names any sort's member of that name.
 
         Returns:
             The first declaration at each distinct file and line.
@@ -102,7 +108,7 @@ class LibraryLookup:
         ]
         parts = word.split(".")
         hits: List[IvySymbol] = []
-        for i in range(len(parts)):
+        for i in range(len(parts) if suffixes else 1):
             suffix = ".".join(parts[i:])
             hits = [sym for qualified, sym in flat if _matches(qualified, suffix)]
             if hits:

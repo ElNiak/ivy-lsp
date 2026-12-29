@@ -42,7 +42,7 @@ CONTRACT_VERSION = "1.0.0"
 # The parenthesised form is black's: the single-line assignment is 92 columns,
 # over the 88 limit, so black wraps it and will never unwrap it again.
 OUTCOME_CONTRACT_SHA256 = (
-    "c99596dcb110799d3d1d81219902157f1b35ab6f594d791436baee3ddc819b2b"
+    "641e6a5f60d1944427a221e10ea25628c476454c5041795c8145c5eae428615c"
 )
 
 PASS = "PASS"
@@ -86,6 +86,11 @@ REASONS_BY_STATUS: dict[str, frozenset[str]] = {
     ERROR: frozenset(
         {
             "model_not_ready",
+            # The call names a parameter or a value the tool does not take, or
+            # leaves out one it needs. Nothing ran; ``detail`` names the argument
+            # and what it accepts, and the caller is the one who can put it right.
+            "invalid_argument",
+            # A path the call names does not exist.
             "file_not_found",
             "environment_missing",
             "permission_denied",
@@ -113,7 +118,7 @@ REASONS_BY_STATUS: dict[str, frozenset[str]] = {
             # "X is not an exported action of any isolate" (ivy_check.py:949-950).
             # compute_verify_outcome derives this reason from that message, so
             # the tool and the journal give one word. A name a cached
-            # public-action probe refuses is an argument error at validation
+            # public-action probe refuses is ``invalid_argument`` at validation
             # instead and never reaches the checker (Engine Landing 22).
             "unknown_action",
             # The per-action fan-out found no public actions to run for the
@@ -123,18 +128,16 @@ REASONS_BY_STATUS: dict[str, frozenset[str]] = {
             # file in a layer the server has no folder linking it for yet, or
             # linking failed. The compiler never ran.
             "staging_failed",
+            # Ivy's own process died of a Python traceback before it evaluated a
+            # check, and printed no diagnostic about the model, or it exited with
+            # no error printed while the public-action probe built the isolate:
+            # the run says nothing about the model (see :func:`ivy_crashed`).
+            "ivy_crashed",
+            # The server's own fault, and the floor for a failure no producer
+            # typed. Never a caller's bad value: that is ``invalid_argument``.
             "internal_error",
         }
     ),
-}
-
-#: Derived, never carried on the wire: one status, one action, single-sourced.
-_NEXT_ACTION = {
-    PASS: "proceed",
-    FAIL: "fix_model",
-    VACUOUS: "fix_scope",
-    INCOMPLETE: "retry_with_budget",
-    ERROR: "fix_environment",
 }
 
 #: Reasons where the run started and was then interrupted, so partial output may
@@ -173,24 +176,6 @@ _CACHEABLE_REASONS = frozenset(
 
 class ContractViolation(ValueError):
     """An outcome that cannot be true. Raised at construction, not read."""
-
-
-def next_action(status: str) -> str:
-    """The one action this status implies.
-
-    Args:
-        status: A member of :data:`STATUSES`.
-
-    Returns:
-        A stable action token consumers branch on.
-
-    Raises:
-        ContractViolation: If the status is not a contract member.
-    """
-    try:
-        return _NEXT_ACTION[status]
-    except KeyError:
-        raise ContractViolation(f"unknown status {status!r}") from None
 
 
 def is_partial(reason: str | None) -> bool:
@@ -438,8 +423,6 @@ def default_outcome(tool: str, result: dict) -> dict:
             reason="timeout",
             detail=str(result.get("error_summary") or "run timed out"),
         )
-    elif result.get("cancelled"):
-        out = make(tool, INCOMPLETE, reason="cancelled", detail="cancelled by user")
     elif not result.get("success", True):
         detail = str(
             result.get("message")
@@ -464,13 +447,15 @@ def default_outcome(tool: str, result: dict) -> dict:
         # Absence means the handler returned normally: ``safe_tool``'s success
         # branch is reached only then, because every exception routes to
         # _error_result instead. Defaulting to False instead read a missing
-        # field as a negative assertion, so ivy_index -- which returns
-        # {protocol, status, changed_files, total_files} and no success key at
-        # all -- reported ERROR/"unknown error" for a call that worked.
+        # field as a negative assertion, so ivy_index -- whose status reply is
+        # {protocol, status, changed_files, total_files}, with refusal or reason
+        # and rebuild_with for an index that is refused or was built with other
+        # excluded folders, and no success key at all --
+        # reported ERROR/"unknown error" for a call that worked.
         # An opaque success still asserts one thing: the call did its job.
         out = make(tool, PASS, evidence_=evidence("none", evaluated=1, discharged=1))
     # Derived once, after the branch, so no branch can forget it. Setting it
-    # per-branch is what let the cancelled branch ship partial=False while
+    # per-branch is what once let a cancelled run ship partial=False while
     # _error_result called the same reason partial.
     out["partial"] = is_partial(out["reason"])
     validate(out)
@@ -481,7 +466,7 @@ def isolate_summary(result: dict) -> list[dict]:
     """The run's per-isolate summary, or an empty list.
 
     Args:
-        result: The dict ``run_ivy_check`` returns before formatting.
+        result: One ``ivy_check`` run's dict, before formatting.
 
     Returns:
         The ``isolate_summary`` entries, in parse order.
@@ -513,7 +498,7 @@ def error_diagnostics(result: dict) -> list[dict]:
     is a distinct complaint rather than a repeated line.
 
     Args:
-        result: The dict ``run_ivy_check`` returns before formatting.
+        result: One ``ivy_check`` run's dict, before formatting.
 
     Returns:
         Every diagnostic whose severity is ``error``.
@@ -530,16 +515,16 @@ def load_failed(result: dict) -> bool:
     anything about the model? A module-not-found run reports ``success:
     False``, an *empty* ``isolate_summary`` and an error diagnostic, so
     ``run_aborted``'s "no isolate failed" test answers True and calls it
-    aborted -- INCOMPLETE, whose action is retry_with_budget. Retrying a
+    aborted -- INCOMPLETE, which reads as a run worth retrying. Retrying a
     missing module helps nobody; a bad ``include`` is a defect in the model.
 
     Deliberately not gated on ``success is False`` the way ``run_aborted`` is:
-    ``run_ivy_check`` clears ``success`` whenever an error diagnostic exists,
+    the Ivy runner clears ``success`` whenever an error diagnostic exists,
     so the two can never disagree, and requiring it would silently drop a
     shape that carries diagnostics without the key.
 
     Args:
-        result: The dict ``run_ivy_check`` returns before formatting.
+        result: One ``ivy_check`` run's dict, before formatting.
 
     Returns:
         True when nothing was checked and at least one error says why.
@@ -562,7 +547,7 @@ def run_aborted(result: dict) -> bool:
     payload says why, so nothing points at the model.
 
     Args:
-        result: The dict ``run_ivy_check`` returns before formatting.
+        result: One ``ivy_check`` run's dict, before formatting.
 
     Returns:
         True when the run ended without reaching a verdict.
@@ -570,6 +555,186 @@ def run_aborted(result: dict) -> bool:
     if result.get("timed_out") or result.get("success") is not False:
         return False
     return not any(e.get("failed", 0) > 0 for e in isolate_summary(result))
+
+
+#: How Python opens the report of an exception nobody caught.
+_TRACEBACK = "Traceback (most recent call last):"
+#: The exception classes of Ivy's own package, as a traceback's last line names
+#: them. Ivy raises them about the model it reads, its logic's sort errors too.
+_IVY_EXCEPTION = re.compile(r"ivy(?:\.(?:<locals>|\w+))+(?::|$)")
+# A frame names its function. The place that a SyntaxError prints does not.
+_TRACEBACK_FRAME = re.compile(r'  File ".*", line \d+, in ')
+# The line that ends a traceback, whatever the class is named: the class, and the
+# message when there is one. Only a traceback before it tells it from Ivy's own
+# "error: message". A class defined inside a function has ``<locals>`` in its name.
+_TRACEBACK_END = re.compile(r"([A-Za-z_](?:<locals>|[\w.])*)(?::\s*(.*)|$)")
+
+
+def traceback_ends(lines: Sequence[str]) -> dict[int, re.Match[str]]:
+    """The line that ends each Python traceback in *lines*, by its index.
+
+    The end is the first line after the last frame that reads as a class, with or
+    without a message. A line printed between two frames, such as Ivy's own ``OK``,
+    ends nothing. Only when no line after the last frame reads so is the end looked
+    for after the frame before it, and so on: a message may hold a line that reads
+    as a frame.
+
+    A traceback may stand behind a prefix, such as an indentation. Its lines are
+    read without the prefix when its frames carry it too, and a line that does not
+    carry it is then no part of the traceback. Behind a prefix, the first line opens
+    a traceback only when a frame follows it. So the exceptions of an exception
+    group are read, each behind the group's margin, and the group's own line is not.
+
+    Args:
+        lines: A run's output, one string per line.
+
+    Returns:
+        For each traceback that has an end, the match of that line without its
+        prefix: the class as group 1, the message or None as group 2.
+    """
+    ends: dict[int, re.Match[str]] = {}
+    named = [i for i, line in enumerate(lines) if _TRACEBACK in line]
+    opened: list[tuple[int, str, list[int]]] = []
+    for start, stop in zip(named, [*named[1:], len(lines)]):
+        prefix = lines[start].partition(_TRACEBACK)[0]
+        body = range(start + 1, stop)
+        frames = [
+            i
+            for i in body
+            if lines[i].startswith(prefix)
+            and _TRACEBACK_FRAME.match(lines[i], len(prefix))
+        ]
+        if prefix and not frames:
+            prefix = ""
+            frames = [i for i in body if _TRACEBACK_FRAME.match(lines[i])]
+            if not frames:
+                continue
+        opened.append((start, prefix, frames))
+    stops = [*(start for start, _, _ in opened[1:]), len(lines)]
+    for (start, prefix, frames), stop in zip(opened, stops):
+        bounds = [*(frames or [start]), stop]
+        spans = [range(frame + 1, after) for frame, after in zip(bounds, bounds[1:])]
+        for i in (i for span in reversed(spans) for i in span):
+            if not lines[i].startswith(prefix):
+                continue
+            end = _TRACEBACK_END.match(lines[i].removeprefix(prefix))
+            if end is not None:
+                ends[i] = end
+                break
+    return ends
+
+
+def last_exception(output: str) -> str:
+    """The line that ends the last Python traceback of *output* that has an end.
+
+    Args:
+        output: A run's output.
+
+    Returns:
+        The last exception of a chain: its class, and its message when there is
+        one, without what stands before the traceback's lines. Empty for none.
+    """
+    ends = traceback_ends(output.splitlines())
+    return ends[max(ends)].group().strip() if ends else ""
+
+
+def ivy_crashed(result: dict) -> bool:
+    """Whether Ivy died on a Python exception before it said anything of the model.
+
+    The discriminator against :func:`load_failed`, which any error diagnostic
+    satisfies, the exception's own line included. A run is a crash when its
+    output holds a Python traceback and nothing in it is Ivy's word on the
+    model: no check evaluated, no error of Ivy's or of the C++ build, and no
+    exception of Ivy's own package.
+
+    Args:
+        result: One Ivy run's dict, before formatting. ``raw_output`` is read
+            for the traceback: without it no run reads as a crash.
+
+    Returns:
+        True for a crash. False for a run that timed out, whatever it printed.
+    """
+    if result.get("timed_out") or result.get("success") is not False:
+        return False
+    raw = str(result.get("raw_output") or "")
+    if _TRACEBACK not in raw:
+        return False
+    if any(check_evaluated(entry) for entry in isolate_summary(result)):
+        return False
+    if any(d.get("source") != "python_exception" for d in error_diagnostics(result)):
+        return False
+    lines = raw.splitlines()
+    # A traceback behind a prefix, or in a group, names its exception there too.
+    raised = [end.group() for end in traceback_ends(lines).values()]
+    return not any(
+        line.startswith(_IVY_ERROR_PREFIX) or _IVY_EXCEPTION.match(line)
+        for line in [*lines, *raised]
+    )
+
+
+def crash_detail(result: dict) -> str:
+    """The exception line of a run :func:`ivy_crashed` reads as a crash.
+
+    Args:
+        result: The run's dict, before formatting.
+
+    Returns:
+        The line that ends the last traceback, so the last exception of a chain;
+        only the class for one that carries no message.
+    """
+    raw = str(result.get("raw_output") or "")
+    return last_exception(raw) or "Ivy died on a Python exception"
+
+
+def ivy_reported(result: dict, *messages: str) -> bool:
+    """Whether the run ended with one of *messages* as Ivy's own error.
+
+    Matched in full, never as a substring: another name, a name that merely
+    contains the one asked for, or a trailing word is another error.
+
+    Args:
+        result: One Ivy run's dict, before formatting.
+        *messages: The error texts, as Ivy words them, without ``error: ``.
+
+    Returns:
+        True when an error diagnostic carries one of them, or the error summary
+        or the last line of ``raw_output`` prints it.
+    """
+    for diag in error_diagnostics(result):
+        if str(diag.get("message") or "").strip() in messages:
+            return True
+    # The last non-empty line of the raw output, and no other line (controller
+    # Ruling 12). A passed initializer check, which ``action=`` still runs,
+    # makes the summary report the passed count, so this line is then the only
+    # place Ivy's message survives. A sentence followed by later output is not
+    # the run's end.
+    raw = str(result.get("raw_output") or "")
+    last = next((line for line in reversed(raw.splitlines()) if line.strip()), "")
+    printed = {f"{_IVY_ERROR_PREFIX}{message}" for message in messages}
+    return bool(
+        {str(result.get("error_summary") or "").strip(), last.strip()} & printed
+    )
+
+
+def isolate_unknown(result: dict, isolate: str | None) -> bool:
+    """Whether Ivy ended the run because the file has no isolate of that name.
+
+    Args:
+        result: One Ivy run's dict, before formatting.
+        isolate: The run's ``isolate=`` argument, if any.
+
+    Returns:
+        True when Ivy itself says so; a run given no isolate never is.
+    """
+    return bool(isolate) and ivy_reported(result, f"undefined isolate: {isolate}")
+
+
+def unknown_isolate_detail(isolate: str | None) -> str:
+    """Name what ``isolate`` takes, for a run :func:`isolate_unknown` matches."""
+    return (
+        f"Invalid 'isolate' {isolate!r}: Ivy finds no isolate of that name. Pass one "
+        "the file or its includes define, or leave it out."
+    )
 
 
 def compute_verify_outcome(
@@ -598,7 +763,7 @@ def compute_verify_outcome(
     stays INCOMPLETE ``timeout``: it never reached the end-of-run error.
 
     Args:
-        result: The dict ``run_ivy_check`` returns before formatting.
+        result: One ``ivy_check`` run's dict, before formatting.
         requested_isolate: The run's ``isolate=`` argument, if any.
         requested_action: Keyword-only. The run's bare ``action=`` name
             (``ext:`` already stripped), or None for a whole-isolate run. None
@@ -734,34 +899,11 @@ _IVY_ERROR_PREFIX = "error: "
 def _reports_unknown_action(result: dict, action: str) -> bool:
     """Whether the run ended with Ivy's unknown-action error for *action*.
 
-    Matched in full, never as a substring: another action's name, a name that
-    merely contains this one, or a trailing word is not this error. An ``ext:``
-    on the name is tolerated, since Ivy echoes the argument as it was passed.
+    An ``ext:`` on the name is tolerated, since Ivy echoes the argument as it
+    was passed.
     """
-    message = re.compile(
-        r"(?:ext:)?" + re.escape(action) + re.escape(_UNKNOWN_ACTION_TAIL)
-    )
-    for diag in error_diagnostics(result):
-        if message.fullmatch(str(diag.get("message") or "").strip()):
-            return True
-    if _printed_as_ivy_error(str(result.get("error_summary") or ""), message):
-        return True
-    # The last non-empty line of the raw output, and no other line (controller
-    # Ruling 12). A passed initializer check, which ``action=`` still runs,
-    # makes the summary report the passed count, so this line is then the only
-    # place Ivy's message survives. A sentence followed by later output is not
-    # the run's end.
-    raw = str(result.get("raw_output") or "")
-    last = next((line for line in reversed(raw.splitlines()) if line.strip()), "")
-    return _printed_as_ivy_error(last, message)
-
-
-def _printed_as_ivy_error(text: str, message: re.Pattern[str]) -> bool:
-    """Whether *text* is exactly ``error: <message>``, as ``IvyError`` prints."""
-    line = text.strip()
-    return line.startswith(_IVY_ERROR_PREFIX) and bool(
-        message.fullmatch(line[len(_IVY_ERROR_PREFIX) :])
-    )
+    message = action + _UNKNOWN_ACTION_TAIL
+    return ivy_reported(result, message, f"ext:{message}")
 
 
 def _unknown_action_outcome(
@@ -794,7 +936,7 @@ def _isolate_verify_outcome(result: dict, requested_isolate: str | None) -> dict
     """The isolate-scoped verdict :func:`compute_verify_outcome` returns.
 
     Args:
-        result: The dict ``run_ivy_check`` returns before formatting.
+        result: One ``ivy_check`` run's dict, before formatting.
         requested_isolate: The run's ``isolate=`` argument, if any.
 
     Returns:
@@ -802,6 +944,13 @@ def _isolate_verify_outcome(result: dict, requested_isolate: str | None) -> dict
     """
     if result.get("timed_out"):
         return _partial_verify(result, "timeout", requested_isolate)
+    # Both before load_failed: a crash's exception line and a refused name can
+    # each be an error diagnostic, and neither is a word on the model.
+    if ivy_crashed(result):
+        return _nothing_checked("ivy_crashed", crash_detail(result), requested_isolate)
+    if isolate_unknown(result, requested_isolate):
+        detail = unknown_isolate_detail(requested_isolate)
+        return _nothing_checked("invalid_argument", detail, requested_isolate)
     if load_failed(result):
         return _diagnostic_failure(result, requested_isolate)
     if run_aborted(result):
@@ -850,7 +999,8 @@ def _isolate_verify_outcome(result: dict, requested_isolate: str | None) -> dict
         )
     if requested_isolate and requested_isolate not in subjects:
         # A name no summary entry carries: Ivy never entered it (an `extract`
-        # prints no header, and so does a misspelt name).
+        # prints no header). A misspelt name ends the run with Ivy's own error,
+        # which `isolate_unknown` read above.
         return _validated(
             make(
                 "ivy_verify",
@@ -885,6 +1035,20 @@ def _isolate_verify_outcome(result: dict, requested_isolate: str | None) -> dict
             )
         )
     return _validated(make("ivy_verify", PASS, evidence_=ev))
+
+
+def _nothing_checked(reason: str, detail: str, requested_isolate: str | None) -> dict:
+    """ERROR for a run that ended before Ivy checked anything of the model."""
+    return _validated(
+        make(
+            "ivy_verify",
+            ERROR,
+            reason=reason,
+            detail=detail,
+            evidence_=evidence("checks"),
+            subject=requested_isolate,
+        )
+    )
 
 
 def _diagnostic_failure(result: dict, requested_isolate: str | None) -> dict:
@@ -986,10 +1150,10 @@ def compute_coverage_outcome(result: dict) -> dict:
     protocol missing from ``protocol_indexes``, and the detail turned that
     "I do not know" into "the index fresh"; ``stale_minor`` lied the same way.
     Readiness was worse -- never passed in at all, and inferred from the
-    *absence* of a ``model_not_ready`` flag, which is the inference
+    *absence* of a failure flag, which is the inference
     :func:`default_outcome` above explicitly forbids. An unestablished
-    precondition is now INCOMPLETE, whose next_action is ``retry_with_budget``
-    rather than the reindex that could not have helped.
+    precondition is now INCOMPLETE, which sends nobody to the reindex that
+    could not have helped.
 
     A model fills one analysed file at a time, so a reading taken before it
     has analysed every file in the scope counts only the files it has. Such a
@@ -1016,21 +1180,6 @@ def compute_coverage_outcome(result: dict) -> dict:
     Returns:
         A validated outcome envelope.
     """
-    if result.get("model_not_ready") or result.get("success") is False:
-        return _validated(
-            make(
-                "ivy_coverage",
-                ERROR,
-                reason="model_not_ready",
-                detail=str(
-                    result.get("error")
-                    or "the semantic model is not ready; restart the MCP server "
-                    "rather than reindexing"
-                ),
-                evidence_=evidence("requirements"),
-            )
-        )
-
     freshness = result.get("index_freshness", "unknown")
     model_state = result.get("model_state")
     # Both preconditions ride the envelope as data, not only as prose: a
@@ -1105,7 +1254,7 @@ def compute_coverage_outcome(result: dict) -> dict:
                 )
             )
 
-    if freshness in {"absent", "stale_major"}:
+    if freshness == "stale_major":
         return _validated(
             make(
                 "ivy_coverage",
@@ -1185,6 +1334,103 @@ def compute_coverage_outcome(result: dict) -> dict:
     )
 
 
+def compute_rfc_section_outcome(
+    result: dict, *, model_half_pending: bool = False
+) -> dict:
+    """Derive ivy_rfc's outcome for a section call read for an active workspace.
+
+    The RFC half -- the section's text and normative statements -- is served
+    whole on every branch, so the status speaks for the model information
+    beside it:
+
+    - No ``model_information`` because the host that reads the model half did
+      not answer in time, or its answer was lost (*model_half_pending*):
+      INCOMPLETE ``still_computing``, partial, with an RFC reply's own
+      evidence; the host may still be reading it, so it is not read again.
+    - No ``model_information`` otherwise (withheld or left out, a warning says
+      why): the RFC half alone answers, PASS with an RFC reply's own evidence.
+    - A block whose reading holds files not yet analysed: INCOMPLETE
+      ``still_computing``, partial, since its counts read the analysed files
+      only.
+    - Otherwise PASS. With a requirement covered, the evidence is coverage's
+      over the section: evaluated and discharged the covered count, skipped the
+      rest of the requirements it lists. With none covered a PASS may not claim
+      nothing evaluated, so the evidence is an RFC reply's own, and the zero is
+      read from the block's records.
+
+    Args:
+        result: The section reply before formatting.
+        model_half_pending: Whether the block is withheld because its host did
+            not answer in time or its answer was lost; the reply's warnings say
+            which.
+
+    Returns:
+        A validated outcome envelope.
+    """
+    tool = "ivy_rfc"
+    rfc_half = evidence("none", evaluated=1, discharged=1)
+    block = result.get("model_information")
+    if not isinstance(block, dict):
+        warnings = result.get("warnings") or []
+        detail = str(warnings[-1]) if warnings else ""
+        if model_half_pending:
+            return _validated(
+                make(
+                    tool,
+                    INCOMPLETE,
+                    reason="still_computing",
+                    detail=detail,
+                    evidence_=rfc_half,
+                    partial=is_partial("still_computing"),
+                )
+            )
+        return _validated(make(tool, PASS, detail=detail, evidence_=rfc_half))
+
+    records = block.get("requirements") or []
+    listed = len(records)
+    covered = sum(1 for record in records if record.get("covered"))
+    known = {"index": block.get("index_freshness"), "model": block.get("model_state")}
+    ev = evidence(
+        "requirements",
+        evaluated=covered,
+        discharged=covered,
+        skipped=max(listed - covered, 0),
+    )
+
+    analysed = block.get("analysed")
+    if isinstance(analysed, dict):
+        files, of = analysed.get("files"), analysed.get("of")
+        if isinstance(files, int) and isinstance(of, int) and files < of:
+            return _validated(
+                make(
+                    tool,
+                    INCOMPLETE,
+                    reason="still_computing",
+                    detail=f"{files} of {of} files in the reading are analysed; "
+                    "the model information reads those files only",
+                    evidence_=ev,
+                    partial=is_partial("still_computing"),
+                    freshness=known,
+                )
+            )
+
+    counted = (
+        f"{covered} of the {listed} requirements the section lists are covered, "
+        "as ivy_coverage counts them"
+    )
+    if covered == 0:
+        return _validated(
+            make(
+                tool,
+                PASS,
+                detail=f"{counted}; the evidence is the RFC section's own",
+                evidence_=rfc_half,
+                freshness=known,
+            )
+        )
+    return _validated(make(tool, PASS, detail=counted, evidence_=ev, freshness=known))
+
+
 #: Mirrors ``ivy_lsp.lsp.index_builder``'s labels. Duplicated deliberately:
 #: this module is vendored into the plugin, where ``ivy_lsp`` is not importable.
 _TIER_AST = "ast"
@@ -1213,19 +1459,21 @@ def compute_index_outcome(result: dict) -> dict:
     Args:
         result: The ``ivy_index`` *build* payload, ``{"summaries": [...]}``, as
             ``IndexBuilder.build_protocol`` and ``build_all`` produce it. The
-            ``status=True`` payloads are a different family -- they report
-            staleness, not a build -- and keep :func:`default_outcome`.
+            payloads of ``action="status"`` and ``action="stop"`` are different
+            families -- they report staleness, or which builds were ended, not a
+            build -- and keep :func:`default_outcome`.
 
     Returns:
         A validated outcome envelope.
     """
     summaries = result.get("summaries") or []
+    stopped = [s for s in summaries if s.get("status") == "stopped"]
 
     # build_protocol returns the refusal rather than raising, so it arrives
     # here unchanged. One refused protocol is enough: build_mcp_model needs
     # every protocol's cached graph, so the workspace model is affected too.
     refused = [s for s in summaries if s.get("status") == "refused_tier_downgrade"]
-    if refused:
+    if refused and not stopped:
         errors = refused[0].get("errors") or []
         return _validated(
             make(
@@ -1311,6 +1559,27 @@ def compute_index_outcome(result: dict) -> dict:
         skipped=max(available - indexed, 0),
         witness=witness,
     )
+
+    if stopped:
+        # Only an ``ok`` among the others has a new index; a skipped or a refused
+        # one keeps what it had, so each is named with its status.
+        names = ", ".join(str(s.get("protocol")) for s in stopped)
+        others = ", ".join(
+            f"{s.get('protocol')} ({s.get('status')})"
+            for s in summaries
+            if s.get("status") != "stopped"
+        )
+        return _validated(
+            make(
+                "ivy_index",
+                INCOMPLETE,
+                reason="cancelled",
+                detail=f"stopped, and no new index written: {names}"
+                + (f"; the others: {others}" if others else ""),
+                partial=is_partial("cancelled"),
+                evidence_=ev,
+            )
+        )
 
     if indexed == 0:
         if available > 0:
@@ -1408,6 +1677,9 @@ REPLY_HEADER_VALUES: tuple[tuple[str, str, str], ...] = (
     ("total_manifests", "Manifests", "int"),
     ("results", "Results", "count"),
     ("reports", "Reports", "count"),
+    ("recovered_from", "Recovered from", "str"),
+    ("completed_at", "Completed at", "str"),
+    ("recoverable", "Recoverable", "bool"),
 )
 
 #: The witness lists the header writes, as outcome lines: ``(witness key,

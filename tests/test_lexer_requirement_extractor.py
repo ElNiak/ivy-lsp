@@ -3,6 +3,7 @@
 Mirrors test_light_mode_extractor.py test cases to verify parity.
 """
 
+import ivy  # noqa: F401
 import pytest
 
 from ivy_lsp.core.analysis.lexer_requirement_extractor import (
@@ -229,14 +230,14 @@ class TestAssignmentTrackingLexer:
         source = "before foo.step {\n    sent_pkt(C, N) := true;\n}\n"
         _, writes = extract_requirements_lexer(source, FILEPATH)
         assert len(writes) == 1
-        assert writes[0][0] == "sent_pkt"
-        assert writes[0][1] == FILEPATH
+        assert writes[0].var == "sent_pkt"
+        assert writes[0].file == FILEPATH
 
     def test_dotted_lhs_assignment(self):
         source = "before foo.step {\n    conn.state := established;\n}\n"
         _, writes = extract_requirements_lexer(source, FILEPATH)
         assert len(writes) == 1
-        assert writes[0][0] == "conn.state"
+        assert writes[0].var == "conn.state"
 
     def test_mixed_reqs_and_writes(self):
         source = (
@@ -339,7 +340,7 @@ class TestMixedMonitorsAndActionsLexer:
         )
         _, writes = extract_requirements_lexer(source, FILEPATH)
         assert len(writes) == 2
-        var_names = {w[0] for w in writes}
+        var_names = {w.var for w in writes}
         assert "sent_pkt" in var_names
         assert "counter" in var_names
 
@@ -389,7 +390,7 @@ class TestFilepathPropagationLexer:
         source = "before foo.step {\n    sent_pkt(C, N) := true;\n}\n"
         custom = "/some/path/model.ivy"
         _, writes = extract_requirements_lexer(source, custom)
-        assert writes[0][1] == custom
+        assert writes[0].file == custom
 
 
 class TestLineNumberOrderingLexer:
@@ -652,7 +653,6 @@ class TestExportsImportsLexerParserParity:
 
     @pytest.mark.parametrize("case", sorted(_SCOPE_CASES))
     def test_parser_rows_match(self, case):
-        pytest.importorskip("ivy")
         from ivy_lsp.core.analysis.requirement_extractor import (
             extract_exports_imports_full,
         )

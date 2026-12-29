@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
+from urllib.parse import quote
 
 from lsprotocol import types as lsp
 
@@ -44,7 +45,9 @@ class RelatedLocation:
     def to_lsp(self) -> lsp.DiagnosticRelatedInformation:
         """Convert to an LSP DiagnosticRelatedInformation."""
         uri = (
-            f"file://{self.file}" if not self.file.startswith("file://") else self.file
+            self.file
+            if self.file.startswith("file://")
+            else f"file://{quote(self.file)}"
         )
         end = self.end_line if self.end_line is not None else self.line
         return lsp.DiagnosticRelatedInformation(
@@ -116,7 +119,7 @@ class IvyDiagnostic:
             )
         if self.character < 0:
             raise ValueError(
-                f"IvyDiagnostic.character must be >= 0 "
+                "IvyDiagnostic.character must be >= 0 "
                 + f"(got {self.character}, code={self.code!r})"
             )
         if (

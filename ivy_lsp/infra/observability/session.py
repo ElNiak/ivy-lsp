@@ -28,6 +28,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from ivy_lsp.infra.utils.private_files import make_private_folder, private_opener
+
 # --- Session identity (journal map ticket 11, landed by 19 on 2026-09-22) ---
 #
 # One process, one bare id, pinned at startup. Until 2026-09-22 every root
@@ -90,7 +92,8 @@ def claude_sessions_dir() -> Path:
     """Where Claude Code keeps one record per live process: ``<config dir>/sessions``.
 
     The config dir is ``$CLAUDE_CONFIG_DIR`` when set, else ``~/.claude``. Mirrors the
-    plugin's ``lib.hook_utils.session.claude_sessions_dir`` (hooks never import the engine).
+    plugin's ``lib.hook_utils.session.claude_sessions_dir`` (hooks never import the
+    engine).
     """
     base = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
     return (Path(base) if base else Path.home() / ".claude") / "sessions"
@@ -139,19 +142,21 @@ def _ps_start_utc(pid: int) -> tuple[str | None, str]:
 
 
 def process_start_utc(pid: int) -> str | None:
-    """``ps -o lstart=`` of ``pid`` in UTC, whitespace-normalised; None when ``ps`` cannot say.
+    """``ps -o lstart=`` of ``pid`` in UTC, spaces collapsed; None if it cannot say.
 
-    The form Claude Code records as ``procStart`` (measured on 2.1.289, Statusline Repair 61).
+    The form Claude Code records as ``procStart`` (measured on 2.1.289, Statusline
+    Repair 61).
     """
     return _ps_start_utc(pid)[0]
 
 
 def read_claude_session_record(pid: int) -> str | None:
-    """The session id Claude Code's own record ``<config dir>/sessions/<pid>.json`` gives ``pid``.
+    """The session id that Claude Code's own record gives ``pid``.
 
-    Trusted only when the record names ``pid``, carries an id, and its ``procStart`` is the
-    live process's start time, so a record left for a reused PID names nobody. Mirrors the
-    plugin's ``read_claude_session_record``; the plugin's parity test pins the two.
+    The record is ``<config dir>/sessions/<pid>.json``. Trusted only when it names
+    ``pid``, carries an id, and its ``procStart`` is the live process's start time, so
+    a record left for a reused PID names nobody. Mirrors the plugin's
+    ``read_claude_session_record``; the plugin's parity test pins the two.
 
     Returns:
         The bare id, or ``None``.
@@ -215,9 +220,8 @@ def claude_process_state(pid: int) -> str:
 def _runtime_dir() -> str:
     """The configured ``runtime_dir``, where the session-id file lives.
 
-    Read lazily, like :func:`_session_file_root`: the config loader logs, a log
-    record can reach this module, and nothing on this path may log while the
-    loader holds its non-reentrant lock.
+    Read lazily, like :func:`_session_file_root`: the config loader logs, and a log
+    record can reach this module.
     """
     from ivy_lsp.infra.config import get_config
 
@@ -250,11 +254,15 @@ def get_session_id_with_source(
     pins the two copies equal::
 
         1. the hook payload's session_id      (explicit; hooks only)
-        2. IVY_SESSION_ID                       (passed down by the launcher that spawned this process)
+        2. IVY_SESSION_ID                       (passed down by the \
+launcher that spawned this process)
         3. CLAUDE_SESSION_ID
-        4. CLAUDE_CODE_SESSION_ID               (Claude Code's own variables, this process's environment)
-        5. <Claude Code config dir>/sessions/<parent pid>.json   (Claude Code's own record of the process that spawned this one)
-        6. /tmp/ivy-session-<hash of the resolved workspace root>.id   (bootstrap hint; last fallback)
+        4. CLAUDE_CODE_SESSION_ID               (Claude Code's own \
+variables, this process's environment)
+        5. <Claude Code config dir>/sessions/<parent pid>.json   (Claude \
+Code's own record of the process that spawned this one)
+        6. /tmp/ivy-session-<hash of the resolved workspace root>.id   \
+(bootstrap hint; last fallback)
         7. unresolved                           (never the string "unknown" as an id)
 
     The directory in step 6 is the configured ``runtime_dir`` (default
@@ -366,7 +374,10 @@ def resolve_session_log_dir(
     Priority:
       1. ``$IVY_OBSERVABILITY_DIR/sessions/<session_id>/``
       2. ``$IVY_WORKSPACE_ROOT/.observability/sessions/<session_id>/``
-      3. ``<runtime_dir>/ivy-observability/sessions/<session_id>/``
+      3. ``<runtime_dir>/ivy-observability-<user id>/sessions/<session_id>/``
+
+    The user's id is in the last name because the runtime directory can be
+    shared, and one user cannot write in the folder another made there.
     """
     # Lazy import: config's loader logs, and a log record can reach this module.
     from ivy_lsp.infra.config import get_config
@@ -380,7 +391,10 @@ def resolve_session_log_dir(
         return Path(workspace) / ".observability" / "sessions" / session_id
 
     return (
-        Path(get_config().runtime_dir) / "ivy-observability" / "sessions" / session_id
+        Path(get_config().runtime_dir)
+        / f"ivy-observability-{os.getuid()}"
+        / "sessions"
+        / session_id
     )
 
 
@@ -516,7 +530,7 @@ class SessionEventLogger:
 
         events_file = self._log_dir / "events.jsonl"
         try:
-            self._log_dir.mkdir(parents=True, exist_ok=True)
+            make_private_folder(self._log_dir)
             _maybe_rotate(events_file)
             event: dict[str, Any] = {
                 "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -535,7 +549,9 @@ class SessionEventLogger:
             if payload:
                 event["payload"] = payload
 
-            with open(events_file, "a", encoding="utf-8") as handle:
+            with open(
+                events_file, "a", encoding="utf-8", opener=private_opener
+            ) as handle:
                 handle.write(json.dumps(event, default=str) + "\n")
             return events_file
         except (OSError, TypeError, ValueError) as exc:
@@ -544,9 +560,12 @@ class SessionEventLogger:
             return None
 
 
-_logger: SessionEventLogger | None = None
-_logger_key: _LoggerKey | None = None
-_logger_lock = threading.Lock()
+# The logger and the key it was built for, replaced together in one step. No lock is
+# held while a logger is built: Python can collect garbage then, and a lost asyncio
+# task logs. That waits for a log handler, whose lock can be held by a thread that
+# asks for the logger. Two threads can each build one; a logger holds no open file.
+_keyed_logger: tuple[_LoggerKey, SessionEventLogger] | None = None
+_handler_lock = threading.Lock()
 _jsonl_handler: logging.Handler | None = None
 
 
@@ -625,11 +644,9 @@ def install_session_jsonl_handler() -> None:
     never pass through this handler, so the level cannot touch them.
     """
     global _jsonl_handler
-    # Resolved before the lock: it may log, and a log record must not meet the
-    # non-reentrant lock a handler's emit would take.
     level = _observability_log_level()
     root = logging.getLogger()
-    with _logger_lock:
+    with _handler_lock:
         if _jsonl_handler is not None:
             return
         handler = SessionJsonLogHandler(level=level)
@@ -641,7 +658,7 @@ def reset_session_jsonl_handler() -> None:
     """Remove the singleton mirror handler from the root logger (for tests)."""
     global _jsonl_handler
     root = logging.getLogger()
-    with _logger_lock:
+    with _handler_lock:
         if _jsonl_handler is not None:
             root.removeHandler(_jsonl_handler)
             _jsonl_handler = None
@@ -666,23 +683,19 @@ def get_session_logger(*, session_dir: str | None = None) -> SessionEventLogger:
         workspace_root=cfg.workspace_root,
     )
 
-    global _logger, _logger_key, _warned_unresolved
-    if _logger is not None and _logger_key == key:
-        return _logger
+    global _keyed_logger, _warned_unresolved
+    keyed = _keyed_logger
+    if keyed is not None and keyed[0] == key:
+        return keyed[1]
+    logger = SessionEventLogger(
+        session_id=key.session_id,
+        enabled=key.enabled,
+        observability_dir=key.observability_dir,
+        workspace_root=key.workspace_root,
+    )
+    _keyed_logger = (key, logger)
 
-    with _logger_lock:
-        if _logger is not None and _logger_key == key:
-            return _logger
-        _logger = SessionEventLogger(
-            session_id=key.session_id,
-            enabled=key.enabled,
-            observability_dir=key.observability_dir,
-            workspace_root=key.workspace_root,
-        )
-        _logger_key = key
-        logger = _logger
-
-    # Outside the lock: the warning is itself a root log record, and the
+    # Once the logger is kept: the warning is itself a root log record, and the
     # mirror handler's emit re-enters here (finding the logger just built).
     if session_id is None and cfg.observability_enabled and not _warned_unresolved:
         _warned_unresolved = True
@@ -698,8 +711,6 @@ def get_session_logger(*, session_dir: str | None = None) -> SessionEventLogger:
 
 def reset_session_logger() -> None:
     """Reset singleton logger state (intended for tests)."""
-    global _logger, _logger_key, _warned_unresolved
-    with _logger_lock:
-        _logger = None
-        _logger_key = None
-        _warned_unresolved = False
+    global _keyed_logger, _warned_unresolved
+    _keyed_logger = None
+    _warned_unresolved = False

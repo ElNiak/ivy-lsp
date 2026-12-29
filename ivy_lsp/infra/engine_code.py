@@ -6,7 +6,7 @@ failed export, and hands it four environment variables:
 
 * ``IVY_ENGINE_MODE``: ``pinned``, ``live-optin`` or ``live-fallback``;
 * ``IVY_ENGINE_COMMIT``: the full commit id, unset in a live mode when git did
-  not answer;
+  not answer or the folder is not the top of its own work tree;
 * ``IVY_ENGINE_UNCOMMITTED``: the line count of uncommitted engine files (in
   ``pinned`` the files not running, in a live mode the files running), or
   ``unknown``;

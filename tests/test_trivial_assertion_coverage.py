@@ -13,18 +13,20 @@ Each surface is a superset in a different direction, so none reduces to another
 and all three must be pinned here.
 """
 
+import json
+
 import pytest
 
 from ivy_lsp.core.analysis.requirement_graph import RequirementGraph, RequirementNode
 from ivy_lsp.core.semantic.nodes import RfcRequirement
 from ivy_lsp.core.semantic.rfc_annotations import (
     compute_coverage,
-    exact_manifest_id,
     is_trivial_assertion,
     is_trivial_formula,
     parse_file_rfc_annotations,
 )
-from ivy_lsp.mcp.tools.traceability import _trivial_assertion_witness
+from tests.helpers.mcp_helpers import extract_text, get_mcp_app
+from tests.helpers.requirement_tiers import TIERS, requirement_rows
 
 REQ_ID = "rfc9000:4.1"
 
@@ -41,7 +43,7 @@ def _node(formula: str, line: int = 8, kind: str = "require") -> RequirementNode
         kind=kind,
         formula_text=formula,
         line=line,
-        col=0,
+        start_col=0,
         file="/test/file.ivy",
         monitor_action="act",
         mixin_kind="before",
@@ -83,6 +85,44 @@ def test_is_trivial_assertion(line, expected):
     assert is_trivial_assertion(line) is expected
 
 
+@pytest.mark.parametrize("tier", TIERS)
+@pytest.mark.parametrize(
+    "statement,expected",
+    [
+        ("require true", True),
+        ("assert true", True),
+        ("ensure true", True),
+        ("assume true", False),
+        ("require flag", False),
+        # Vacuous, but not the literal: no tier reads a predicate's meaning.
+        ("require flag = flag", False),
+    ],
+)
+def test_every_tier_flags_a_row_whose_predicate_is_the_literal_true(
+    statement, expected, tier
+):
+    source = (
+        "#lang ivy1.7\nvar flag : bool\naction act\n"
+        f"before act {{\n    {statement};\n}}\n"
+    )
+    [row] = requirement_rows(source, tier)
+    assert row.trivial is expected
+    # No tier reduces a predicate to a normal form.
+    assert row.assertion_expr is None
+
+
+@pytest.mark.parametrize("missing", ["trivial", "assertion_expr"])
+def test_a_stored_row_without_the_verdict_is_refused(missing):
+    row = _node("true")
+    row.trivial = True
+    row.assertion_expr = "true"
+    stored = row.to_dict()
+    assert RequirementNode.from_dict(stored) == row
+    del stored[missing]
+    with pytest.raises(KeyError, match=missing):
+        RequirementNode.from_dict(stored)
+
+
 def test_graph_demotes_a_requirement_whose_only_witness_is_trivial():
     graph = RequirementGraph()
     graph.add_requirement(_node("true"))
@@ -115,6 +155,8 @@ def _annotations(source, tmp_path):
 def test_parse_marks_a_trivial_assertion_on_the_code_line(tmp_path):
     anns = _annotations("#lang ivy1.7\nrequire true; # [rfc9000:4.1]\n", tmp_path)
     assert [a.trivial for a in anns] == [True]
+    # Read from the line's text, with no requirement row looked up.
+    assert [(a.verdict, a.assertion_expr) for a in anns] == [("lexical", None)]
 
 
 def test_parse_marks_a_real_assertion_as_non_trivial(tmp_path):
@@ -151,15 +193,17 @@ def test_compute_coverage_keeps_a_requirement_with_one_real_witness(tmp_path):
     assert stats.uncovered == 0
 
 
-def _mcp_surface_stats(annotations: list, requirements: list) -> dict:
-    """Replicate `ivy_coverage`'s own crediting -- the third surface.
+async def _mcp_surface(source: str, tmp_path, mode: str) -> dict:
+    """``ivy_coverage``'s own crediting of *source* -- the third surface.
+
+    *mode* is ``stats`` or ``matrix``: each does the subtraction below itself.
 
     `ivy_coverage` does not call `compute_coverage`. It credits inline
     (`mcp/tools/traceability.py`, the `exact_manifest_id` loop) and then
-    subtracts the vacuous ids `_trivial_assertion_witness` returns. That pair
-    *is* the adapter, and it is the surface whose numbers gate review verdicts
-    -- it was also the one the original "which counter is canonical" framing
-    missed entirely, so parity has to be asserted against it as written.
+    subtracts the requirements whose only exact assertions are trivial. It is
+    the surface whose numbers gate review verdicts -- it was also the one the
+    original "which counter is canonical" framing missed entirely, so parity
+    has to be asserted against the tool's own reply.
 
     The two surfaces reach `is_trivial_assertion` by different routes: this one
     through `mcp/outcome.py`'s byte-vendored copy, `compute_coverage` through
@@ -168,20 +212,22 @@ def _mcp_surface_stats(annotations: list, requirements: list) -> dict:
     and its bytes are pinned by `OUTCOME_CONTRACT_SHA256`. Nothing may collapse
     the two copies, so a test is the only thing that can keep them honest.
     """
-    req_ids = {r.id for r in requirements}
-    covered_tags: set[str] = set()
-    for ann in annotations:
-        for tag in ann.tags:
-            exact_id = exact_manifest_id(tag, req_ids)
-            if exact_id is not None:
-                covered_tags.add(exact_id)
-    _sites, vacuous_ids = _trivial_assertion_witness(annotations, req_ids)
-    covered_tags -= set(vacuous_ids)
-    return {
-        "total": len(req_ids),
-        "covered": len(covered_tags),
-        "uncovered": len(req_ids) - len(covered_tags),
-    }
+    root = tmp_path / "workspace"
+    folder = root / "protocol-testing" / "quic"
+    folder.mkdir(parents=True)
+    (folder / "model.ivy").write_text(source)
+    (folder / "rfc9000_requirements.yaml").write_text(
+        "rfc: RFC9000\n"
+        "requirements:\n"
+        f"  {REQ_ID}:\n"
+        "    text: '...'\n"
+        "    section: '4.1'\n"
+        "    level: MUST\n"
+    )
+    reply = await get_mcp_app(workspace_root=str(root)).call_tool(
+        "ivy_coverage", {"mode": mode, "protocol": "quic"}
+    )
+    return json.loads(extract_text(reply))
 
 
 @pytest.mark.parametrize(
@@ -195,7 +241,7 @@ def _mcp_surface_stats(annotations: list, requirements: list) -> dict:
         (["true", "true"], 0),
     ],
 )
-def test_all_three_coverage_surfaces_agree(formulas, expected_covered, tmp_path):
+async def test_all_three_coverage_surfaces_agree(formulas, expected_covered, tmp_path):
     """Graph, annotation and MCP must credit identically.
 
     The shared *rule* is `exact_manifest_id` plus the trivial-predicate pair;
@@ -213,7 +259,7 @@ def test_all_three_coverage_surfaces_agree(formulas, expected_covered, tmp_path)
     manifest = {REQ_ID: _rfc_requirement()}
 
     annotation_stats = compute_coverage(anns, manifest)
-    mcp_stats = _mcp_surface_stats(anns, [_rfc_requirement()])
+    mcp_stats = await _mcp_surface(source, tmp_path, "stats")
 
     graph = RequirementGraph()
     for offset, formula in enumerate(formulas):
@@ -229,3 +275,32 @@ def test_all_three_coverage_surfaces_agree(formulas, expected_covered, tmp_path)
         annotation_stats.uncovered == graph_stats["uncovered"] == mcp_stats["uncovered"]
     )
     assert graph_stats["total"] == mcp_stats["total"] == 1
+
+
+@pytest.mark.parametrize(
+    "formulas, covered, trivial_lines",
+    [
+        (["true"], False, [2]),
+        (["header_length > 0"], True, []),
+        (["true", "header_length > 0"], True, [2]),
+        (["true", "true"], False, [2, 3]),
+    ],
+)
+async def test_the_matrix_subtracts_a_trivially_witnessed_requirement(
+    formulas, covered, trivial_lines, tmp_path
+):
+    """The row keeps every tagged line; only the credit is taken away."""
+    source = "#lang ivy1.7\n" + "".join(
+        f"require {formula}; # [{REQ_ID}]\n" for formula in formulas
+    )
+    data = await _mcp_surface(source, tmp_path, "matrix")
+
+    (row,) = data["matrix"]
+    assert (row["id"], row["covered"]) == (REQ_ID, covered)
+    assert [a["line"] for a in row["assertions"]] == [
+        2 + offset for offset in range(len(formulas))
+    ]
+    assert (data["covered"], data["uncovered"]) == (int(covered), int(not covered))
+    assert data["covered_raw"] == 1
+    assert [site["line"] for site in data["trivial_assertions"]] == trivial_lines
+    assert data["vacuous_requirements"] == ([] if covered else [REQ_ID])

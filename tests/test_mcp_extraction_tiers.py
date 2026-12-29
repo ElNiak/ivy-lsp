@@ -68,7 +68,7 @@ def _mixed_tier_graph() -> RequirementGraph:
             kind="require",
             formula_text="x > 0",
             line=10,
-            col=0,
+            start_col=0,
             file="/test/a.ivy",
             monitor_action="send",
             mixin_kind="before",
@@ -81,7 +81,7 @@ def _mixed_tier_graph() -> RequirementGraph:
             kind="ensure",
             formula_text="y > 0",
             line=20,
-            col=0,
+            start_col=0,
             file="/test/a.ivy",
             monitor_action="send",
             mixin_kind="after",
@@ -94,7 +94,7 @@ def _mixed_tier_graph() -> RequirementGraph:
             kind="require",
             formula_text="z > 0",
             line=5,
-            col=0,
+            start_col=0,
             file="/test/b.ivy",
             monitor_action="recv",
             mixin_kind="before",
@@ -265,7 +265,7 @@ class TestExtractRequirementsHasNoExtractionTiers:
         mcp = _get_mcp_app(str(tmp_path), requirement_graph=_mixed_tier_graph())
         result = await mcp.call_tool(
             "ivy_extract_requirements",
-            {"rfc_text": "The sender MUST send data.", "output": "structured"},
+            {"rfc_text": "The sender MUST send data.", "mode": "structured"},
         )
         data = json.loads(_extract_text(result))
         assert "extraction_tiers" not in data
@@ -277,7 +277,7 @@ class TestExtractRequirementsHasNoExtractionTiers:
             "ivy_extract_requirements",
             {
                 "rfc_text": "The sender MUST send data.",
-                "output": "manifest",
+                "mode": "manifest",
                 "rfc_name": "RFC9999",
             },
         )

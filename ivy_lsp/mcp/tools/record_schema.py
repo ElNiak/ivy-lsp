@@ -118,7 +118,12 @@ RECORD_SCHEMA: dict[str, dict[str, tuple[str, ...]]] = {
     },
     "history_entry": {
         "required": ("kind", "at", "by", "reason"),
-        "optional": ("displaced", "superseded_by", "citations"),
+        "optional": (
+            "displaced",
+            "displaced_source_stamp",
+            "superseded_by",
+            "citations",
+        ),
     },
     "ticket": {
         "required": (

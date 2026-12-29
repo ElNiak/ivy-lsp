@@ -1,15 +1,20 @@
 """Diagnostic severity modes for Ivy LSP.
 
-Three modes control which diagnostics are reported:
+The ``diagnostic_mode`` setting names which diagnostics the Language Server shows
+its client, by severity:
 - **basic**: errors only
-- **standard** (default): errors + warnings + selected hints
-- **strict**: everything
+- **standard**: errors, warnings and information, no hint
+- **strict** (default): everything
+
+The server filters what it pushes and what it answers a pull with. The mode
+touches neither what it computes and stores nor what ``ivy_diagnostics`` answers,
+so that tool can list a problem the editor does not show.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, Set
+from typing import Dict, Iterable, List, Set
 
 from lsprotocol import types as lsp
 
@@ -28,6 +33,23 @@ class DiagnosticMode:
         """Return True if this mode includes the given severity."""
         return severity in self.included_severities
 
+    def shown(self, diagnostics: Iterable[lsp.Diagnostic]) -> List[lsp.Diagnostic]:
+        """Return the diagnostics this mode shows, in the order given.
+
+        One that names no severity is kept: a client may read it as an error.
+
+        Args:
+            diagnostics: The diagnostics to choose from; left as they are.
+
+        Returns:
+            A new list of those the mode shows.
+        """
+        return [
+            diagnostic
+            for diagnostic in diagnostics
+            if diagnostic.severity is None or self.accepts(diagnostic.severity)
+        ]
+
 
 BASIC_MODE = DiagnosticMode(
     name="basic",
@@ -37,7 +59,7 @@ BASIC_MODE = DiagnosticMode(
 
 STANDARD_MODE = DiagnosticMode(
     name="standard",
-    description="Errors, warnings, and informational hints",
+    description="Errors, warnings, and information",
     included_severities={
         lsp.DiagnosticSeverity.Error,
         lsp.DiagnosticSeverity.Warning,
@@ -64,6 +86,16 @@ MODES: Dict[str, DiagnosticMode] = {
 
 
 def get_active_mode() -> DiagnosticMode:
-    """Return the active diagnostic mode from the configured ``diagnostic_mode``."""
-    mode_name = get_config().diagnostic_mode.lower()
-    return MODES.get(mode_name, STANDARD_MODE)
+    """Return the active diagnostic mode from the configured ``diagnostic_mode``.
+
+    The configuration's loader reads a name of no mode as ``strict`` and warns
+    then, so nothing is logged here, however often a list is filtered.
+
+    Returns:
+        The mode of that name, whatever its case.
+
+    Raises:
+        KeyError: The configuration was built without its loader and names no
+            mode.
+    """
+    return MODES[get_config().diagnostic_mode.lower()]

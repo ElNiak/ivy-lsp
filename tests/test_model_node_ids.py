@@ -21,15 +21,18 @@ import pytest
 from lsprotocol import types as lsp
 from lsprotocol.types import SymbolKind
 
+from ivy_lsp.core.adapters.ast_enrichment_adapter import AstEnrichmentAdapter
+from ivy_lsp.core.adapters.null_adapter import NullCompilerAdapter
 from ivy_lsp.core.parsing.ast_to_symbols import ast_to_symbols
 from ivy_lsp.core.parsing.parser_session import IvyParserWrapper
 from ivy_lsp.core.parsing.symbol_to_model import populate_model_from_symbols
 from ivy_lsp.core.parsing.symbols import IvySymbol
+from ivy_lsp.core.semantic.analysis_pipeline import AnalysisPipeline
 from ivy_lsp.core.semantic.edges import SemanticEdgeType
 from ivy_lsp.core.semantic.model import SemanticModel
 from ivy_lsp.core.semantic.nodes import MonitorNode, SymbolNode, TypeNode
 from ivy_lsp.lsp.diagnostics.compute import compute_semantic_diagnostics
-from ivy_lsp.lsp.navigation.call_hierarchy import get_incoming_calls
+from ivy_lsp.lsp.navigation.call_hierarchy import get_incoming_calls, get_outgoing_calls
 from ivy_lsp.lsp.navigation.definition import goto_definition
 from ivy_lsp.lsp.navigation.hover import get_hover_info
 
@@ -58,6 +61,21 @@ AN_INDIVIDUAL_OF_THE_TYPES_NAME = (
     "module ep = {\n    type this\n    individual clients : t\n}\n"
     "instance clients : ep\n"
 )
+# One ``action open`` each. Where it has a body, Ivy's parser gives the declaration
+# the line of the body's first statement, not that of the keyword.
+OPENS = [
+    pytest.param("action open(x:t)\n", id="no-body"),
+    pytest.param("action open(x:t) = {\n    y := x\n}\n", id="a-body-below"),
+    pytest.param(
+        "action open(x:t) = {\n    # note\n\n    # note\n    y := x\n}\n",
+        id="comments-before-the-body",
+    ),
+    pytest.param("action open(x:t) =\n{\n    y := x\n}\n", id="a-brace-below"),
+    pytest.param(
+        "object o = {\n    action open(x:t) = {\n        y := x\n    }\n}\n",
+        id="an-objects-member",
+    ),
+]
 DOTTED = SEQ + "object foo = {\n    instance idx : seq\n}\naction a(x:foo.idx)\n"
 
 
@@ -122,7 +140,9 @@ def _live_nodes(model):
         ),
         pytest.param(
             TWO_OPENS,
-            4,
+            # The `instance net : udp` line, as Ivy places both copies (engine-landing
+            # 416; before it, the module's first `action open` line, 4).
+            9,
             [("net.open", SymbolNode), ("net.impl.open", SymbolNode)],
             id="two-actions",
         ),
@@ -167,6 +187,65 @@ def test_every_row_that_makes_a_node_keeps_it(body):
         + len(model.get_nodes_by_type(TypeNode))
         == made
     )
+
+
+def _tier2_model(body, path=FILENAME, model=None):
+    """The model with the nodes a Language Server's Tier 2 writes for *body*."""
+    model = model if model is not None else SemanticModel()
+    source = HEAD + body
+    result = IvyParserWrapper().parse(source, path)
+    assert result.success, f"Parse failed: {result.errors}"
+    AnalysisPipeline(
+        model, IvyParserWrapper(), AstEnrichmentAdapter(), NullCompilerAdapter()
+    ).run_tier2(source, path, parse_result=result, rfc_annotations=[])
+    return model
+
+
+def _open_line(body):
+    """The line of *body*'s ``action open`` below HEAD, counted from 0."""
+    [line] = [
+        i for i, text in enumerate((HEAD + body).splitlines()) if "action open" in text
+    ]
+    return line
+
+
+@pytest.mark.parametrize("body", OPENS)
+def test_tier2_and_the_converter_place_a_declaration_on_one_line(body):
+    """Both producers give a node its keyword's line, counted from 1."""
+    body += "module m = {\n    action low\n}\n"
+    module_line = (HEAD + body).splitlines().index("module m = {") + 1
+
+    def lines(model):
+        nodes = model.get_nodes_by_type(SymbolNode)
+        return {n.name: n.line for n in nodes if n.kind in ("action", "module")}
+
+    tier2 = _tier2_model(body)
+    assert lines(tier2) == lines(_model(body))
+    assert lines(tier2) == {"open": _open_line(body) + 1, "m": module_line}
+    for node in tier2.get_nodes_by_type(SymbolNode):
+        assert node.id == f"{FILENAME}:{node.line}:{node.qualified_name}:symbol"
+
+
+def test_tier2_keeps_a_node_for_each_copy_on_one_instance_line():
+    """Two copies of a module below one ``instance`` line share a line and a name."""
+    body = (
+        "module n = {\n    type v\n    action deep\n}\n"
+        "module m = {\n    instance k1 : n\n    instance k2 : n\n}\n"
+        "instance i : m\n"
+    )
+
+    def copies(model):
+        return sorted(n.id for n in _live_nodes(model) if n.name in ("v", "deep"))
+
+    line = (HEAD + body).splitlines().index("instance i : m") + 1
+    tier2 = copies(_tier2_model(body))
+    assert tier2 == copies(_model(body))
+    assert tier2 == [
+        f"{FILENAME}:{line}:i.k1.deep:symbol",
+        f"{FILENAME}:{line}:i.k1.v:type",
+        f"{FILENAME}:{line}:i.k2.deep:symbol",
+        f"{FILENAME}:{line}:i.k2.v:type",
+    ]
 
 
 def test_a_row_read_by_its_detail_takes_the_same_id():
@@ -269,13 +348,14 @@ class TestAReplacedNode:
 # -- Hover --------------------------------------------------------------------
 
 
-def _fallback_hover(body, word, line, model=None, scope=()):
+def _fallback_hover(body, word, line, model=None, scope=(), reading=_model):
     """The hover the model answers when no row of the indexer's does.
 
-    *scope* is the files besides FILENAME in its file scope.
+    *scope* is the files besides FILENAME in its file scope, and *reading* makes
+    FILENAME's nodes.
     """
     path = os.path.abspath(FILENAME)
-    model = _model(body, path, model)
+    model = reading(body, path, model)
     indexer = MagicMock()
     indexer.lookup_symbol.return_value = []
     indexer.get_scope_files_for_file.return_value = set(scope)
@@ -364,6 +444,20 @@ class TestHoverShowsTheInstancesOwnType:
         assert value.index("instance foo.idx\n") < value.index("type foo.idx.idx\n")
 
 
+@pytest.mark.parametrize("body", OPENS)
+def test_a_tier2_nodes_hover_names_the_line_an_editor_shows(body):
+    line = _open_line(body)
+    value = _fallback_hover(body, "open", line, reading=_tier2_model)
+    assert f"*Defined in: model_node_ids.ivy:{line + 1}*" in value
+
+
+def test_a_tier2_types_hover_names_the_line_an_editor_shows():
+    value = _fallback_hover(
+        "individual y : t\ntype kind = {up, down}\n", "kind", 3, reading=_tier2_model
+    )
+    assert "*Defined in: model_node_ids.ivy:4*" in value
+
+
 # -- Definition -------------------------------------------------------------
 
 
@@ -420,6 +514,21 @@ class TestDefinitionListsEachPlaceOnce:
         assert isinstance(location, lsp.Location), location
         assert location.range.start.line == 5
 
+    @pytest.mark.parametrize("reading", [_model, _tier2_model])
+    @pytest.mark.parametrize("body", OPENS)
+    def test_a_node_of_either_producer_gives_its_declarations_line(self, body, reading):
+        model = reading(body, "/ws/a.ivy")
+        location = _definition(model, "open", "call open(y)")
+        assert isinstance(location, lsp.Location), location
+        assert location.range.start.line == _open_line(body)
+
+    @pytest.mark.parametrize("reading", [_model, _tier2_model])
+    def test_a_type_of_either_producer_gives_its_declarations_line(self, reading):
+        model = reading("individual y : t\ntype kind = {up, down}\n", "/ws/a.ivy")
+        location = _definition(model, "kind", "action a(x:kind)")
+        assert isinstance(location, lsp.Location), location
+        assert location.range.start.line == 3
+
     def test_an_instance_and_its_own_type_give_one_location(self):
         path = "/ws/a.ivy"
         model = _model(INSTANCE_OF_SEQ, path)
@@ -464,7 +573,7 @@ class TestTheShadowCheckWarnsOncePerPlace:
         model.add_node(_open(f"{OTHER}:9:open:symbol", "open", OTHER, 9))
         warnings = _shadow_warnings(model)
         assert [w.message for w in warnings] == [
-            "'open' shadows a declaration in 'b.ivy' (line 10)."
+            "'open' shadows a declaration in 'b.ivy' (line 9)."
         ]
 
     def test_two_local_lines_still_draw_a_warning_each(self):
@@ -472,7 +581,7 @@ class TestTheShadowCheckWarnsOncePerPlace:
         model.add_node(_open(f"{LOCAL}:4:net.open:symbol", "net.open", LOCAL, 4))
         model.add_node(_open(f"{LOCAL}:7:y.open:symbol", "y.open", LOCAL, 7))
         model.add_node(_open(f"{OTHER}:9:open:symbol", "open", OTHER, 9))
-        assert sorted(w.line for w in _shadow_warnings(model)) == [4, 7]
+        assert sorted(w.line for w in _shadow_warnings(model)) == [3, 6]
 
     def test_a_repeated_warning_does_not_move_on_to_another_declaration(self):
         """A local node whose warning was already emitted warns against nothing else."""
@@ -484,6 +593,29 @@ class TestTheShadowCheckWarnsOncePerPlace:
         model.add_node(_open(f"{OTHER}:9:open:symbol", "open", OTHER, 9))
         model.add_node(_open(f"{OTHER}:12:z.open:symbol", "z.open", OTHER, 12))
         assert len(_shadow_warnings(model)) == 1
+
+    @pytest.mark.parametrize("local", [_model, _tier2_model])
+    @pytest.mark.parametrize("other", [_model, _tier2_model])
+    @pytest.mark.parametrize("body", OPENS)
+    def test_the_hint_marks_and_names_the_declarations_own_lines(
+        self, body, local, other
+    ):
+        """Whichever producer made the two nodes, on an ``action`` line each."""
+        line = _open_line(body)
+        model = local(body, LOCAL)
+        other("\n\n\n" + body, OTHER, model)
+        [hint] = [
+            d
+            for d in compute_semantic_diagnostics(model, LOCAL, HEAD + body)
+            if d.code == SHADOW and "'open'" in d.message
+        ]
+        # The other file's text stands three lines further down.
+        assert hint.message == (
+            f"'open' shadows a declaration in 'b.ivy' (line {line + 4})."
+        )
+        assert (hint.line, hint.end_line) == (line, line)
+        assert hint.end_character == len((HEAD + body).splitlines()[line])
+        assert [(r.file, r.line) for r in hint.related] == [(OTHER, line + 3)]
 
     def test_a_module_instances_two_actions_draw_one_warning(self):
         model = _model(TWO_OPENS, LOCAL)
@@ -519,5 +651,30 @@ def test_a_nameless_node_gives_no_call_hierarchy_item():
     )
     model.add_node(send)
     model.add_node(watch)
-    model.add_edge(watch.id, SemanticEdgeType.MONITORS, send.id)
+    model.add_edge(watch.id, SemanticEdgeType.CALLS, send.id)
     assert get_incoming_calls(_NoFiles(), "send", path, model=model) == []
+
+
+@pytest.mark.parametrize("reading", [_model, _tier2_model])
+def test_a_call_hierarchy_finds_and_places_an_action_by_its_keywords_line(reading):
+    """Of two actions of one name, the item's line picks one, and an item has it."""
+    path = "/ws/a.ivy"
+    body = "".join(
+        f"object {name} = {{\n    action open(x:t) = {{\n        y := x\n    }}\n}}\n"
+        for name in ("o", "p")
+    )
+    lines = {"call_o_open": 3, "call_p_open": 8}
+    model = reading(body, path)
+    for node in model.get_nodes_by_name("open"):
+        name = "call_" + node.qualified_name.replace(".", "_")
+        caller = _symbol(f"/ws/b.ivy:1:{name}", name=name)
+        model.add_node(caller)
+        model.add_edge(caller.id, SemanticEdgeType.CALLS, node.id)
+
+    for name, line in lines.items():
+        [call] = get_incoming_calls(
+            _NoFiles(), "open", path, model=model, start_line=line
+        )
+        assert call.from_.name == name
+        [call] = get_outgoing_calls(_NoFiles(), name, "", model=model)
+        assert call.to.range.start.line == line

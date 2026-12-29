@@ -1,4 +1,4 @@
-"""ivy_coverage's matrix lists each row's assertion sites sorted and cut, with their total.
+"""ivy_coverage's matrix lists each row's assertion sites sorted, cut, with their total.
 
 A matrix row's ``assertions`` is sorted exact before coarse, then by file, then by
 line, in every reply, and the row always carries ``assertions_total``, the uncut
@@ -18,7 +18,7 @@ from ivy_lsp.mcp.context import ToolContext
 from ivy_lsp.mcp.server import create_mcp_app
 from ivy_lsp.mcp.tools.formatters import format_tool_result
 from tests.helpers.mcp_helpers import extract_text, get_mcp_app
-from tests.test_preserved_tool_outputs import _bytes_of
+from tests.helpers.preserved_outputs import preserved_bytes
 
 pytestmark = pytest.mark.unit
 
@@ -45,11 +45,12 @@ _SORTED_62 = [
 
 _MAX_ITEMS_TEXT = (
     "Maximum number of list items to return (default 50); 0 disables every cut. "
-    "matrix: cuts the matrix rows, and each row's assertions to 4, exact first, "
-    "then by file and line (assertions_total gives the full count). gaps: cuts "
+    "matrix: cuts the matrix rows and unasserted_ids (unasserted_total gives its "
+    "full count), and each row's assertions to 4, exact first, then by file and "
+    "line (assertions_total gives the full count). gaps: cuts "
     "uncoveredRfcRequirements, unguardedStateVars and orphanRequirements. diff: "
     "cuts new_gaps and recovered. stats: cuts uncovered_ids only when compact is "
-    "True, and uncovered_ids is capped at 50 whatever max_items is."
+    "True (uncovered_ids_total gives the full count)."
 )
 
 
@@ -117,6 +118,13 @@ async def _matrix(root: Path, protocol: str, **args) -> dict:
     return await _coverage(app, protocol, mode="matrix", **args)
 
 
+async def _whole_model_matrix(root: Path, **args) -> dict:
+    """A matrix with neither path nor protocol: every requirement is a row."""
+    app = get_mcp_app(workspace_root=str(root))
+    result = await app.call_tool("ivy_coverage", {"mode": "matrix", **args})
+    return json.loads(extract_text(result))
+
+
 def _rows(data: dict) -> dict[str, dict]:
     return {row["id"]: row for row in data["matrix"]}
 
@@ -159,7 +167,9 @@ class TestTheRowsSites:
         assert rows[f"{rfc}:6.1"]["assertions_total"] == 6
         assert _sites(rows[f"{rfc}:6.2"]) == _SORTED_62
         assert rows[f"{rfc}:6.2"]["assertions_total"] == 3
-        assert len(data["matrix"]) == 3
+        # A protocol reading: 8.1, with no site in the folder, is listed by id.
+        assert len(data["matrix"]) == 2
+        assert data["unasserted_ids"] == [f"{rfc}:8.1"]
         assert "matrix_truncated" not in data
 
     async def test_a_row_with_no_site_reads_empty_with_a_zero_total(
@@ -168,11 +178,15 @@ class TestTheRowsSites:
         _workspace(tmp_path, protocol)
         rfc = _RFC[protocol]
         for max_items in (50, 0):
-            row = _rows(await _matrix(tmp_path, protocol, max_items=max_items))[
-                f"{rfc}:8.1"
-            ]
+            # The whole model keeps every row; a protocol reading lists 8.1 by id.
+            whole_model = await _whole_model_matrix(tmp_path, max_items=max_items)
+            assert whole_model["scope_reading"]["read_as"] == "whole_model", max_items
+            row = _rows(whole_model)[f"{rfc}:8.1"]
             assert row["assertions"] == [], max_items
             assert row["assertions_total"] == 0, max_items
+            scoped = await _matrix(tmp_path, protocol, max_items=max_items)
+            assert f"{rfc}:8.1" not in _rows(scoped), max_items
+            assert scoped["unasserted_ids"] == [f"{rfc}:8.1"], max_items
 
     async def test_the_preserved_copy_holds_every_site_sorted_with_its_total(
         self, tmp_path, protocol
@@ -180,7 +194,7 @@ class TestTheRowsSites:
         home = _workspace(tmp_path, protocol)
         rfc = _RFC[protocol]
         data = await _matrix(tmp_path, protocol)
-        whole = json.loads(_bytes_of(home, data["preserved_output"]))
+        whole = json.loads(preserved_bytes(home, data["preserved_output"]))
         kept = _rows(whole)[f"{rfc}:6.1"]
         assert _sites(kept) == _SORTED_61
         assert kept["assertions_total"] == 6
@@ -198,7 +212,7 @@ class TestWhatTheCutLeavesAlone:
         assert whole["total_requirements"] == 3
         assert whole["covered"] == 1
         assert whole["coarse_matches"] > 0
-        assert whole["warnings"]
+        assert whole["tag_warnings"]
         for key in (
             "total_requirements",
             "covered",
@@ -207,20 +221,23 @@ class TestWhatTheCutLeavesAlone:
             "coarse_matches",
             "vacuous_requirements",
             "trivial_assertions",
+            "tag_warnings",
             "warnings",
             "outcome",
         ):
-            assert cut[key] == whole[key], key
+            assert cut.get(key) == whole.get(key), key
 
     async def test_the_row_cut_is_unchanged(self, tmp_path, protocol):
         _workspace(tmp_path, protocol)
-        data = await _matrix(tmp_path, protocol, max_items=2)
-        assert len(data["matrix"]) == 2
+        # A protocol reading's rows are the two with a site (8.1 is listed by
+        # id); the row cut cuts those.
+        data = await _matrix(tmp_path, protocol, max_items=1)
+        assert len(data["matrix"]) == 1
         assert data["matrix_truncated"] is True
-        assert data["matrix_total"] == 3
+        assert data["matrix_total"] == 2
         # Rows not cut: the row cut's two keys stay away, as before.
         every_row = await _matrix(tmp_path, protocol)
-        assert len(every_row["matrix"]) == 3
+        assert len(every_row["matrix"]) == 2
         assert "matrix_truncated" not in every_row
         assert "matrix_total" not in every_row
 

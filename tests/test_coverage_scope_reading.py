@@ -1,4 +1,4 @@
-"""Every ``ivy_coverage`` reply names its scope reading; a test with no test scope is refused.
+"""Every ``ivy_coverage`` reply names its scope reading.
 
 ``relative_path`` is read one of three ways -- a test's test scope, a directory, or
 one file -- or, when it is omitted, as the whole model. Each mode's reply says which
@@ -10,162 +10,57 @@ not-ready answer, ``test_graph_build_status.py``). The context banner's Scope li
 read from ``scope_reading``.
 """
 
-import json
 import os
-import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 
-IVY_ROOT = Path(__file__).resolve().parent.parent
-if str(IVY_ROOT) not in sys.path:
-    sys.path.insert(0, str(IVY_ROOT))
-
-from ivy_lsp.core.analysis.requirement_graph import (  # noqa: E402
+from ivy_lsp.core.adapters.null_adapter import (
+    NullAstEnrichmentAdapter,
+    NullCompilerAdapter,
+)
+from ivy_lsp.core.analysis.requirement_graph import (
     ActionNode,
     EdgeType,
     RequirementGraph,
     RequirementNode,
     StateVarNode,
 )
-from ivy_lsp.core.analysis.test_scope import (  # noqa: E402
-    ScopedRequirementModel,
-    TestScope,
+from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel, TestScope
+from ivy_lsp.core.indexer.include_resolver import IncludeResolver
+from ivy_lsp.core.indexer.workspace_indexer import DeepIndexWindow
+from ivy_lsp.core.semantic.analysis_pipeline import AnalysisPipeline
+from ivy_lsp.core.semantic.model import SemanticModel
+from ivy_lsp.mcp import outcome as _outcome
+from tests.helpers.null_parser import NullParserAdapter
+from tests.helpers.quic_coverage import (
+    FRAME,
+    HELD,
+    QUIC,
+    STACK,
+    TYPES,
+    UNHELD,
+    app_with_graph,
+    coverage,
+    coverage_mode,
+    gaps_app,
+    graph_holding,
+    held_graph,
+    quic_test_scope,
+    reader_of,
 )
-from ivy_lsp.mcp import outcome as _outcome  # noqa: E402
-from tests.helpers.mcp_helpers import extract_text  # noqa: E402
 
-QUIC = "protocol-testing/quic"
-HELD = f"{QUIC}/quic_tests/client_tests/quic_client_test_held.ivy"
-UNHELD = f"{QUIC}/quic_tests/client_tests/quic_client_test_unheld.ivy"
-FRAME = f"{QUIC}/quic_stack/quic_frame.ivy"
-TYPES = f"{QUIC}/quic_stack/quic_types.ivy"
-STACK = f"{QUIC}/quic_stack"
 # Beneath the stack directory, outside the held test's scope; not on disk.
 OTHER = f"{QUIC}/quic_stack/quic_other.ivy"
 COVERAGE_MODES = ["matrix", "stats", "gaps", "diff"]
 
 
 @pytest.fixture
-def quic_workspace(tmp_path):
-    """A quic protocol directory: two stack files, a held test, an unheld one.
-
-    ``quic_frame.ivy`` carries ``[rfc9000:4.1]`` and the held test ``[rfc9000:8.1]``;
-    the unheld test is placed and named as a test and carries nothing.
-    """
-    root = tmp_path.resolve()
-    quic = root / QUIC
-    (quic / "quic_stack").mkdir(parents=True)
-    (quic / "quic_tests" / "client_tests").mkdir(parents=True)
-    (quic / "quic_requirements.yaml").write_text(
-        "rfc: RFC9000\n"
-        "requirements:\n"
-        "  rfc9000:4.1:\n"
-        "    text: Sender MUST open connection before sending.\n"
-        "    section: '4.1'\n"
-        "    level: MUST\n"
-        "    layer: transport\n"
-        "    testable: true\n"
-        "  rfc9000:8.1:\n"
-        "    text: Receiver SHOULD validate address.\n"
-        "    section: '8.1'\n"
-        "    level: SHOULD\n"
-        "    layer: transport\n"
-        "    testable: true\n"
-    )
-    (root / TYPES).write_text("#lang ivy1.7\n\ntype cid\n")
-    (root / FRAME).write_text(
-        "#lang ivy1.7\n"
-        "\n"
-        "include quic_types\n"
-        "\n"
-        "action send(src:cid, dst:cid)\n"
-        "\n"
-        "before send {\n"
-        "    require src ~= dst; # [rfc9000:4.1]\n"
-        "}\n"
-    )
-    (root / HELD).write_text(
-        "#lang ivy1.7\n"
-        "\n"
-        "include quic_frame\n"
-        "\n"
-        "action recv(src:cid, dst:cid)\n"
-        "\n"
-        "before recv {\n"
-        "    require src ~= dst; # [rfc9000:8.1]\n"
-        "}\n"
-        "\n"
-        "export send\n"
-    )
-    (root / UNHELD).write_text("#lang ivy1.7\n")
-    return root
-
-
-def _scope(root, test, closure, kind="entry_point"):
-    """A test scope over *closure*, every path absolute under *root*."""
-    return TestScope(
-        test_file=str(root / test),
-        include_closure=frozenset(str(root / f) for f in closure),
-        exported_actions=frozenset({"send"}),
-        imported_actions=frozenset(),
-        tester_role="client",
-        kind=kind,
-    )
-
-
-def _graph_holding(*scopes):
-    graph = ScopedRequirementModel()
-    for scope in scopes:
-        graph.register_test_scope(scope)
-    return graph
-
-
-def _held_graph(root):
-    return _graph_holding(_scope(root, HELD, [HELD, FRAME, TYPES]))
-
-
-def _returning(graph):
-    async def get_req_graph_or_none(timeout: float = 0.0):
-        return graph
-
-    return get_req_graph_or_none
-
-
-def _app_with_graph(root, graph):
-    """Run ``start_mcp`` over *root*, its tool context's graph set to *graph*.
-
-    Returns:
-        ``(app, ctx)``, so a test can hand the context another graph later.
-    """
-    from ivy_lsp.mcp import startup
-
-    seen = []
-    real = startup.create_mcp_app
-
-    def capture(ctx):
-        seen.append(ctx)
-        return real(ctx)
-
-    with patch.object(startup, "create_mcp_app", side_effect=capture):
-        app = startup.start_mcp(workspace_root=str(root), _return_app=True)
-    (ctx,) = seen
-    ctx.get_req_graph_or_none = _returning(graph)
-    return app, ctx
-
-
-async def _call(app, **args) -> dict:
-    return json.loads(extract_text(await app.call_tool("ivy_coverage", args)))
-
-
-async def _mode(app, mode, path=None) -> dict:
-    """Call *mode* at *path*; a diff first takes its stats baseline there."""
-    args = {"mode": mode} if path is None else {"mode": mode, "relative_path": path}
-    if mode == "diff":
-        await _call(app, **{**args, "mode": "stats"})
-    return await _call(app, **args)
+def quic_workspace(quic_coverage_workspace):
+    """The quic folder of ``tests/helpers/quic_coverage.py``."""
+    return quic_coverage_workspace
 
 
 def _assert_refused(data, path, cause):
@@ -174,7 +69,6 @@ def _assert_refused(data, path, cause):
     outcome = data["outcome"]
     assert outcome["status"] == _outcome.ERROR
     assert outcome["reason"] == "no_test_scope"
-    assert _outcome.next_action(outcome["status"]) == "fix_environment"
     for text in (data["message"], outcome["detail"]):
         assert path in text
         assert cause in text
@@ -188,9 +82,9 @@ def _assert_refused(data, path, cause):
 class TestTheReadingByKind:
     @pytest.mark.asyncio
     async def test_a_held_test_reads_as_its_test_scope(self, quic_workspace):
-        app, _ = _app_with_graph(quic_workspace, _held_graph(quic_workspace))
+        app, _ = app_with_graph(quic_workspace, held_graph(quic_workspace))
 
-        data = await _mode(app, "stats", HELD)
+        data = await coverage_mode(app, "stats", HELD)
 
         assert data["scope_reading"] == {
             "path": HELD,
@@ -203,9 +97,9 @@ class TestTheReadingByKind:
     async def test_a_directory_reads_as_the_discovered_files_beneath_it(
         self, quic_workspace
     ):
-        app, _ = _app_with_graph(quic_workspace, _held_graph(quic_workspace))
+        app, _ = app_with_graph(quic_workspace, held_graph(quic_workspace))
 
-        data = await _mode(app, "stats", STACK)
+        data = await coverage_mode(app, "stats", STACK)
 
         assert data["scope_reading"] == {
             "path": STACK,
@@ -216,18 +110,18 @@ class TestTheReadingByKind:
 
     @pytest.mark.asyncio
     async def test_a_stack_file_reads_as_one_file(self, quic_workspace):
-        app, _ = _app_with_graph(quic_workspace, _held_graph(quic_workspace))
+        app, _ = app_with_graph(quic_workspace, held_graph(quic_workspace))
 
-        data = await _mode(app, "stats", FRAME)
+        data = await coverage_mode(app, "stats", FRAME)
 
         assert data["scope_reading"] == {"path": FRAME, "read_as": "file", "files": 1}
         assert data["covered"] == 1
 
     @pytest.mark.asyncio
     async def test_no_path_reads_as_the_whole_model(self, quic_workspace):
-        app, _ = _app_with_graph(quic_workspace, _held_graph(quic_workspace))
+        app, _ = app_with_graph(quic_workspace, held_graph(quic_workspace))
 
-        data = await _mode(app, "stats")
+        data = await coverage_mode(app, "stats")
 
         assert data["scope_reading"] == {
             "path": None,
@@ -239,9 +133,9 @@ class TestTheReadingByKind:
     async def test_an_empty_scope_names_its_reading_and_no_scope_key(
         self, quic_workspace
     ):
-        app, _ = _app_with_graph(quic_workspace, _held_graph(quic_workspace))
+        app, _ = app_with_graph(quic_workspace, held_graph(quic_workspace))
 
-        data = await _mode(app, "stats", TYPES)
+        data = await coverage_mode(app, "stats", TYPES)
 
         assert data["empty_scope"] is True
         assert data["scope_reading"] == {"path": TYPES, "read_as": "file", "files": 1}
@@ -252,9 +146,9 @@ class TestTheReadingByMode:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("mode", ["matrix", "stats", "gaps"])
     async def test_every_mode_names_the_reading(self, quic_workspace, mode):
-        app, _ = _app_with_graph(quic_workspace, _held_graph(quic_workspace))
+        app, _ = app_with_graph(quic_workspace, held_graph(quic_workspace))
 
-        data = await _mode(app, mode, HELD)
+        data = await coverage_mode(app, mode, HELD)
 
         assert data["scope_reading"] == {
             "path": HELD,
@@ -266,9 +160,9 @@ class TestTheReadingByMode:
     async def test_diff_names_both_readings_and_no_warning_when_they_agree(
         self, quic_workspace
     ):
-        app, _ = _app_with_graph(quic_workspace, _held_graph(quic_workspace))
+        app, _ = app_with_graph(quic_workspace, held_graph(quic_workspace))
 
-        data = await _mode(app, "diff", HELD)
+        data = await coverage_mode(app, "diff", HELD)
 
         reading = {"path": HELD, "read_as": "test_scope", "files": 3}
         assert data["baseline_scope_reading"] == reading
@@ -279,15 +173,15 @@ class TestTheReadingByMode:
     async def test_diff_warns_when_the_baseline_was_read_another_way(
         self, quic_workspace
     ):
-        """A harness reads as its test scope, then as one file once the graph drops it."""
-        harness = _graph_holding(
-            _scope(quic_workspace, FRAME, [FRAME, TYPES], kind="harness")
+        """A harness reads as its test scope; once the graph drops it, as one file."""
+        harness = graph_holding(
+            quic_test_scope(quic_workspace, FRAME, [FRAME, TYPES], kind="harness")
         )
-        app, ctx = _app_with_graph(quic_workspace, harness)
-        await _call(app, mode="stats", relative_path=FRAME)
+        app, ctx = app_with_graph(quic_workspace, harness)
+        await coverage(app, mode="stats", relative_path=FRAME)
 
-        ctx.get_req_graph_or_none = _returning(RequirementGraph())
-        data = await _call(app, mode="diff", relative_path=FRAME)
+        ctx.get_req_graph_or_none = reader_of(RequirementGraph())
+        data = await coverage(app, mode="diff", relative_path=FRAME)
 
         assert data["baseline_scope_reading"] == {
             "path": FRAME,
@@ -323,7 +217,7 @@ class TestReadScope:
     @pytest.mark.asyncio
     async def test_no_path_credits_the_counted_files_items_only(self, quic_workspace):
         """Credit follows the count: an item from no counted file is never kept."""
-        _, ctx = _app_with_graph(quic_workspace, _held_graph(quic_workspace))
+        _, ctx = app_with_graph(quic_workspace, held_graph(quic_workspace))
         counted = _item(str(quic_workspace / FRAME))
         excluded = quic_workspace / QUIC / "build" / "loose.ivy"
         excluded.parent.mkdir()
@@ -339,7 +233,7 @@ class TestReadScope:
 
     @pytest.mark.asyncio
     async def test_a_directory_holds_the_files_beneath_it_only(self, quic_workspace):
-        _, ctx = _app_with_graph(quic_workspace, _held_graph(quic_workspace))
+        _, ctx = app_with_graph(quic_workspace, held_graph(quic_workspace))
 
         read = await _read(ctx, STACK)
 
@@ -349,7 +243,7 @@ class TestReadScope:
 
     @pytest.mark.asyncio
     async def test_a_held_test_holds_its_closure_only(self, quic_workspace):
-        _, ctx = _app_with_graph(quic_workspace, _held_graph(quic_workspace))
+        _, ctx = app_with_graph(quic_workspace, held_graph(quic_workspace))
 
         read = await _read(ctx, HELD)
 
@@ -360,7 +254,7 @@ class TestReadScope:
 
     @pytest.mark.asyncio
     async def test_a_stack_file_holds_itself_only(self, quic_workspace):
-        _, ctx = _app_with_graph(quic_workspace, _held_graph(quic_workspace))
+        _, ctx = app_with_graph(quic_workspace, held_graph(quic_workspace))
 
         read = await _read(ctx, FRAME)
 
@@ -371,7 +265,7 @@ class TestReadScope:
 
     @pytest.mark.asyncio
     async def test_a_placed_test_with_no_test_scope_is_refused(self, quic_workspace):
-        _, ctx = _app_with_graph(quic_workspace, _held_graph(quic_workspace))
+        _, ctx = app_with_graph(quic_workspace, held_graph(quic_workspace))
 
         read = await _read(ctx, UNHELD)
 
@@ -382,11 +276,13 @@ class TestReadScope:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("path", [None, STACK, HELD, FRAME])
     async def test_the_reading_is_the_one_stats_names(self, quic_workspace, path):
-        app, ctx = _app_with_graph(quic_workspace, _held_graph(quic_workspace))
+        app, ctx = app_with_graph(quic_workspace, held_graph(quic_workspace))
 
         read = await _read(ctx, path)
 
-        assert read.reading == (await _mode(app, "stats", path))["scope_reading"]
+        assert (
+            read.reading == (await coverage_mode(app, "stats", path))["scope_reading"]
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -416,7 +312,7 @@ def stdlib_file(tmp_path_factory):
 class TestTheWorkspaceFilesAReadingHolds:
     @pytest.mark.asyncio
     async def test_the_whole_model_holds_every_discovered_file(self, quic_workspace):
-        _, ctx = _app_with_graph(quic_workspace, _held_graph(quic_workspace))
+        _, ctx = app_with_graph(quic_workspace, held_graph(quic_workspace))
 
         read = await _read(ctx, None)
 
@@ -426,7 +322,7 @@ class TestTheWorkspaceFilesAReadingHolds:
 
     @pytest.mark.asyncio
     async def test_the_whole_model_leaves_out_the_excluded_paths(self, quic_workspace):
-        _, ctx = _app_with_graph(quic_workspace, _held_graph(quic_workspace))
+        _, ctx = app_with_graph(quic_workspace, held_graph(quic_workspace))
         ctx.get_exclude_paths = lambda: (f"{QUIC}/quic_tests",)
 
         read = await _read(ctx, None)
@@ -438,7 +334,7 @@ class TestTheWorkspaceFilesAReadingHolds:
     async def test_a_directory_holds_the_discovered_files_beneath_it(
         self, quic_workspace
     ):
-        _, ctx = _app_with_graph(quic_workspace, _held_graph(quic_workspace))
+        _, ctx = app_with_graph(quic_workspace, held_graph(quic_workspace))
 
         read = await _read(ctx, STACK)
 
@@ -450,9 +346,9 @@ class TestTheWorkspaceFilesAReadingHolds:
     async def test_a_test_scope_holds_its_closures_workspace_files_only(
         self, quic_workspace, stdlib_file
     ):
-        scope = _scope(quic_workspace, HELD, [HELD, FRAME, TYPES])
+        scope = quic_test_scope(quic_workspace, HELD, [HELD, FRAME, TYPES])
         closure = scope.include_closure | {str(stdlib_file)}
-        graph = _graph_holding(
+        graph = graph_holding(
             TestScope(
                 test_file=scope.test_file,
                 include_closure=frozenset(closure),
@@ -462,7 +358,7 @@ class TestTheWorkspaceFilesAReadingHolds:
                 kind=scope.kind,
             )
         )
-        _, ctx = _app_with_graph(quic_workspace, graph)
+        _, ctx = app_with_graph(quic_workspace, graph)
 
         read = await _read(ctx, HELD)
 
@@ -476,7 +372,7 @@ class TestTheWorkspaceFilesAReadingHolds:
 
     @pytest.mark.asyncio
     async def test_a_workspace_file_holds_itself(self, quic_workspace):
-        _, ctx = _app_with_graph(quic_workspace, _held_graph(quic_workspace))
+        _, ctx = app_with_graph(quic_workspace, held_graph(quic_workspace))
 
         read = await _read(ctx, FRAME)
 
@@ -485,7 +381,7 @@ class TestTheWorkspaceFilesAReadingHolds:
     @pytest.mark.asyncio
     async def test_a_file_that_is_no_workspace_file_is_refused(self, quic_workspace):
         """Read as one file it would credit nothing and count nothing: vacuous."""
-        _, ctx = _app_with_graph(quic_workspace, _held_graph(quic_workspace))
+        _, ctx = app_with_graph(quic_workspace, held_graph(quic_workspace))
         path = f"{QUIC}/quic_requirements.yaml"
 
         refused = await _read(ctx, path)
@@ -514,7 +410,7 @@ class TestWorkspaceMembers:
 
         link = tmp_path_factory.mktemp("links") / "quic"
         link.symlink_to(quic_workspace / QUIC, target_is_directory=True)
-        _, ctx = _app_with_graph(quic_workspace, _held_graph(quic_workspace))
+        _, ctx = app_with_graph(quic_workspace, held_graph(quic_workspace))
         through_link = str(link / "quic_stack" / "quic_frame.ivy")
         given = [
             str(quic_workspace / HELD),
@@ -568,10 +464,13 @@ def real_workspace_indexer(bgp_protocol_dir):
     root = os.path.realpath(os.path.join(bgp_protocol_dir, os.pardir, os.pardir))
     config = detect_ivy_workspace(start_dir=root)
     if config.workspace_root != root or not config.workspace_layers:
-        pytest.skip(f"no layered .ivyworkspace at {root}")
+        pytest.fail(f"no layered .ivyworkspace at {root}")
+    library = os.path.join(root, config.standard_library)
+    if not any(Path(library).glob("*.ivy")):
+        pytest.fail(f"no standard library at {library}: the models include its files")
     resolver = IncludeResolver(
         root,
-        ivy_include_path=os.path.join(root, config.standard_library),
+        ivy_include_path=library,
         exclude_paths=config.exclude_paths,
         include_paths=config.include_paths,
         workspace_layers=config.workspace_layers,
@@ -599,8 +498,8 @@ class TestTheRealWorkspaceIsCompletable:
         from ivy_lsp.mcp.context import ToolContext
 
         server = MagicMock()
-        server._indexer = indexer
-        server._initializing = False
+        server.indexer = indexer
+        server.initializing = False
         server.analysis_pipeline = None
         return ToolContext.from_lsp_server(server)
 
@@ -633,8 +532,8 @@ class TestTheRealWorkspaceIsCompletable:
 # ---------------------------------------------------------------------------
 
 # (relative path, requirement's line, state variable's line) of each file the
-# gaps graph puts nodes in; every file also declares an action on line 1, and
-# quic_types.ivy holds no requirement.
+# gaps graph puts nodes in; the graph also holds an action node on line 1 of
+# each, which declares nothing, and quic_types.ivy holds no requirement.
 _GAPS_NODES = {
     "held": (HELD, 7, 3),
     "frame": (FRAME, 8, 4),
@@ -646,14 +545,14 @@ _GAPS_NODES = {
 def _gaps_graph(root, *, state_vars=True):
     """The held test's graph, with gap items in its files and in one beside them.
 
-    Every file in ``_GAPS_NODES`` declares an action and a state variable, and
-    all but ``quic_types.ivy`` an orphan requirement. Each requirement monitors
-    an action the graph does not hold, and its ``formulaText`` is its file's
+    Every file in ``_GAPS_NODES`` holds an action node and a state variable,
+    and all but ``quic_types.ivy`` an orphan requirement. Each requirement
+    monitors an action no file declares, and its ``formulaText`` is its file's
     key. The state variable ``v_<key>`` is read by nothing, except ``v_types``,
     read only by the requirement in ``quic_other.ivy``, outside the held test's
     scope.
     """
-    graph = _held_graph(root)
+    graph = held_graph(root)
     for key, (rel, req_line, _) in _GAPS_NODES.items():
         if req_line is None:
             continue
@@ -666,7 +565,7 @@ def _gaps_graph(root, *, state_vars=True):
                     kind="require",
                     formula_text=key,
                     line=req_line,
-                    col=0,
+                    start_col=0,
                     file=path,
                     monitor_action=f"absent_{key}",
                     mixin_kind="before",
@@ -704,27 +603,6 @@ def _gaps_graph(root, *, state_vars=True):
     return graph
 
 
-def _gaps_app(root, graph):
-    """``_app_with_graph``, its handler reading *graph* as the overlay does.
-
-    ``ctx.make_viz_server_proxy`` is the server's own method and reads the
-    server's graph, not the patched ``ctx.get_req_graph_or_none``. The handler reads
-    only ``server.indexer.requirement_graph`` (and ``initializing`` when there
-    is no indexer), so a plain object stands in for the server.
-    """
-    app, ctx = _app_with_graph(root, graph)
-
-    async def make_viz_server_proxy():
-        return SimpleNamespace(
-            indexer=SimpleNamespace(requirement_graph=graph),
-            initializing=False,
-            workspace_root=str(root),
-        )
-
-    ctx.make_viz_server_proxy = make_viz_server_proxy
-    return app, ctx
-
-
 def _gap_lists(data):
     return (
         {v["name"] for v in data["unguardedStateVars"]},
@@ -742,21 +620,23 @@ def _held_totals(data):
 
 
 # Each reading's read_as, its unguarded variables, its orphans' keys, and its
-# summary's (totalActions, totalRequirements, totalStateVars).
+# summary's (totalActions, totalRequirements, totalStateVars). totalActions
+# counts the model's declarations in the files read: ``send`` in quic_frame.ivy
+# and ``recv`` in the held test; the graph's action nodes declare nothing.
 _READINGS = {
     HELD: (
         "test_scope",
         {"v_held", "v_frame", "v_types"},
         {"held", "frame"},
-        (3, 2, 3),
+        (2, 2, 3),
     ),
-    STACK: ("directory", {"v_frame", "v_other"}, {"frame", "other"}, (3, 2, 3)),
+    STACK: ("directory", {"v_frame", "v_other"}, {"frame", "other"}, (1, 2, 3)),
     FRAME: ("file", {"v_frame"}, {"frame"}, (1, 1, 1)),
     None: (
         "whole_model",
         {"v_held", "v_frame", "v_other"},
         {"held", "frame", "other"},
-        (4, 3, 4),
+        (2, 3, 4),
     ),
 }
 
@@ -768,9 +648,9 @@ class TestGapsReadsTheRepliesReading:
         self, quic_workspace, path
     ):
         read_as, unguarded, orphans, totals = _READINGS[path]
-        app, _ = _gaps_app(quic_workspace, _gaps_graph(quic_workspace))
+        app, _ = gaps_app(quic_workspace, _gaps_graph(quic_workspace))
 
-        data = await _mode(app, "gaps", path)
+        data = await coverage_mode(app, "gaps", path)
 
         assert data["scope_reading"]["read_as"] == read_as
         assert _gap_lists(data) == (unguarded, orphans)
@@ -780,11 +660,11 @@ class TestGapsReadsTheRepliesReading:
     async def test_a_test_scope_counts_only_its_own_requirements_as_guards(
         self, quic_workspace
     ):
-        app, _ = _gaps_app(quic_workspace, _gaps_graph(quic_workspace))
+        app, _ = gaps_app(quic_workspace, _gaps_graph(quic_workspace))
 
-        at_test, _ = _gap_lists(await _mode(app, "gaps", HELD))
-        in_stack, _ = _gap_lists(await _mode(app, "gaps", STACK))
-        whole, _ = _gap_lists(await _mode(app, "gaps"))
+        at_test, _ = _gap_lists(await coverage_mode(app, "gaps", HELD))
+        in_stack, _ = _gap_lists(await coverage_mode(app, "gaps", STACK))
+        whole, _ = _gap_lists(await coverage_mode(app, "gaps"))
 
         assert "v_types" in at_test
         assert "v_types" not in in_stack
@@ -796,9 +676,9 @@ class TestGapsReadsTheRepliesReading:
     async def test_no_reply_carries_scope_info_pattern_coverage_or_the_edges_note(
         self, quic_workspace, path
     ):
-        app, _ = _gaps_app(quic_workspace, _gaps_graph(quic_workspace))
+        app, _ = gaps_app(quic_workspace, _gaps_graph(quic_workspace))
 
-        data = await _mode(app, "gaps", path)
+        data = await coverage_mode(app, "gaps", path)
 
         assert "scopeInfo" not in data
         assert "patternCoverage" not in data
@@ -813,9 +693,9 @@ class TestGapsReadsTheRepliesReading:
         graph = _gaps_graph(quic_workspace)
         graph.set_active_test(str(quic_workspace / HELD))
         assert graph.get_active_scope() is not None
-        app, _ = _gaps_app(quic_workspace, graph)
+        app, _ = gaps_app(quic_workspace, graph)
 
-        data = await _mode(app, "gaps", STACK)
+        data = await coverage_mode(app, "gaps", STACK)
 
         assert _gap_lists(data) == _READINGS[STACK][1:3]
 
@@ -824,9 +704,9 @@ class TestGapsReadsTheRepliesReading:
         self, quic_workspace
     ):
         graph = _gaps_graph(quic_workspace, state_vars=False)
-        app, _ = _gaps_app(quic_workspace, graph)
+        app, _ = gaps_app(quic_workspace, graph)
 
-        data = await _mode(app, "gaps")
+        data = await coverage_mode(app, "gaps")
 
         assert data["unguardedStateVars"] == []
         (warning,) = data["warnings"]
@@ -855,10 +735,10 @@ class TestAPlacedTestWithNoTestScopeIsRefused:
     )
     async def test_each_cause_is_named(self, quic_workspace, graph, cause):
         if graph == "held":
-            graph = _held_graph(quic_workspace)
-        app, _ = _app_with_graph(quic_workspace, graph)
+            graph = held_graph(quic_workspace)
+        app, _ = app_with_graph(quic_workspace, graph)
 
-        _assert_refused(await _mode(app, "stats", UNHELD), UNHELD, cause)
+        _assert_refused(await coverage_mode(app, "stats", UNHELD), UNHELD, cause)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("mode", COVERAGE_MODES)
@@ -868,17 +748,17 @@ class TestAPlacedTestWithNoTestScopeIsRefused:
         Stats would read the test as an empty one-file scope, gaps would read keys
         off the refusal, and diff would say no baseline was cached.
         """
-        app, _ = _app_with_graph(quic_workspace, _held_graph(quic_workspace))
+        app, _ = app_with_graph(quic_workspace, held_graph(quic_workspace))
 
         _assert_refused(
-            await _mode(app, mode, UNHELD), UNHELD, "does not hold this test"
+            await coverage_mode(app, mode, UNHELD), UNHELD, "does not hold this test"
         )
 
     @pytest.mark.asyncio
     async def test_diff_refuses_before_looking_for_a_baseline(self, quic_workspace):
-        app, _ = _app_with_graph(quic_workspace, _held_graph(quic_workspace))
+        app, _ = app_with_graph(quic_workspace, held_graph(quic_workspace))
 
-        data = await _call(app, mode="diff", relative_path=UNHELD)
+        data = await coverage(app, mode="diff", relative_path=UNHELD)
 
         _assert_refused(data, UNHELD, "does not hold this test")
 
@@ -890,9 +770,9 @@ class TestAPlacedTestWithNoTestScopeIsRefused:
 
         That graph has no ``get_test_scope``; nothing raises.
         """
-        app, _ = _app_with_graph(quic_workspace, RequirementGraph())
+        app, _ = app_with_graph(quic_workspace, RequirementGraph())
 
-        data = await _mode(app, "stats", FRAME)
+        data = await coverage_mode(app, "stats", FRAME)
 
         assert data["scope_reading"] == {"path": FRAME, "read_as": "file", "files": 1}
         assert data["covered"] == 1
@@ -908,7 +788,8 @@ class TestThePlacementReadIsTheScopeManagers:
         "rel",
         [
             "protocol-testing/quic/quic_tests/server_tests/quic_server_test_new.ivy",
-            "protocol-testing/apt/apt_protocols/quic/quic_tests/client_tests/x_test.ivy",
+            "protocol-testing/apt/apt_protocols/quic/quic_tests/client_tests/"
+            "x_test.ivy",
             "protocol-testing/quic/quic_stack/frame.ivy",
             "protocol-testing/quic/quic_stack/x_test.ivy",
             "scratch_tests/probe_test.ivy",
@@ -939,9 +820,12 @@ class TestThePlacementReadIsTheScopeManagers:
 class TestTheBannersScopeLine:
     @staticmethod
     def _banner(data):
-        from ivy_lsp.mcp.tools.formatters.primitives import _format_context_banner
+        """The one banner line of the rendered reply's header."""
+        from ivy_lsp.mcp.tools.formatters import format_tool_result
 
-        return _format_context_banner(data)
+        header = format_tool_result("ivy_coverage", data).split("\n\n", 1)[0]
+        (banner,) = [li for li in header.splitlines() if li.startswith("> ")]
+        return banner
 
     def test_a_test_scope_reading_is_named_with_its_file_count(self):
         banner = self._banner(
@@ -990,16 +874,6 @@ class TestTheBannersScopeLine:
 # A reply reads only the files the semantic model has analysed
 # ---------------------------------------------------------------------------
 
-from ivy_lsp.core.adapters.null_adapter import (  # noqa: E402
-    NullAstEnrichmentAdapter,
-    NullCompilerAdapter,
-)
-from ivy_lsp.core.indexer.include_resolver import IncludeResolver  # noqa: E402
-from ivy_lsp.core.indexer.workspace_indexer import DeepIndexWindow  # noqa: E402
-from ivy_lsp.core.semantic.analysis_pipeline import AnalysisPipeline  # noqa: E402
-from ivy_lsp.core.semantic.model import SemanticModel  # noqa: E402
-from tests.helpers.null_parser import NullParserAdapter  # noqa: E402
-
 #: The deep index's run once it has finished, as the indexer reports it.
 _DEEP_INDEX_FINISHED = DeepIndexWindow(
     run=1,
@@ -1038,7 +912,7 @@ def _analysing_advice(k, total, n, m):
 def _empty_model(server):
     """Give *server* an empty semantic model and a pipeline that fills it."""
     model = SemanticModel()
-    server._semantic_model = model
+    server.semantic_model = model
     server.analysis_pipeline = AnalysisPipeline(
         model=model,
         parser_adapter=NullParserAdapter(),
@@ -1067,14 +941,14 @@ def _sidecar_context(root, graph):
     from ivy_lsp.mcp.context import ToolContext
 
     server = MagicMock()
-    server._indexer = SimpleNamespace(
+    server.indexer = SimpleNamespace(
         resolver=IncludeResolver(str(root)),
-        _workspace_root=str(root),
+        workspace_root=str(root),
         requirement_graph=graph,
         deep_index_window=lambda: _DEEP_INDEX_FINISHED,
     )
-    server._initializing = False
-    server._workspace_context = None
+    server.initializing = False
+    server.workspace_context = None
     _empty_model(server)
     return ToolContext.from_lsp_server(server), server
 
@@ -1109,11 +983,11 @@ def _assert_in_the_window(data, n, m, advice):
     )
     assert data["analysed"] == {"files": n, "of": m}
     assert data["warnings"].count(advice) == 1
-    # The one warning that may name ivy_index is the judged-coverage reader's,
+    # The one warning that may name ivy_index is the read-back reader's,
     # which reads its own index; no warning of this reading names it.
     naming_ivy_index = [w for w in data["warnings"] if "ivy_index" in w]
     assert all(
-        w.startswith("Judged coverage was not computed:") for w in naming_ivy_index
+        w.startswith("Read-backs were not consulted:") for w in naming_ivy_index
     ), naming_ivy_index
 
 
@@ -1134,9 +1008,9 @@ class TestTheSidecarCountsTheAnalysedFilesOnly:
     async def test_with_no_file_analysed_stats_credits_nothing_and_is_incomplete(
         self, quic_workspace
     ):
-        app, _ = _sidecar_app(quic_workspace, _held_graph(quic_workspace))
+        app, _ = _sidecar_app(quic_workspace, held_graph(quic_workspace))
 
-        data = await _call(app, mode="stats")
+        data = await coverage(app, mode="stats")
 
         assert data["covered"] == 0
         _assert_in_the_window(data, 0, 4, _idle_advice(0, 4))
@@ -1146,10 +1020,10 @@ class TestTheSidecarCountsTheAnalysedFilesOnly:
     async def test_with_one_file_analysed_only_its_tags_are_credited(
         self, quic_workspace
     ):
-        app, server = _sidecar_app(quic_workspace, _held_graph(quic_workspace))
+        app, server = _sidecar_app(quic_workspace, held_graph(quic_workspace))
         _analyse(server, quic_workspace, FRAME)
 
-        data = await _call(app, mode="stats")
+        data = await coverage(app, mode="stats")
 
         assert (data["covered"], data["uncovered_ids"]) == (1, ["rfc9000:8.1"])
         assert data["outcome"]["status"] != _outcome.PASS
@@ -1159,12 +1033,12 @@ class TestTheSidecarCountsTheAnalysedFilesOnly:
     async def test_with_every_file_analysed_the_reply_is_the_whole_models(
         self, quic_workspace
     ):
-        app, server = _sidecar_app(quic_workspace, _held_graph(quic_workspace))
+        app, server = _sidecar_app(quic_workspace, held_graph(quic_workspace))
         _analyse(server, quic_workspace, *WORKSPACE)
-        whole, _ = _app_with_graph(quic_workspace, _held_graph(quic_workspace))
+        whole, _ = app_with_graph(quic_workspace, held_graph(quic_workspace))
 
-        data = await _call(app, mode="stats")
-        built_whole = await _call(whole, mode="stats")
+        data = await coverage(app, mode="stats")
+        built_whole = await coverage(whole, mode="stats")
 
         assert data["covered"] == built_whole["covered"] == 2
         assert data["outcome"] == built_whole["outcome"]
@@ -1179,10 +1053,10 @@ class TestTheSidecarCountsTheAnalysedFilesOnly:
     async def test_matrix_credits_the_analysed_files_tags(
         self, quic_workspace, rels, covered
     ):
-        app, server = _sidecar_app(quic_workspace, _held_graph(quic_workspace))
+        app, server = _sidecar_app(quic_workspace, held_graph(quic_workspace))
         _analyse(server, quic_workspace, *rels)
 
-        data = await _call(app, mode="matrix", max_items=0)
+        data = await coverage(app, mode="matrix", max_items=0)
 
         assert data["covered"] == covered
         if len(rels) < len(WORKSPACE):
@@ -1196,8 +1070,8 @@ class TestTheSidecarCountsTheAnalysedFilesOnly:
         self, quic_workspace, stdlib_file
     ):
         """A standard-library file no pass analyses never holds a reading open."""
-        scope = _scope(quic_workspace, HELD, [HELD, FRAME, TYPES])
-        graph = _graph_holding(
+        scope = quic_test_scope(quic_workspace, HELD, [HELD, FRAME, TYPES])
+        graph = graph_holding(
             TestScope(
                 test_file=scope.test_file,
                 include_closure=scope.include_closure | {str(stdlib_file)},
@@ -1210,9 +1084,9 @@ class TestTheSidecarCountsTheAnalysedFilesOnly:
         app, server = _sidecar_app(quic_workspace, graph)
         _analyse(server, quic_workspace, HELD, FRAME)
 
-        before = await _call(app, mode="stats", relative_path=HELD)
+        before = await coverage(app, mode="stats", relative_path=HELD)
         _analyse(server, quic_workspace, TYPES)
-        after = await _call(app, mode="stats", relative_path=HELD)
+        after = await coverage(app, mode="stats", relative_path=HELD)
 
         _assert_in_the_window(before, 2, 3, _idle_advice(2, 3))
         assert after["scope_reading"]["files"] == 4
@@ -1225,13 +1099,13 @@ class TestABaselineIsNeverTakenInTheWindow:
     async def test_a_diff_in_the_window_compares_nothing(self, quic_workspace):
         from ivy_lsp.mcp.tools.formatters import format_tool_result
 
-        app, server = _sidecar_app(quic_workspace, _held_graph(quic_workspace))
+        app, server = _sidecar_app(quic_workspace, held_graph(quic_workspace))
         _analyse(server, quic_workspace, *WORKSPACE)
-        await _call(app, mode="stats")
+        await coverage(app, mode="stats")
         _empty_model(server)
         _analyse(server, quic_workspace, FRAME)
 
-        diff = await _call(app, mode="diff", max_items=0)
+        diff = await coverage(app, mode="diff", max_items=0)
 
         assert (diff["new_gaps"], diff["recovered"]) == ([], [])
         assert diff["summary"] == (
@@ -1246,7 +1120,9 @@ class TestABaselineIsNeverTakenInTheWindow:
         _assert_in_the_window(diff, 1, 4, _idle_advice(1, 4))
         text = format_tool_result("ivy_coverage", diff)
         assert "## Coverage Diff: not compared" in text
-        assert "**Analysed files**: 1 of 4" in text
+        # The advice warning states the count once.
+        assert "Analysed files" not in text
+        assert text.count("1 of 4 files in this scope") == 1
         assert "**Current**: 50.0%" in text
         assert "Baseline" not in text and "Delta" not in text
 
@@ -1254,16 +1130,16 @@ class TestABaselineIsNeverTakenInTheWindow:
     async def test_a_stats_in_the_window_leaves_the_complete_baseline(
         self, quic_workspace
     ):
-        app, server = _sidecar_app(quic_workspace, _held_graph(quic_workspace))
+        app, server = _sidecar_app(quic_workspace, held_graph(quic_workspace))
         _analyse(server, quic_workspace, *WORKSPACE)
-        first = await _call(app, mode="stats")
+        first = await coverage(app, mode="stats")
         _empty_model(server)
         _analyse(server, quic_workspace, FRAME)
-        windowed = await _call(app, mode="stats")
+        windowed = await coverage(app, mode="stats")
         _empty_model(server)
         _analyse(server, quic_workspace, *WORKSPACE)
 
-        diff = await _call(app, mode="diff", max_items=0)
+        diff = await coverage(app, mode="diff", max_items=0)
 
         assert (first["covered"], windowed["covered"]) == (2, 1)
         assert windowed["analysed"] == {"files": 1, "of": 4}
@@ -1285,12 +1161,12 @@ class TestTheAdviceNamesWhatTheServerIsDoing:
         ids=["indexing", "analysing", "idle"],
     )
     async def test_one_advice_per_phase(self, quic_workspace, phase, bulk_pass, advice):
-        app, ctx = _app_with_graph(quic_workspace, _held_graph(quic_workspace))
+        app, ctx = app_with_graph(quic_workspace, held_graph(quic_workspace))
         ctx.read_analysis_record = _stub_record(
             {str(quic_workspace / FRAME)}, phase, bulk_pass
         )
 
-        data = await _call(app, mode="stats")
+        data = await coverage(app, mode="stats")
 
         _assert_in_the_window(data, 1, 4, advice)
         every_advice = {
@@ -1357,9 +1233,9 @@ def _record_naming_why(root, analysed, phase="idle", bulk_pass=None, **why):
 
 
 async def _stats_naming_why(root, analysed, **why) -> dict:
-    app, ctx = _app_with_graph(root, _held_graph(root))
+    app, ctx = app_with_graph(root, held_graph(root))
     ctx.read_analysis_record = _record_naming_why(root, analysed, **why)
-    return await _call(app, mode="stats")
+    return await coverage(app, mode="stats")
 
 
 class TestTheAdviceNamesWhyNoPassReachesAFile:
@@ -1491,9 +1367,9 @@ def _sidecar_in_a_workspace(root, covered, group="quic"):
     """
     from ivy_lsp.mcp.server import create_mcp_app
 
-    ctx, server = _sidecar_context(root, _held_graph(root))
-    server._indexer.covered_files = lambda: [str(root / rel) for rel in covered]
-    server._workspace_context = SimpleNamespace(
+    ctx, server = _sidecar_context(root, held_graph(root))
+    server.indexer.covered_files = lambda: [str(root / rel) for rel in covered]
+    server.workspace_context = SimpleNamespace(
         active_workspace=SimpleNamespace(active_group=group)
     )
     ctx.discovery_filtered_to_active = lambda: True
@@ -1508,7 +1384,7 @@ class TestTheSidecarNamesWhyNoPassReachesAFile:
         app, server = _sidecar_in_a_workspace(quic_workspace, [FRAME, HELD])
         _analyse(server, quic_workspace, FRAME)
 
-        data = await _call(app, mode="stats")
+        data = await coverage(app, mode="stats")
 
         _assert_in_the_window(data, 1, 4, f"{_idle_advice(1, 4)} {_outside_clause(2)}")
 
@@ -1516,28 +1392,28 @@ class TestTheSidecarNamesWhyNoPassReachesAFile:
     async def test_while_the_deep_index_runs_no_file_is_called_outside(
         self, quic_workspace
     ):
-        """The test scopes are not built again yet, so the indexing lead stands alone."""
+        """The test scopes are not built again yet: the indexing lead stands alone."""
         from dataclasses import replace
 
         app, server = _sidecar_in_a_workspace(quic_workspace, [FRAME, HELD])
-        server._indexer.deep_index_window = lambda: replace(
+        server.indexer.deep_index_window = lambda: replace(
             _DEEP_INDEX_FINISHED, open=True, reread=0
         )
         _analyse(server, quic_workspace, FRAME)
 
-        data = await _call(app, mode="stats")
+        data = await coverage(app, mode="stats")
 
         _assert_in_the_window(data, 1, 4, _indexing_advice(1, 4))
 
     @pytest.mark.asyncio
     async def test_a_file_a_real_bulk_pass_failed_is_named(self, quic_workspace):
-        app, server = _sidecar_app(quic_workspace, _held_graph(quic_workspace))
+        app, server = _sidecar_app(quic_workspace, held_graph(quic_workspace))
         (quic_workspace / UNHELD).write_bytes(b"\xff\xfe\x00bad")
 
         server.analysis_pipeline.run_bulk_t1_t2(
             [str(quic_workspace / rel) for rel in WORKSPACE]
         )
-        data = await _call(app, mode="stats")
+        data = await coverage(app, mode="stats")
 
         clause = _failed_clause(1, f"unreadable: {UNHELD}")
         _assert_in_the_window(data, 3, 4, f"{_count_lead(3, 4)} {clause}")
@@ -1546,15 +1422,25 @@ class TestTheSidecarNamesWhyNoPassReachesAFile:
 class TestGapsInTheWindow:
     @pytest.mark.asyncio
     async def test_gaps_keeps_its_lists_and_answers_stats_outcome(self, quic_workspace):
-        app, ctx = _gaps_app(quic_workspace, _gaps_graph(quic_workspace))
-        complete = await _call(app, mode="gaps", relative_path=HELD)
+        """Every list but the orphans', which a partial model cannot judge."""
+        from ivy_lsp.mcp.context import BuildGenerations
+
+        app, ctx = gaps_app(quic_workspace, _gaps_graph(quic_workspace))
+        complete = await coverage(app, mode="gaps", relative_path=HELD)
         ctx.read_analysis_record = _stub_record({str(quic_workspace / HELD)})
+        # A Language Server's model moves as its analysis does, and its
+        # version dates a kept answer; the stub moves
+        # the record alone, so the generations move with it here.
+        ctx.build_generations = lambda: BuildGenerations(counters=("partly analysed",))
 
-        data = await _call(app, mode="gaps", relative_path=HELD)
-        stats = await _call(app, mode="stats", relative_path=HELD)
+        data = await coverage(app, mode="gaps", relative_path=HELD)
+        stats = await coverage(app, mode="stats", relative_path=HELD)
 
-        assert _gap_lists(data) == _gap_lists(complete)
+        assert data["unguardedStateVars"] == complete["unguardedStateVars"]
         assert data["uncoveredRfcRequirements"] == complete["uncoveredRfcRequirements"]
+        assert "orphanRequirements" in complete
+        assert "orphanRequirements" not in data
+        assert any("Orphan requirements were not judged" in w for w in data["warnings"])
         assert data["outcome"] == stats["outcome"]
         _assert_in_the_window(data, 1, 3, _idle_advice(1, 3))
 
@@ -1562,9 +1448,9 @@ class TestGapsInTheWindow:
     async def test_out_of_the_window_gaps_answers_no_outcome_of_its_own(
         self, quic_workspace
     ):
-        app, _ = _gaps_app(quic_workspace, _gaps_graph(quic_workspace))
+        app, _ = gaps_app(quic_workspace, _gaps_graph(quic_workspace))
 
-        data = await _call(app, mode="gaps", relative_path=HELD)
+        data = await coverage(app, mode="gaps", relative_path=HELD)
 
         assert data["analysed"] == {"files": 3, "of": 3}
         # The handler's reply carries none; safe_tool stamps its default later.
@@ -1587,7 +1473,7 @@ class TestTheRecordIsReadBeforeTheTags:
     ):
         from ivy_lsp.mcp.server import create_mcp_app
 
-        ctx, server = _sidecar_context(quic_workspace, _held_graph(quic_workspace))
+        ctx, server = _sidecar_context(quic_workspace, held_graph(quic_workspace))
         _analyse(server, quic_workspace, TYPES, HELD, UNHELD)
         read_record = ctx.read_analysis_record
 
@@ -1597,7 +1483,7 @@ class TestTheRecordIsReadBeforeTheTags:
 
         ctx.read_analysis_record = the_last_file_finishes_now
 
-        data = await _call(create_mcp_app(ctx), mode=mode, max_items=0)
+        data = await coverage(create_mcp_app(ctx), mode=mode, max_items=0)
 
         assert data["analysed"] == {"files": 4, "of": 4}
         assert data["covered"] == 2
@@ -1608,10 +1494,10 @@ class TestEdgesOfTheWindow:
     async def test_a_diff_in_the_window_with_no_baseline_compares_nothing(
         self, quic_workspace
     ):
-        app, server = _sidecar_app(quic_workspace, _held_graph(quic_workspace))
+        app, server = _sidecar_app(quic_workspace, held_graph(quic_workspace))
         _analyse(server, quic_workspace, FRAME)
 
-        diff = await _call(app, mode="diff", max_items=0)
+        diff = await coverage(app, mode="diff", max_items=0)
 
         assert diff.get("success", True), diff
         assert (diff["new_gaps"], diff["recovered"]) == ([], [])
@@ -1622,9 +1508,9 @@ class TestEdgesOfTheWindow:
     async def test_a_scope_holding_no_workspace_file_is_complete(self, quic_workspace):
         """A directory holding no workspace file leaves nothing to analyse."""
         (quic_workspace / QUIC / "quic_docs").mkdir()
-        app, _ = _sidecar_app(quic_workspace, _held_graph(quic_workspace))
+        app, _ = _sidecar_app(quic_workspace, held_graph(quic_workspace))
 
-        data = await _call(app, mode="stats", relative_path=f"{QUIC}/quic_docs")
+        data = await coverage(app, mode="stats", relative_path=f"{QUIC}/quic_docs")
 
         assert data["scope_reading"]["read_as"] == "directory"
         assert data["empty_scope"] is True
@@ -1642,9 +1528,9 @@ class TestAPathThatNamesNoWorkspaceFile:
     async def test_a_path_naming_no_file_is_refused_naming_each_place(
         self, quic_workspace, mode
     ):
-        app, _ = _app_with_graph(quic_workspace, _held_graph(quic_workspace))
+        app, _ = app_with_graph(quic_workspace, held_graph(quic_workspace))
 
-        data = await _mode(app, mode, OTHER)
+        data = await coverage_mode(app, mode, OTHER)
 
         outcome = data["outcome"]
         assert (outcome["status"], outcome["reason"]) == (
@@ -1659,19 +1545,19 @@ class TestAPathThatNamesNoWorkspaceFile:
     async def test_a_listed_file_deleted_since_is_refused_the_same_way(
         self, quic_workspace
     ):
-        app, _ = _sidecar_app(quic_workspace, _held_graph(quic_workspace))
-        assert (await _call(app, mode="stats", relative_path=FRAME))["scope_reading"]
+        app, _ = _sidecar_app(quic_workspace, held_graph(quic_workspace))
+        assert (await coverage(app, mode="stats", relative_path=FRAME))["scope_reading"]
         (quic_workspace / FRAME).unlink()
 
-        data = await _call(app, mode="stats", relative_path=FRAME)
+        data = await coverage(app, mode="stats", relative_path=FRAME)
 
         assert data["outcome"]["reason"] == "file_not_found"
 
     @pytest.mark.asyncio
     async def test_a_non_ivy_file_is_refused_on_the_sidecar_too(self, quic_workspace):
-        app, _ = _sidecar_app(quic_workspace, _held_graph(quic_workspace))
+        app, _ = _sidecar_app(quic_workspace, held_graph(quic_workspace))
 
-        data = await _call(
+        data = await coverage(
             app, mode="stats", relative_path=f"{QUIC}/quic_requirements.yaml"
         )
 
@@ -1694,15 +1580,15 @@ class TestTheStdioProcessAfterAnAdd:
         is counted and taken as analysed, and its tags are not in the model, so
         the reading credits none of them.
         """
-        app, ctx = _app_with_graph(quic_workspace, _held_graph(quic_workspace))
-        before = await _call(app, mode="stats")
+        app, ctx = app_with_graph(quic_workspace, held_graph(quic_workspace))
+        before = await coverage(app, mode="stats")
         new = quic_workspace / QUIC / "quic_stack" / "quic_late.ivy"
         new.write_text(
             "#lang ivy1.7\n\naction late(x:cid)\n\nbefore late {\n"
             "    require x ~= x; # [rfc9000:8.1]\n}\n"
         )
 
-        after = await _call(app, mode="stats")
+        after = await coverage(app, mode="stats")
 
         of = before["analysed"]["of"]
         assert after["analysed"] == {"files": of + 1, "of": of + 1}
@@ -1712,12 +1598,12 @@ class TestTheStdioProcessAfterAnAdd:
 
 
 # ---------------------------------------------------------------------------
-# Judged coverage where no stored index is read
+# Read-backs where no stored index is there or loaded
 # ---------------------------------------------------------------------------
 
 _NOT_CONSULTED = (
-    " Tag coverage above is unaffected; 'judged' reads 0 because no read-back "
-    "index was consulted, not because nothing is judged."
+    " Tag coverage is unaffected; every covered requirement reads as unconfirmed "
+    "for this reason alone."
 )
 
 
@@ -1735,14 +1621,14 @@ def _sidecar_app_before_the_handshake(root, graph):
     from ivy_lsp.mcp.server import create_mcp_app
 
     server = MagicMock()
-    server._indexer = None
-    server._initializing = False
-    server._workspace_context = None
+    server.indexer = None
+    server.initializing = False
+    server.workspace_context = None
     _empty_model(server)
     ctx = ToolContext.from_lsp_server(server)
-    server._indexer = SimpleNamespace(
+    server.indexer = SimpleNamespace(
         resolver=IncludeResolver(str(root)),
-        _workspace_root=str(root),
+        workspace_root=str(root),
         requirement_graph=graph,
         deep_index_window=lambda: _DEEP_INDEX_FINISHED,
     )
@@ -1752,35 +1638,37 @@ def _sidecar_app_before_the_handshake(root, graph):
     return create_mcp_app(ctx), server
 
 
-class TestJudgedCoverageWhereNoStoredIndexIsRead:
-    """The judged warning says why no read-back index was consulted, and advises nothing."""
+class TestReadbacksWhereNoStoredIndexIsRead:
+    """The warning says why no read-back index was consulted, and what helps."""
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("protocol", [None, "quic"], ids=["inferred", "named"])
-    async def test_a_sidecar_says_its_tools_do_not_read_the_stored_indexes(
-        self, quic_workspace, protocol
+    @pytest.mark.parametrize(
+        "protocol, why",
+        [
+            (None, "No protocol resolved; pass protocol= explicitly."),
+            ("quic", "No stored index for protocol 'quic'; run ivy_index first."),
+        ],
+        ids=["none", "named"],
+    )
+    async def test_a_sidecar_names_the_missing_protocol_or_the_missing_index(
+        self, quic_workspace, protocol, why
     ):
         app, server = _sidecar_app_before_the_handshake(
-            quic_workspace, _held_graph(quic_workspace)
+            quic_workspace, held_graph(quic_workspace)
         )
         _analyse(server, quic_workspace, *WORKSPACE)
-        whole, _ = _app_with_graph(quic_workspace, _held_graph(quic_workspace))
+        whole, _ = app_with_graph(quic_workspace, held_graph(quic_workspace))
         args = {"mode": "stats"}
         if protocol is not None:
             args["protocol"] = protocol
 
-        data = await _call(app, **args)
-        built_whole = await _call(whole, **args)
+        data = await coverage(app, **args)
+        built_whole = await coverage(whole, **args)
 
-        warning = (
-            "Judged coverage was not computed: This Language Server's tools do not "
-            "read its stored indexes, so no read-back index can be consulted on "
-            "this route." + _NOT_CONSULTED
-        )
+        warning = f"Read-backs were not consulted: {why}{_NOT_CONSULTED}"
         assert data["warnings"].count(warning) == 1, data["warnings"]
-        assert (data["covered"], data["judged"], data["unjudged"]) == (2, 0, 2)
-        assert not any("ivy_index" in w for w in data["warnings"]), data["warnings"]
-        # Judged coverage sits beside the tag figures: the outcome is theirs.
+        assert (data["covered"], data["confirmed"], data["unconfirmed"]) == (2, 0, 2)
+        # The answers sit beside the tag figures: the outcome is theirs.
         assert data["outcome"] == built_whole["outcome"]
         _assert_complete(data, 4)
 
@@ -1791,18 +1679,18 @@ class TestJudgedCoverageWhereNoStoredIndexIsRead:
         from ivy_lsp.core.workspace.context import WorkspaceContext
 
         with patch.object(WorkspaceContext, "load", side_effect=RuntimeError("boom")):
-            app, _ = _app_with_graph(quic_workspace, _held_graph(quic_workspace))
+            app, _ = app_with_graph(quic_workspace, held_graph(quic_workspace))
 
-        data = await _call(app, mode="stats")
+        data = await coverage(app, mode="stats")
 
         warning = (
-            "Judged coverage was not computed: This server's stored-index load "
+            "Read-backs were not consulted: This server's stored-index load "
             "failed (RuntimeError: boom), so no read-back index can be consulted. "
             "Restart the MCP server to load the stored indexes again." + _NOT_CONSULTED
         )
         assert data["warnings"].count(warning) == 1, data["warnings"]
         assert not any("ivy_index" in w for w in data["warnings"]), data["warnings"]
-        assert (data["judged"], data["unjudged"]) == (0, data["covered"])
+        assert (data["confirmed"], data["unconfirmed"]) == (0, data["covered"])
 
 
 # ---------------------------------------------------------------------------
@@ -1867,9 +1755,9 @@ class TestAProtocolWithNoPathReadsItsFolder:
 
     @pytest.mark.asyncio
     async def test_stats_reads_the_protocols_folder_only(self, two_protocols):
-        app, _ = _app_with_graph(two_protocols, _held_graph(two_protocols))
+        app, _ = app_with_graph(two_protocols, held_graph(two_protocols))
 
-        data = await _call(app, mode="stats", protocol="quic")
+        data = await coverage(app, mode="stats", protocol="quic")
 
         assert data["scope_reading"] == QUIC_READING
         assert (data["total"], data["covered"]) == (2, 2)
@@ -1879,72 +1767,35 @@ class TestAProtocolWithNoPathReadsItsFolder:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("mode", ["matrix", "stats", "gaps"])
     async def test_every_mode_names_the_protocol_reading(self, two_protocols, mode):
-        app, _ = _app_with_graph(two_protocols, _held_graph(two_protocols))
+        app, _ = app_with_graph(two_protocols, held_graph(two_protocols))
 
-        data = await _call(app, mode=mode, protocol="quic")
+        data = await coverage(app, mode=mode, protocol="quic")
 
         assert data["scope_reading"] == QUIC_READING
         assert not any("rfc4271" in w for w in data.get("warnings", []))
 
     @pytest.mark.asyncio
     async def test_diff_names_the_protocol_reading_on_both_sides(self, two_protocols):
-        app, _ = _app_with_graph(two_protocols, _held_graph(two_protocols))
-        await _call(app, mode="stats", protocol="quic")
+        app, _ = app_with_graph(two_protocols, held_graph(two_protocols))
+        await coverage(app, mode="stats", protocol="quic")
 
-        data = await _call(app, mode="diff", protocol="quic")
+        data = await coverage(app, mode="diff", protocol="quic")
 
         assert data["baseline_scope_reading"] == QUIC_READING
         assert data["current_scope_reading"] == QUIC_READING
         assert not any("scope reading" in w for w in data.get("warnings", []))
 
     @pytest.mark.asyncio
-    async def test_diff_warns_when_the_baseline_read_the_whole_model(
-        self, quic_workspace
-    ):
-        """A folder that appears after a stats run named its protocol changes the reading."""
-        app, _ = _app_with_graph(quic_workspace, _held_graph(quic_workspace))
-        await _call(app, mode="stats", protocol="newp")
-        newp = quic_workspace / "protocol-testing" / "newp"
-        newp.mkdir()
-        (newp / "newp_requirements.yaml").write_text(
-            "rfc: RFC9000\n"
-            "requirements:\n"
-            "  rfc9000:4.1:\n"
-            "    text: Sender MUST open connection before sending.\n"
-            "    section: '4.1'\n"
-            "    level: MUST\n"
-            "    layer: transport\n"
-            "    testable: true\n"
-        )
-        (newp / "newp_send.ivy").write_text("#lang ivy1.7\n")
-
-        data = await _call(app, mode="diff", protocol="newp")
-
-        assert data["baseline_scope_reading"] == {
-            "path": None,
-            "read_as": "whole_model",
-            "files": 4,
-        }
-        assert data["current_scope_reading"] == {
-            "path": "protocol-testing/newp",
-            "read_as": "protocol",
-            "files": 1,
-        }
-        (warning,) = [w for w in data["warnings"] if "scope reading" in w]
-        assert "(whole_model with 4 files)" in warning
-        assert "(protocol with 1 file)" in warning
-
-    @pytest.mark.asyncio
     @pytest.mark.parametrize("route", ["stdio", "sidecar"])
     async def test_it_is_the_folders_own_reading(self, two_protocols, route):
         if route == "stdio":
-            app, _ = _app_with_graph(two_protocols, _held_graph(two_protocols))
+            app, _ = app_with_graph(two_protocols, held_graph(two_protocols))
         else:
-            app, server = _sidecar_app(two_protocols, _held_graph(two_protocols))
+            app, server = _sidecar_app(two_protocols, held_graph(two_protocols))
             _analyse(server, two_protocols, *WORKSPACE, BGP_SEND)
 
-        by_protocol = await _call(app, mode="stats", protocol="quic")
-        by_path = await _call(app, mode="stats", protocol="quic", relative_path=QUIC)
+        by_protocol = await coverage(app, mode="stats", protocol="quic")
+        by_path = await coverage(app, mode="stats", protocol="quic", relative_path=QUIC)
 
         assert by_protocol["scope_reading"] == QUIC_READING
         assert by_path["scope_reading"] == {**QUIC_READING, "read_as": "directory"}
@@ -1957,8 +1808,8 @@ class TestAProtocolWithNoPathReadsItsFolder:
         app, server = _sidecar_in_a_workspace(two_protocols, [BGP_SEND], group="bgp")
         _analyse(server, two_protocols, BGP_SEND, FRAME)
 
-        by_protocol = await _call(app, mode="stats", protocol="quic")
-        by_path = await _call(app, mode="stats", protocol="quic", relative_path=QUIC)
+        by_protocol = await coverage(app, mode="stats", protocol="quic")
+        by_path = await coverage(app, mode="stats", protocol="quic", relative_path=QUIC)
 
         assert by_protocol["scope_reading"]["read_as"] == "protocol"
         assert (
@@ -1969,33 +1820,49 @@ class TestAProtocolWithNoPathReadsItsFolder:
     @pytest.mark.asyncio
     async def test_an_inferred_protocol_narrows_as_a_named_one(self, two_protocols):
         """A workspace context that indexes one protocol names it for the call."""
-        app, ctx = _app_with_graph(two_protocols, _held_graph(two_protocols))
+        app, ctx = app_with_graph(two_protocols, held_graph(two_protocols))
         ctx.workspace_context = SimpleNamespace(protocol_indexes={"quic": None})
 
-        data = await _call(app, mode="stats")
+        data = await coverage(app, mode="stats")
 
         assert data["scope_reading"] == QUIC_READING
         assert not any("rfc4271" in w for w in data.get("warnings", []))
 
     @pytest.mark.asyncio
-    async def test_a_protocol_naming_no_folder_reads_the_whole_model(
-        self, two_protocols
+    async def test_a_protocol_naming_no_folder_is_refused(self, two_protocols):
+        app, _ = app_with_graph(two_protocols, held_graph(two_protocols))
+
+        data = await coverage(app, mode="stats", protocol="nosuch")
+
+        assert data["outcome"]["reason"] == "invalid_argument"
+        assert "'nosuch'" in data["outcome"]["detail"]
+        assert "scope_reading" not in data
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", COVERAGE_MODES)
+    async def test_a_folder_linked_out_of_the_workspace_is_refused(
+        self, two_protocols, tmp_path_factory, mode
     ):
-        app, _ = _app_with_graph(two_protocols, _held_graph(two_protocols))
+        """The refusal names the folder and where it leads; it is no server's fault."""
+        real = tmp_path_factory.mktemp("far").resolve() / "quic_src"
+        (two_protocols / QUIC).rename(real)
+        (two_protocols / QUIC).symlink_to(real)
+        app, _ = app_with_graph(two_protocols, held_graph(two_protocols))
 
-        data = await _call(app, mode="stats", protocol="nosuch")
+        data = await coverage(app, mode=mode, protocol="quic")
 
-        assert data["scope_reading"] == {
-            "path": None,
-            "read_as": "whole_model",
-            "files": 5,
-        }
+        assert data["outcome"]["reason"] == "invalid_argument"
+        assert data["message"] == (
+            f"{QUIC} leads out of the workspace, to {real}, and this reading of one "
+            "protocol takes no folder outside it."
+        )
+        assert "scope_reading" not in data
 
     @pytest.mark.asyncio
     async def test_a_path_decides_the_files_alone(self, two_protocols):
-        app, _ = _app_with_graph(two_protocols, _held_graph(two_protocols))
+        app, _ = app_with_graph(two_protocols, held_graph(two_protocols))
 
-        data = await _call(app, mode="stats", protocol="quic", relative_path=STACK)
+        data = await coverage(app, mode="stats", protocol="quic", relative_path=STACK)
 
         assert data["scope_reading"] == {
             "path": STACK,
@@ -2007,7 +1874,7 @@ class TestAProtocolWithNoPathReadsItsFolder:
     async def test_read_scope_holds_the_folders_files(self, two_protocols):
         from ivy_lsp.mcp.tools._helpers import read_scope
 
-        _, ctx = _app_with_graph(two_protocols, _held_graph(two_protocols))
+        _, ctx = app_with_graph(two_protocols, held_graph(two_protocols))
 
         read = await read_scope(None, ctx=ctx, tool="ivy_coverage", protocol="quic")
 
@@ -2022,7 +1889,7 @@ class TestAProtocolWithNoPathReadsItsFolder:
     async def test_read_scope_with_neither_reads_the_whole_model(self, two_protocols):
         from ivy_lsp.mcp.tools._helpers import read_scope
 
-        _, ctx = _app_with_graph(two_protocols, _held_graph(two_protocols))
+        _, ctx = app_with_graph(two_protocols, held_graph(two_protocols))
 
         read = await read_scope(None, ctx=ctx, tool="ivy_coverage")
 

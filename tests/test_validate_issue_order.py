@@ -24,6 +24,7 @@ from ivy_lsp.core.analysis.pattern_library import (
     PatternValidationResult,
 )
 from ivy_lsp.core.analysis.patterns import handle_pattern_analysis
+from ivy_lsp.infra.utils.ivy_output import find_ivy_files
 from tests.helpers.pattern_fixtures import write_protocol_file
 
 pytestmark = pytest.mark.unit
@@ -95,6 +96,11 @@ def _write_order_fixture(root: Path) -> None:
     write_protocol_file(root, "ordp", "ordp_exports.ivy", _EXPORTS_SOURCE)
 
 
+def _files_of(folder: str) -> tuple[list[str], None]:
+    """The folder's files as the tool gives them: absolute, found by a search."""
+    return [os.path.join(folder, name) for name in find_ivy_files(folder)], None
+
+
 def _issue_order(reply: dict) -> list:
     """`(severity, pattern, related)` for each issue of a validate reply."""
     return [(i["severity"], i["pattern"], i["related"]) for i in reply["issues"]]
@@ -103,7 +109,7 @@ def _issue_order(reply: dict) -> list:
 def test_validate_orders_real_issues_by_severity_check_and_subject(tmp_path):
     _write_order_fixture(tmp_path)
     reply = handle_pattern_analysis(
-        str(tmp_path), {"protocol": "ordp", "mode": "validate"}
+        str(tmp_path), {"protocol": "ordp", "mode": "validate"}, _files_of
     )
     assert reply["success"] is True
     assert _issue_order(reply) == _EXPECTED_ORDER
@@ -206,7 +212,9 @@ _CHILD_CODE = """
 import json, sys
 sys.path.insert(0, {ivy_lsp_root!r})
 from ivy_lsp.core.analysis.patterns import handle_pattern_analysis
-reply = handle_pattern_analysis({root!r}, {{"protocol": "ordp", "mode": "validate"}})
+from tests.test_validate_issue_order import _files_of
+call = {{"protocol": "ordp", "mode": "validate"}}
+reply = handle_pattern_analysis({root!r}, call, _files_of)
 order = [[i["severity"], i["pattern"], i["related"]] for i in reply["issues"]]
 print(json.dumps(order))
 """

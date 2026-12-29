@@ -1,10 +1,7 @@
 """Tests for WorkspaceIndexer scoping integration (Task 06)."""
 
 import logging
-from contextlib import ExitStack
 from unittest.mock import MagicMock, patch
-
-import pytest
 
 from ivy_lsp.core.analysis.mirror import MirrorRole
 from ivy_lsp.core.analysis.requirement_graph import RequirementGraph
@@ -14,28 +11,12 @@ from ivy_lsp.core.analysis.test_scope import (
     TestScope,
 )
 from ivy_lsp.core.indexer.workspace_indexer import WorkspaceIndexer
+from tests.helpers.deep_index import index_to_the_end
+from tests.helpers.mocked_indexer import make_mocked_indexer, mock_parse_result
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-
-
-def _make_indexer(workspace_root="/fake/workspace"):
-    """Create a WorkspaceIndexer with mocked parser and resolver."""
-    parser = MagicMock()
-    resolver = MagicMock()
-    resolver.find_all_ivy_files.return_value = []
-    resolver.resolve.return_value = None
-    indexer = WorkspaceIndexer(workspace_root, parser, resolver)
-    return indexer, parser, resolver
-
-
-def _make_parse_result(success=True, ast=None):
-    """Create a mock parse result."""
-    result = MagicMock()
-    result.success = success
-    result.ast = ast
-    return result
 
 
 def _make_export_import_info(filepath, exports=None, imports=None):
@@ -60,20 +41,20 @@ class TestInitializationWithScopedModel:
     """Verify WorkspaceIndexer uses ScopedRequirementModel."""
 
     def test_requirement_graph_is_scoped_model(self):
-        indexer, _, _ = _make_indexer()
+        indexer, _, _ = make_mocked_indexer()
         assert isinstance(indexer.requirement_graph, ScopedRequirementModel)
 
     def test_requirement_graph_is_still_a_requirement_graph(self):
-        indexer, _, _ = _make_indexer()
+        indexer, _, _ = make_mocked_indexer()
         assert isinstance(indexer.requirement_graph, RequirementGraph)
 
     def test_file_export_imports_dict_exists(self):
-        indexer, _, _ = _make_indexer()
+        indexer, _, _ = make_mocked_indexer()
         assert hasattr(indexer, "_file_export_imports")
         assert indexer._file_export_imports == {}
 
     def test_index_workspace_resets_to_fresh_scoped_model(self):
-        indexer, _, resolver = _make_indexer()
+        indexer, _, resolver = make_mocked_indexer()
         resolver.find_all_ivy_files.return_value = []
         indexer.requirement_graph._test_scopes["stale"] = "data"
         indexer.index_workspace()
@@ -81,7 +62,7 @@ class TestInitializationWithScopedModel:
         assert indexer.requirement_graph.list_test_files() == []
 
     def test_index_workspace_clears_file_export_imports(self):
-        indexer, _, resolver = _make_indexer()
+        indexer, _, resolver = make_mocked_indexer()
         resolver.find_all_ivy_files.return_value = []
         indexer._file_export_imports["/old.ivy"] = _make_export_import_info("/old.ivy")
         indexer.index_workspace()
@@ -97,8 +78,8 @@ class TestExportImportExtraction:
     """Verify _extract_file_exports_imports() delegates and stores correctly."""
 
     def test_full_mode_on_successful_parse(self):
-        indexer, _, _ = _make_indexer()
-        result = _make_parse_result(success=True, ast=MagicMock())
+        indexer, _, _ = make_mocked_indexer()
+        result = mock_parse_result(success=True, ast=MagicMock())
         filepath = "/fake/test.ivy"
         source = "export quic.send\n"
         expected = _make_export_import_info(filepath, exports=["quic.send"])
@@ -122,8 +103,8 @@ class TestExportImportExtraction:
         guard at _extract_file_requirements
         (``result.success and result.ast is not None``).
         """
-        indexer, _, _ = _make_indexer()
-        result = _make_parse_result(success=True, ast=None)
+        indexer, _, _ = make_mocked_indexer()
+        result = mock_parse_result(success=True, ast=None)
         filepath = "/fake/test.ivy"
         source = "export quic.send\n"
         expected = _make_export_import_info(filepath, exports=["quic.send"])
@@ -138,8 +119,8 @@ class TestExportImportExtraction:
         assert indexer._file_export_imports[filepath] is expected
 
     def test_light_mode_on_failed_parse(self):
-        indexer, _, _ = _make_indexer()
-        result = _make_parse_result(success=False)
+        indexer, _, _ = make_mocked_indexer()
+        result = mock_parse_result(success=False)
         filepath = "/fake/test.ivy"
         source = "export quic.send\n"
         expected = _make_export_import_info(filepath, exports=["quic.send"])
@@ -154,8 +135,8 @@ class TestExportImportExtraction:
         assert indexer._file_export_imports[filepath] is expected
 
     def test_exception_logged_not_raised(self, caplog):
-        indexer, _, _ = _make_indexer()
-        result = _make_parse_result(success=False)
+        indexer, _, _ = make_mocked_indexer()
+        result = mock_parse_result(success=False)
 
         with patch(
             "ivy_lsp.core.indexer.scope_manager.extract_exports_imports_light",
@@ -174,8 +155,8 @@ class TestExportImportExtraction:
         f.write_text(source)
         filepath = str(f)
 
-        indexer, parser, _ = _make_indexer(str(tmp_path))
-        parser.parse.return_value = _make_parse_result(success=False)
+        indexer, parser, _ = make_mocked_indexer(str(tmp_path))
+        parser.parse.return_value = mock_parse_result(success=False)
 
         indexer._write_parsed_file(filepath, indexer._parse_for_index(filepath, source))
 
@@ -194,7 +175,7 @@ class TestScopeComputation:
 
     def _setup_indexer_with_graph(self, file_infos, include_edges):
         """Set up indexer with pre-populated export info and include graph."""
-        indexer, _, _ = _make_indexer()
+        indexer, _, _ = make_mocked_indexer()
         indexer._file_export_imports = dict(file_infos)
         for from_file, to_file in include_edges:
             indexer.include_graph.add_edge(from_file, to_file)
@@ -349,7 +330,7 @@ class TestScopeComputation:
         assert indexer.requirement_graph.list_test_files() == []
 
     def test_file_in_closure_but_not_in_export_map(self):
-        """File in include graph but missing from _file_export_imports (e.g. deleted)."""
+        """A file in the include graph, not in _file_export_imports (e.g. deleted)."""
         test_f = "/ws/test.ivy"
         missing_f = "/ws/deleted.ivy"
         indexer = self._setup_indexer_with_graph(
@@ -384,7 +365,7 @@ class TestScopeComputation:
         assert shared not in test_files
 
     def test_called_after_wire_coverage_in_index_workspace(self):
-        indexer, _, resolver = _make_indexer()
+        indexer, _, resolver = make_mocked_indexer()
         resolver.find_all_ivy_files.return_value = []
         call_order = []
 
@@ -418,7 +399,7 @@ class TestScopeKindAtTheLiveBuild:
             edges: (includer, included) pairs of relative paths.
         """
         protocol_dir.mkdir(parents=True, exist_ok=True)
-        indexer, _, _ = _make_indexer(str(workspace))
+        indexer, _, _ = make_mocked_indexer(str(workspace))
         indexer._file_export_imports = {
             str(protocol_dir / rel): _make_export_import_info(
                 str(protocol_dir / rel), exports=exports
@@ -509,7 +490,7 @@ class TestTheIndexAnswersTheSavePathsQuestions:
     """Whether the index holds a file's row, and whether its path is placed."""
 
     def test_a_file_with_a_row_is_held_even_when_the_row_has_no_exports(self, tmp_path):
-        indexer, _, _ = _make_indexer(str(tmp_path))
+        indexer, _, _ = make_mocked_indexer(str(tmp_path))
         held = str(tmp_path / "frame.ivy")
         indexer._file_export_imports = {held: _make_export_import_info(held)}
 
@@ -519,7 +500,7 @@ class TestTheIndexAnswersTheSavePathsQuestions:
     def test_placement_is_read_below_the_protocol_directory(self, tmp_path):
         quic = tmp_path / "protocol-testing" / "quic"
         quic.mkdir(parents=True)
-        indexer, _, _ = _make_indexer(str(tmp_path))
+        indexer, _, _ = make_mocked_indexer(str(tmp_path))
 
         assert indexer.is_file_placed_as_test(
             str(quic / "quic_tests/server_tests/quic_server_test_new.ivy")
@@ -531,7 +512,7 @@ class TestTheIndexAnswersTheSavePathsQuestions:
         workspace = tmp_path / "outer_tests" / "ws"
         proto = workspace / "protocol-testing" / "proto_tests"
         proto.mkdir(parents=True)
-        indexer, _, _ = _make_indexer(str(workspace))
+        indexer, _, _ = make_mocked_indexer(str(workspace))
 
         assert not indexer.is_file_placed_as_test(str(proto / "stack/stack_test.ivy"))
 
@@ -539,7 +520,7 @@ class TestTheIndexAnswersTheSavePathsQuestions:
         self, tmp_path
     ):
         (tmp_path / "protocol-testing" / "quic").mkdir(parents=True)
-        indexer, _, _ = _make_indexer(str(tmp_path))
+        indexer, _, _ = make_mocked_indexer(str(tmp_path))
 
         assert indexer.is_file_placed_as_test(
             str(tmp_path / "scratch_tests/probe_test.ivy")
@@ -632,11 +613,29 @@ class TestReindexInvalidation:
 
 
 class TestInlineT1T2DuringDeepIndex:
-    """Verify inline T1/T2 analysis during _deep_index_serial()."""
+    """Verify inline T1/T2 analysis during the deep index."""
+
+    @staticmethod
+    def _deep_indexed(tmp_path, source, parse, pipeline=None):
+        """Index a workspace of one file to the end, with *parse* as its parse.
+
+        Returns:
+            ``(the file's path, the deep index's window)``.
+        """
+        path = tmp_path / "test.ivy"
+        path.write_text(source)
+        indexer, parser, resolver = make_mocked_indexer(str(tmp_path))
+        resolver.find_all_ivy_files.return_value = [str(path)]
+        parse.errors = []
+        parser.parse.return_value = parse
+        if pipeline is not None:
+            indexer.set_analysis_pipeline(pipeline)
+        index_to_the_end(indexer)
+        return str(path), indexer.deep_index_window()
 
     def test_set_analysis_pipeline_stored(self):
         """set_analysis_pipeline() stores the pipeline reference."""
-        indexer, _, _ = _make_indexer()
+        indexer, _, _ = make_mocked_indexer()
         assert indexer._analysis_pipeline is None
         mock_pipeline = MagicMock()
         indexer.set_analysis_pipeline(mock_pipeline)
@@ -645,24 +644,15 @@ class TestInlineT1T2DuringDeepIndex:
     def test_inline_t1_t2_called_and_no_compile_on_successful_parse(self, tmp_path):
         """When pipeline is set and parse succeeds, T1+T2 run inline; none compiles."""
         source = "type cid\nexport quic_send_event\n"
-        f = tmp_path / "test.ivy"
-        f.write_text(source)
-
-        indexer, parser, _ = _make_indexer(str(tmp_path))
-
-        result = _make_parse_result(success=True, ast=MagicMock())
-        result.errors = []
-        parser.parse.return_value = result
-
+        result = mock_parse_result(success=True, ast=MagicMock())
         mock_pipeline = MagicMock()
-        indexer.set_analysis_pipeline(mock_pipeline)
 
-        indexer._deep_index_serial([str(f)])
+        path, _ = self._deep_indexed(tmp_path, source, result, mock_pipeline)
 
-        mock_pipeline.run_tier1.assert_called_once_with(source, str(f))
+        mock_pipeline.run_tier1.assert_called_once_with(source, path)
         mock_pipeline.run_tier2.assert_called_once_with(
             source,
-            str(f),
+            path,
             parse_result=result,
             rfc_annotations=mock_pipeline.run_tier1.return_value,
         )
@@ -670,74 +660,51 @@ class TestInlineT1T2DuringDeepIndex:
 
     def test_inline_t1_only_on_failed_parse(self, tmp_path):
         """When parse fails but pipeline is set, only T1 (regex) is called."""
-        source = "broken syntax !!!\n"
-        f = tmp_path / "bad.ivy"
-        f.write_text(source)
-
-        indexer, parser, _ = _make_indexer(str(tmp_path))
-
-        result = _make_parse_result(success=False)
-        result.ast = None
-        result.errors = []
-        parser.parse.return_value = result
-
+        source = "broken syntax !!!\nexport quic_send_event\n"
+        result = mock_parse_result(success=False)
         mock_pipeline = MagicMock()
-        indexer.set_analysis_pipeline(mock_pipeline)
 
-        indexer._deep_index_serial([str(f)])
+        path, _ = self._deep_indexed(tmp_path, source, result, mock_pipeline)
 
-        mock_pipeline.run_tier1.assert_called_once_with(source, str(f))
+        mock_pipeline.run_tier1.assert_called_once_with(source, path)
         mock_pipeline.run_tier2.assert_not_called()
         mock_pipeline.run_tier3_background.assert_not_called()
 
-    def test_no_pipeline_no_inline_calls(self, tmp_path):
-        """When no pipeline is set, _deep_index_serial works without T1/T2."""
+    def test_no_pipeline_no_inline_calls(self, tmp_path, caplog):
+        """When no pipeline is set, the deep index reads its file without T1/T2."""
         source = "type cid\nexport quic_send_event\n"
-        f = tmp_path / "test.ivy"
-        f.write_text(source)
+        result = mock_parse_result(success=True, ast=MagicMock())
 
-        indexer, parser, _ = _make_indexer(str(tmp_path))
-        result = _make_parse_result(success=True, ast=MagicMock())
-        result.errors = []
-        parser.parse.return_value = result
+        with caplog.at_level(logging.WARNING):
+            path, window = self._deep_indexed(tmp_path, source, result)
 
-        # No pipeline set — should not raise
-        indexer._deep_index_serial([str(f)])
-        assert indexer._analysis_pipeline is None
+        assert window.files == {path}
+        assert not window.ended_early
+        assert "Inline T" not in caplog.text
 
     def test_inline_t1_t2_exception_does_not_crash_deep_index(self, tmp_path):
         """If T1/T2 raises, deep indexing continues without crashing."""
         source = "type cid\nexport quic_send_event\n"
-        f = tmp_path / "test.ivy"
-        f.write_text(source)
-
-        indexer, parser, _ = _make_indexer(str(tmp_path))
-        result = _make_parse_result(success=True, ast=MagicMock())
-        result.errors = []
-        parser.parse.return_value = result
-
+        result = mock_parse_result(success=True, ast=MagicMock())
         mock_pipeline = MagicMock()
         mock_pipeline.run_tier1.side_effect = RuntimeError("T1 boom")
-        indexer.set_analysis_pipeline(mock_pipeline)
+        mock_pipeline.run_tier2.side_effect = RuntimeError("T2 boom")
 
-        # Should not raise
-        indexer._deep_index_serial([str(f)])
+        path, window = self._deep_indexed(tmp_path, source, result, mock_pipeline)
+
+        mock_pipeline.run_tier2.assert_called_once()
+        assert window.files == {path}
+        assert not window.ended_early
 
     def test_inline_t1_exception_on_failed_parse_does_not_crash(self, tmp_path):
         """If T1 raises on a failed-parse file, deep indexing continues."""
-        source = "broken\n"
-        f = tmp_path / "bad.ivy"
-        f.write_text(source)
-
-        indexer, parser, _ = _make_indexer(str(tmp_path))
-        result = _make_parse_result(success=False)
-        result.ast = None
-        result.errors = []
-        parser.parse.return_value = result
-
+        source = "broken\nexport quic_send_event\n"
+        result = mock_parse_result(success=False)
         mock_pipeline = MagicMock()
         mock_pipeline.run_tier1.side_effect = RuntimeError("T1 boom")
-        indexer.set_analysis_pipeline(mock_pipeline)
 
-        # Should not raise
-        indexer._deep_index_serial([str(f)])
+        path, window = self._deep_indexed(tmp_path, source, result, mock_pipeline)
+
+        mock_pipeline.run_tier1.assert_called_once_with(source, path)
+        assert window.files == {path}
+        assert not window.ended_early

@@ -2,6 +2,13 @@
 
 from __future__ import annotations
 
+import re
+
+# A quoted symbol. Ivy's lexer reads `".*?"` as one token, and its `.` stops at a
+# newline: the symbol ends at the next quote on its own line, and a backslash
+# escapes nothing. A quote its line does not close is no token at all.
+_QUOTED_SYMBOL_RE = re.compile(r'"[^"\n]*"')
+
 
 def mask_non_code(source: str) -> str:
     """Replace Ivy comments and ``<<< ... >>>`` native blocks with spaces.
@@ -15,6 +22,11 @@ def mask_non_code(source: str) -> str:
     those spans reads the embedded language as if it were Ivy -- which is why
     this returns a mask rather than a stripped string: callers need the
     positions preserved.
+
+    A quoted symbol is kept as written, and a ``#`` or ``<<<`` inside one starts
+    neither a comment nor a native block. A quote its line does not close is
+    ordinary text. A caller that counts braces also needs the symbols' own text
+    gone: ``blank_quoted_symbols`` does that to this function's result.
 
     An unterminated ``<<<`` masks to end of input. That direction is
     deliberate: it hides findings rather than inventing them, which is the
@@ -32,6 +44,11 @@ def mask_non_code(source: str) -> str:
     i = 0
     while i < n:
         ch = source[i]
+
+        if ch == '"':
+            symbol = _QUOTED_SYMBOL_RE.match(source, i)
+            i = symbol.end() if symbol else i + 1
+            continue
 
         if ch == "#":
             nl = source.find("\n", i)
@@ -69,3 +86,16 @@ def mask_non_code(source: str) -> str:
         i += 1
 
     return "".join(out)
+
+
+def blank_quoted_symbols(masked: str) -> str:
+    """Replace each quoted symbol, its quotes included, with spaces.
+
+    Args:
+        masked: The result of ``mask_non_code``. On raw source, a quote inside a
+            native block could be paired with one after the block.
+
+    Returns:
+        A string of the same length as *masked*, with the same newlines.
+    """
+    return _QUOTED_SYMBOL_RE.sub(lambda symbol: " " * len(symbol.group()), masked)

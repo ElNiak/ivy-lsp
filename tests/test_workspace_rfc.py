@@ -6,14 +6,7 @@ loads manifests and wires COVERS edges via the RequirementGraph.
 """
 
 import os
-import sys
 from pathlib import Path
-
-import pytest
-
-IVY_ROOT = Path(__file__).resolve().parent.parent
-if str(IVY_ROOT) not in sys.path:
-    sys.path.insert(0, str(IVY_ROOT))
 
 from ivy_lsp.core.analysis.requirement_graph import EdgeType, RequirementGraph
 from ivy_lsp.core.semantic.nodes import RfcRequirement
@@ -113,7 +106,7 @@ class TestRequirementGraphRfcCoverage:
             kind="require",
             formula_text="c ~= c",
             line=8,
-            col=0,
+            start_col=0,
             file="/test/file.ivy",
             monitor_action="quic_frame.send",
             mixin_kind="before",
@@ -154,7 +147,7 @@ class TestRequirementGraphRfcCoverage:
             kind="require",
             formula_text="c ~= c",
             line=1,
-            col=0,
+            start_col=0,
             file="/test/file.ivy",
             monitor_action="act",
             mixin_kind="before",
@@ -177,7 +170,7 @@ class TestRequirementGraphRfcCoverage:
             kind="require",
             formula_text="c ~= c",
             line=8,
-            col=0,
+            start_col=0,
             file="/test/file.ivy",
             monitor_action="act",
             mixin_kind="before",
@@ -222,7 +215,7 @@ class TestRequirementGraphRfcCoverage:
             kind="require",
             formula_text="c ~= c",
             line=8,
-            col=0,
+            start_col=0,
             file="/test/file.ivy",
             monitor_action="act",
             mixin_kind="before",
@@ -269,7 +262,7 @@ class TestRequirementGraphRfcCoverage:
             kind="require",
             formula_text="c ~= c",
             line=8,
-            col=0,
+            start_col=0,
             file="/test/file.ivy",
             monitor_action="act",
             mixin_kind="before",
@@ -306,7 +299,7 @@ class TestRequirementGraphRfcCoverage:
             kind="require",
             formula_text="c ~= c",
             line=8,
-            col=0,
+            start_col=0,
             file="/test/file.ivy",
             monitor_action="act",
             mixin_kind="before",

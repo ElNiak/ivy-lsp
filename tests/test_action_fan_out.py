@@ -20,7 +20,10 @@ Engine Landing 22, Slice B2. The spec is map #9's 33 ruling 5, Engine Landing
    key, and a whole-isolate call never served the fold, nor the reverse;
 6. R8's rank, in the isolate fold and the action fold alike;
 7. ``isolate=""`` is no isolate (controller Ruling 24): ``fan_out=True`` takes
-   the isolate fan-out, never the probe.
+   the isolate fan-out, never the probe;
+8. Ivy found missing before the probe, or by every action: the answer is the
+   whole-file check's. Once an action has run, the results stay and the detail
+   names what is missing.
 """
 
 from __future__ import annotations
@@ -31,122 +34,51 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from ivy_lsp.core.ivy_run import IvyRunner, ServerInterpreter
+from ivy_lsp.infra.progress import progress
 from ivy_lsp.mcp import outcome as _outcome
 from ivy_lsp.mcp.tools import verification
 from ivy_lsp.mcp.tools import verification_cache as vc
 from ivy_lsp.mcp.tools import verify_journal
 from ivy_lsp.mcp.tools.verification_cache import ACTION_FAN_OUT_SLOT
+from tests.helpers.bgp_workspace import active_bgp_workspace, bgp_workspace, ledger_keys
+from tests.helpers.clocks import SubRunClock
+from tests.helpers.leaving_ivy import (
+    CHECK_REFUSAL,
+    leaving_ivy,
+    payload,
+    verify_losing_ivy_before_any_run,
+    verify_on,
+    whole_file_refusal,
+)
 from tests.helpers.mcp_helpers import extract_text, get_mcp_app
-from tests.test_per_action_verify import (
-    _IMPORTABLE_PATCH,
-    _active_bgp_workspace,
-    _bgp_workspace,
-    _check_run,
-    _checkable,
-    _failed,
-    _ledger_keys,
-    _probe,
-    _refusal_run,
-    _register,
-    _seed_probe,
-    _skipped,
+from tests.helpers.verify_runs import (
+    IMPORTABLE_PATCH,
+    PROBE_PATCH,
+    check_run,
+    checkable_isolate,
+    checks_by_action,
+    crashed_isolate,
+    failed_isolate,
+    ok_probe,
+    probe_status,
+    refusal_run,
+    skipped_isolate,
+    timeout_run,
+)
+from tests.helpers.verify_tool import (
+    fan_out_actions,
+    no_probe,
+    registered_verify,
+    registered_with_probe,
+    seed_probe,
 )
 
 pytestmark = pytest.mark.unit
 
-_PROBE_PATCH = "ivy_lsp.mcp.tools.verification_cache.probe_public_actions"
 _NOT_JOURNALLED = "verify_result not journalled: "
 _NO_CHECK_RAN = _NOT_JOURNALLED + "no check ran"
 _CAVEAT = "preserve the invariants; initialization and properties were not checked."
-
-
-# ---------------------------------------------------------------------------
-# Harness
-# ---------------------------------------------------------------------------
-
-
-class _Clock:
-    """A monotonic clock the stubs advance by hand."""
-
-    def __init__(self) -> None:
-        self.t = 0.0
-
-    def monotonic(self) -> float:
-        return self.t
-
-
-def _timeout_run(isolate="c"):
-    """A ``run_ivy_check`` result for a run that never finished."""
-    return {
-        "success": False,
-        "timed_out": True,
-        "diagnostics": [],
-        "diagnostic_count": 0,
-        "error_summary": f"Timed out. isolate {isolate}",
-        "check_results": {
-            "total": 0,
-            "passed": 0,
-            "failed": 0,
-            "isolate_summary": [],
-            "failed_checks": [],
-        },
-        "raw_output": "",
-        "duration_seconds": 0.02,
-    }
-
-
-def _by_action(results, clock=None, spend=0.0):
-    """A ``shared_ivy_check`` stub dispatching on the ``action`` kwarg."""
-
-    async def _run(**kwargs):
-        if clock is not None:
-            clock.t += spend
-        return results[kwargs["action"]]
-
-    return AsyncMock(side_effect=_run)
-
-
-def _no_probe():
-    """A probe stub that must never run: a fresh cached probe answers."""
-    return AsyncMock(side_effect=AssertionError("the probe ran"))
-
-
-def _probe_status(status, message, diagnostics=()):
-    """A non-``ok`` result of ``probe_public_actions``."""
-    return {
-        "status": status,
-        "isolates": {},
-        "message": message,
-        "diagnostics": list(diagnostics),
-        "duration_seconds": 0.1,
-        "raw_output_tail": "",
-    }
-
-
-async def _fan_out(ivy_verify, stub, probe_stub=None, clock=None, **kwargs):
-    """Call ``ivy_verify(fan_out=True, isolate="c")`` with the stubs in place."""
-    kwargs.setdefault("isolate", "c")
-    with (
-        patch.object(verification, "shared_ivy_check", stub),
-        patch.object(verification, "ivy_entry_importable", return_value=True),
-        patch(_PROBE_PATCH, probe_stub if probe_stub is not None else _no_probe()),
-    ):
-        if clock is None:
-            result = await ivy_verify(relative_path="entry.ivy", fan_out=True, **kwargs)
-        else:
-            with patch.object(verification, "time", clock):
-                result = await ivy_verify(
-                    relative_path="entry.ivy", fan_out=True, **kwargs
-                )
-    return getattr(result, "structuredContent", result)
-
-
-async def _registered_with_probe(tmp_path, isolates):
-    """ivy_verify over a file whose fresh cached probe lists *isolates*."""
-    cache = vc.create_probe_cache()
-    ivy_verify, abs_path = _register(tmp_path, probe_cache=cache)
-    await _seed_probe(cache, abs_path, _probe(isolates))
-    return ivy_verify, abs_path, cache
 
 
 # ---------------------------------------------------------------------------
@@ -156,14 +88,14 @@ async def _registered_with_probe(tmp_path, isolates):
 
 async def test_n_actions_with_one_unevaluated(tmp_path):
     """The plan's test: the budget runs out before the last action."""
-    ivy_verify, _, _ = await _registered_with_probe(
-        tmp_path, {"c": _checkable("a", "b", "z")}
+    ivy_verify, _, _ = await registered_with_probe(
+        tmp_path, {"c": checkable_isolate("a", "b", "z")}
     )
-    clock = _Clock()
-    stub = _by_action(
-        {act: _check_run("c") for act in ("a", "b", "z")}, clock=clock, spend=50.0
+    clock = SubRunClock()
+    stub = checks_by_action(
+        {act: check_run("c") for act in ("a", "b", "z")}, clock=clock, spend=50.0
     )
-    data = await _fan_out(ivy_verify, stub, clock=clock, timeout=100.0)
+    data = await fan_out_actions(ivy_verify, stub, clock=clock, timeout=100.0)
 
     assert [c.kwargs["action"] for c in stub.await_args_list] == ["a", "b"]
     out = data["outcome"]
@@ -182,11 +114,11 @@ async def test_n_actions_with_one_unevaluated(tmp_path):
 
 async def test_an_all_pass_fold_carries_the_caveat(tmp_path):
     """33 r5: even all-PASS is never an isolate verdict."""
-    ivy_verify, _, _ = await _registered_with_probe(
-        tmp_path, {"c": _checkable("a", "b")}
+    ivy_verify, _, _ = await registered_with_probe(
+        tmp_path, {"c": checkable_isolate("a", "b")}
     )
-    stub = _by_action({"a": _check_run("c"), "b": _check_run("c")})
-    data = await _fan_out(ivy_verify, stub)
+    stub = checks_by_action({"a": check_run("c"), "b": check_run("c")})
+    data = await fan_out_actions(ivy_verify, stub)
 
     out = data["outcome"]
     assert out["status"] == _outcome.PASS
@@ -202,11 +134,11 @@ async def test_an_all_pass_fold_carries_the_caveat(tmp_path):
 
 async def test_each_action_runs_in_the_isolate_with_the_calls_seed(tmp_path):
     """One run per public action, in the probe's order (33 r5, Ruling 16)."""
-    ivy_verify, _, _ = await _registered_with_probe(
-        tmp_path, {"c": _checkable("b", "a")}
+    ivy_verify, _, _ = await registered_with_probe(
+        tmp_path, {"c": checkable_isolate("b", "a")}
     )
-    stub = _by_action({"a": _check_run("c"), "b": _check_run("c")})
-    await _fan_out(ivy_verify, stub, seed=7)
+    stub = checks_by_action({"a": check_run("c"), "b": check_run("c")})
+    await fan_out_actions(ivy_verify, stub, seed=7)
 
     calls = [c.kwargs for c in stub.await_args_list]
     assert [(c["isolate"], c["action"], c["seed"]) for c in calls] == [
@@ -216,11 +148,11 @@ async def test_each_action_runs_in_the_isolate_with_the_calls_seed(tmp_path):
 
 
 async def test_a_refuted_action_fails_the_fold_and_names_the_action(tmp_path):
-    ivy_verify, _, _ = await _registered_with_probe(
-        tmp_path, {"c": _checkable("a", "b")}
+    ivy_verify, _, _ = await registered_with_probe(
+        tmp_path, {"c": checkable_isolate("a", "b")}
     )
-    stub = _by_action({"a": _check_run("c"), "b": _check_run("c", failed=1)})
-    data = await _fan_out(ivy_verify, stub)
+    stub = checks_by_action({"a": check_run("c"), "b": check_run("c", failed=1)})
+    data = await fan_out_actions(ivy_verify, stub)
 
     out = data["outcome"]
     assert (out["status"], out["reason"]) == (_outcome.FAIL, "check_failed")
@@ -232,11 +164,11 @@ async def test_a_refuted_action_fails_the_fold_and_names_the_action(tmp_path):
 
 async def test_an_action_that_reached_no_verdict_is_unevaluated(tmp_path):
     """A timed-out action evaluated nothing, so it is never a subject."""
-    ivy_verify, _, _ = await _registered_with_probe(
-        tmp_path, {"c": _checkable("a", "b")}
+    ivy_verify, _, _ = await registered_with_probe(
+        tmp_path, {"c": checkable_isolate("a", "b")}
     )
-    stub = _by_action({"a": _check_run("c"), "b": _timeout_run()})
-    data = await _fan_out(ivy_verify, stub)
+    stub = checks_by_action({"a": check_run("c"), "b": timeout_run()})
+    data = await fan_out_actions(ivy_verify, stub)
 
     out = data["outcome"]
     assert (out["status"], out["reason"]) == (_outcome.INCOMPLETE, "timeout")
@@ -247,13 +179,15 @@ async def test_an_action_that_reached_no_verdict_is_unevaluated(tmp_path):
 
 async def test_the_action_fold_never_names_an_isolate_as_unevaluated(tmp_path):
     """Its ``unevaluated`` lists actions only: no ``this``, no isolate name."""
-    ivy_verify, _, _ = await _registered_with_probe(tmp_path, {"c": _checkable("a")})
-    run = _check_run("c")
+    ivy_verify, _, _ = await registered_with_probe(
+        tmp_path, {"c": checkable_isolate("a")}
+    )
+    run = check_run("c")
     # The run listed another isolate it never evaluated.
     run["check_results"]["isolate_summary"].append(
         {"name": "other", "passed": 0, "failed": 0, "by_type": {}}
     )
-    data = await _fan_out(ivy_verify, _by_action({"a": run}))
+    data = await fan_out_actions(ivy_verify, checks_by_action({"a": run}))
     out = data["outcome"]
     assert (out["status"], out["mode"]) == (_outcome.PASS, "action_fan_out")
     assert out["evidence"]["subjects"] == ["a"]
@@ -266,18 +200,20 @@ async def test_the_action_fold_never_names_an_isolate_as_unevaluated(tmp_path):
 
 
 async def test_the_probe_time_is_taken_out_of_timeout_before_the_fair_share(tmp_path):
-    ivy_verify, _ = _register(tmp_path)
-    clock = _Clock()
+    ivy_verify, _ = registered_verify(tmp_path)
+    clock = SubRunClock()
 
     async def _probe_run(*_args, **_kwargs):
         clock.t += 40.0
-        return _probe({"c": _checkable("a", "b")})
+        return ok_probe({"c": checkable_isolate("a", "b")})
 
     probe_stub = AsyncMock(side_effect=_probe_run)
-    stub = _by_action(
-        {"a": _check_run("c"), "b": _check_run("c")}, clock=clock, spend=10.0
+    stub = checks_by_action(
+        {"a": check_run("c"), "b": check_run("c")}, clock=clock, spend=10.0
     )
-    data = await _fan_out(ivy_verify, stub, probe_stub, clock=clock, timeout=100.0)
+    data = await fan_out_actions(
+        ivy_verify, stub, probe_stub, clock=clock, timeout=100.0
+    )
 
     # The probe is the budget's first consumer: it may use all of it.
     assert probe_stub.await_count == 1
@@ -292,13 +228,15 @@ async def test_the_probe_time_is_taken_out_of_timeout_before_the_fair_share(tmp_
 
 
 async def test_a_fresh_cached_probe_is_reused_with_no_probe_run(tmp_path):
-    ivy_verify, _, _ = await _registered_with_probe(
-        tmp_path, {"c": _checkable("a", "b")}
+    ivy_verify, _, _ = await registered_with_probe(
+        tmp_path, {"c": checkable_isolate("a", "b")}
     )
-    clock = _Clock()
-    probe_stub = _no_probe()
-    stub = _by_action({"a": _check_run("c"), "b": _check_run("c")})
-    data = await _fan_out(ivy_verify, stub, probe_stub, clock=clock, timeout=100.0)
+    clock = SubRunClock()
+    probe_stub = no_probe()
+    stub = checks_by_action({"a": check_run("c"), "b": check_run("c")})
+    data = await fan_out_actions(
+        ivy_verify, stub, probe_stub, clock=clock, timeout=100.0
+    )
 
     assert probe_stub.await_count == 0
     budgets = [c.kwargs["timeout"] for c in stub.await_args_list]
@@ -307,14 +245,14 @@ async def test_a_fresh_cached_probe_is_reused_with_no_probe_run(tmp_path):
 
 
 async def test_a_stale_cached_probe_is_run_again(tmp_path):
-    ivy_verify, abs_path, _ = await _registered_with_probe(
-        tmp_path, {"c": _checkable("old")}
+    ivy_verify, abs_path, _ = await registered_with_probe(
+        tmp_path, {"c": checkable_isolate("old")}
     )
     with open(abs_path, "a", encoding="utf-8") as handle:
         handle.write("type t\n")
-    probe_stub = AsyncMock(return_value=_probe({"c": _checkable("new")}))
-    stub = _by_action({"new": _check_run("c")})
-    data = await _fan_out(ivy_verify, stub, probe_stub)
+    probe_stub = AsyncMock(return_value=ok_probe({"c": checkable_isolate("new")}))
+    stub = checks_by_action({"new": check_run("c")})
+    data = await fan_out_actions(ivy_verify, stub, probe_stub)
 
     assert probe_stub.await_count == 1
     assert [c.kwargs["action"] for c in stub.await_args_list] == ["new"]
@@ -323,14 +261,16 @@ async def test_a_stale_cached_probe_is_run_again(tmp_path):
 
 async def test_the_fan_outs_probe_is_cached_for_a_later_per_action_call(tmp_path):
     """R2: the fan-out caches its probe, which a later action= call reads."""
-    ivy_verify, _ = _register(tmp_path)
-    probe_stub = AsyncMock(return_value=_probe({"c": _checkable("a")}))
-    await _fan_out(ivy_verify, _by_action({"a": _check_run("c")}), probe_stub)
+    ivy_verify, _ = registered_verify(tmp_path)
+    probe_stub = AsyncMock(return_value=ok_probe({"c": checkable_isolate("a")}))
+    await fan_out_actions(
+        ivy_verify, checks_by_action({"a": check_run("c")}), probe_stub
+    )
 
-    stub = _by_action({})
+    stub = checks_by_action({})
     with (
-        patch.object(verification, "shared_ivy_check", stub),
-        patch.object(verification, "ivy_entry_importable", return_value=True),
+        patch.object(IvyRunner, "check", stub),
+        patch.object(ServerInterpreter, "importable", return_value=True),
     ):
         refused = await ivy_verify(relative_path="entry.ivy", isolate="c", action="z")
     refused = getattr(refused, "structuredContent", refused)
@@ -355,22 +295,22 @@ async def _probe_level(tmp_path, probe, *, cached=False, argument_error=False):
     """
     if cached:
         cache = vc.create_probe_cache()
-        ivy_verify, abs_path = _register(tmp_path, probe_cache=cache)
-        await _seed_probe(cache, abs_path, probe)
-        probe_stub = _no_probe()
+        ivy_verify, abs_path = registered_verify(tmp_path, probe_cache=cache)
+        await seed_probe(cache, abs_path, probe)
+        probe_stub = no_probe()
     else:
-        ivy_verify, _ = _register(tmp_path)
+        ivy_verify, _ = registered_verify(tmp_path)
         probe_stub = AsyncMock(return_value=probe)
-    stub = _by_action({})
+    stub = checks_by_action({})
     kwargs = {"protocol": "bgp", "use_cache": True}
     with patch.object(
         verify_journal, "journal_verify_result", return_value=[]
     ) as journal:
         first = await asyncio.wait_for(
-            _fan_out(ivy_verify, stub, probe_stub, **kwargs), 5
+            fan_out_actions(ivy_verify, stub, probe_stub, **kwargs), 5
         )
         second = await asyncio.wait_for(
-            _fan_out(ivy_verify, stub, probe_stub, **kwargs), 5
+            fan_out_actions(ivy_verify, stub, probe_stub, **kwargs), 5
         )
     assert stub.await_count == 0, "a check ran"
     assert journal.call_count == 0, "a verify_result row was written"
@@ -397,7 +337,7 @@ def _assert_fold_envelope(out, status, reason):
 async def test_a_probe_timeout_is_incomplete_timeout(tmp_path):
     data, probe_stub = await _probe_level(
         tmp_path,
-        _probe_status("timeout", "the public-action probe did not finish: Timed out"),
+        probe_status("timeout", "the public-action probe did not finish: Timed out"),
     )
     out = data["outcome"]
     _assert_fold_envelope(out, _outcome.INCOMPLETE, "timeout")
@@ -410,18 +350,18 @@ async def test_a_probe_timeout_is_incomplete_timeout(tmp_path):
 async def test_an_ok_probe_that_used_the_budget_leaves_every_action_unevaluated(
     tmp_path,
 ):
-    ivy_verify, _ = _register(tmp_path)
-    clock = _Clock()
+    ivy_verify, _ = registered_verify(tmp_path)
+    clock = SubRunClock()
 
     async def _probe_run(*_args, **_kwargs):
         clock.t += 100.0
-        return _probe({"c": _checkable("a", "b")})
+        return ok_probe({"c": checkable_isolate("a", "b")})
 
-    stub = _by_action({})
+    stub = checks_by_action({})
     with patch.object(
         verify_journal, "journal_verify_result", return_value=[]
     ) as journal:
-        data = await _fan_out(
+        data = await fan_out_actions(
             ivy_verify,
             stub,
             AsyncMock(side_effect=_probe_run),
@@ -457,7 +397,7 @@ async def test_a_probe_load_failure_is_fail_diagnostic_error(tmp_path, diagnosti
     """P5: the word ivy_verify gives a file that fails to load."""
     data, probe_stub = await _probe_level(
         tmp_path,
-        _probe_status(
+        probe_status(
             "load_failed",
             "the public-action probe stopped on Ivy's error: undefined: frob",
             diagnostics,
@@ -475,7 +415,7 @@ async def test_an_unparseable_probe_is_error_internal_error(tmp_path):
     """Ruling 13: a tool fault, carrying the probe's message."""
     message = "the public-action probe printed no result line (exit 1)"
     data, probe_stub = await _probe_level(
-        tmp_path, _probe_status("unparseable", message)
+        tmp_path, probe_status("unparseable", message)
     )
     out = data["outcome"]
     _assert_fold_envelope(out, _outcome.ERROR, "internal_error")
@@ -487,7 +427,7 @@ async def test_an_isolate_the_probe_does_not_list_is_an_argument_error(tmp_path)
     """Ruling 14: named as isolate=, listing the probe's isolates."""
     data, _ = await _probe_level(
         tmp_path,
-        _probe({"this": _checkable("a"), "d": _checkable("b")}),
+        ok_probe({"this": checkable_isolate("a"), "d": checkable_isolate("b")}),
         cached=True,
         argument_error=True,
     )
@@ -500,7 +440,7 @@ async def test_a_skipped_isolate_is_an_argument_error_quoting_why(tmp_path):
     detail = "isolate c is checked by the mc method, never per action"
     data, _ = await _probe_level(
         tmp_path,
-        _probe({"c": _skipped("method", detail)}),
+        ok_probe({"c": skipped_isolate("method", detail)}),
         cached=True,
         argument_error=True,
     )
@@ -508,24 +448,47 @@ async def test_a_skipped_isolate_is_an_argument_error_quoting_why(tmp_path):
     assert detail in data["message"]
 
 
+@pytest.mark.parametrize(
+    "error",
+    [
+        "error: cannot create isolate c: frob",
+        "ivy.logic.SortError: frob",
+        "ivy.logic.SortError",
+    ],
+    ids=["an-ivy-error", "another-class-of-ivys", "a-class-with-no-message"],
+)
 async def test_an_isolate_the_probe_could_not_create_is_fail_diagnostic_error(
-    tmp_path,
+    tmp_path, error
 ):
     """P5, for the requested isolate's own error entry."""
     data, _ = await _probe_level(
-        tmp_path,
-        _probe({"c": _failed("error: cannot create isolate c: frob")}),
-        cached=True,
+        tmp_path, ok_probe({"c": failed_isolate(error)}), cached=True
     )
     out = data["outcome"]
     _assert_fold_envelope(out, _outcome.FAIL, "diagnostic_error")
-    assert "frob" in out["detail"]
+    assert out["detail"].endswith(f"could not create the isolate: {error}")
+    assert [diag["message"] for diag in data["diagnostics"]] == [error]
     assert out["detail"].startswith("the public actions of isolate c: ")
+
+
+async def test_an_isolate_ivy_died_on_is_error_ivy_crashed(tmp_path):
+    """As a plain check of it reads, and each call asks Ivy again."""
+    probe = ok_probe(
+        {"c": crashed_isolate("KeyError: 'x'"), "d": checkable_isolate("go")}
+    )
+    data, probe_stub = await _probe_level(tmp_path, probe)
+    out = data["outcome"]
+    _assert_fold_envelope(out, _outcome.ERROR, "ivy_crashed")
+    assert out["detail"] == "the public actions of isolate c: KeyError: 'x'"
+    assert data["diagnostics"] == []
+    assert probe_stub.await_count == 2, "a crash was kept"
 
 
 async def test_an_isolate_with_no_public_action_is_error_model_unavailable(tmp_path):
     """33 r5, R3: there is nothing to check."""
-    data, _ = await _probe_level(tmp_path, _probe({"c": _checkable()}), cached=True)
+    data, _ = await _probe_level(
+        tmp_path, ok_probe({"c": checkable_isolate()}), cached=True
+    )
     out = data["outcome"]
     _assert_fold_envelope(out, _outcome.ERROR, "model_unavailable")
     assert out["partial"] is False
@@ -533,9 +496,11 @@ async def test_an_isolate_with_no_public_action_is_error_model_unavailable(tmp_p
 
 async def test_action_with_fan_out_is_still_refused(tmp_path):
     """P2 (B1's), kept: the two requests contradict each other."""
-    ivy_verify, _, _ = await _registered_with_probe(tmp_path, {"c": _checkable("a")})
-    stub = _by_action({})
-    data = await _fan_out(ivy_verify, stub, action="a")
+    ivy_verify, _, _ = await registered_with_probe(
+        tmp_path, {"c": checkable_isolate("a")}
+    )
+    stub = checks_by_action({})
+    data = await fan_out_actions(ivy_verify, stub, action="a")
     assert data["success"] is False
     assert "action=" in data["message"] and "fan_out=" in data["message"]
     assert stub.await_count == 0
@@ -553,7 +518,7 @@ async def test_action_with_fan_out_is_still_refused(tmp_path):
 async def test_each_sub_run_journals_its_action(tmp_path, seed, extra):
     import yaml
 
-    state = _active_bgp_workspace(tmp_path)
+    state = active_bgp_workspace(tmp_path)
     mcp = get_mcp_app(workspace_root=str(tmp_path))
     args = {
         "relative_path": "protocol-testing/bgp/bgp_tests/t.ivy",
@@ -566,12 +531,13 @@ async def test_each_sub_run_journals_its_action(tmp_path, seed, extra):
         args["seed"] = seed
     with (
         patch(
-            "ivy_lsp.mcp.tools.verification.shared_ivy_check",
-            _by_action({"a": _check_run("c"), "b": _check_run("c", failed=1)}),
+            "ivy_lsp.core.ivy_run.IvyRunner.check",
+            checks_by_action({"a": check_run("c"), "b": check_run("c", failed=1)}),
         ),
-        patch(_IMPORTABLE_PATCH, return_value=True),
+        patch(IMPORTABLE_PATCH, return_value=True),
         patch(
-            _PROBE_PATCH, AsyncMock(return_value=_probe({"c": _checkable("a", "b")}))
+            PROBE_PATCH,
+            AsyncMock(return_value=ok_probe({"c": checkable_isolate("a", "b")})),
         ),
     ):
         data = json.loads(extract_text(await mcp.call_tool("ivy_verify", args)))
@@ -604,17 +570,17 @@ async def _with_cache(tmp_path, isolates):
     with patch.object(
         verification, "create_cache", return_value=(verify_cache, lock, in_flight)
     ):
-        ivy_verify, abs_path = _register(tmp_path, probe_cache=probe_cache)
-    await _seed_probe(probe_cache, abs_path, _probe(isolates))
+        ivy_verify, abs_path = registered_verify(tmp_path, probe_cache=probe_cache)
+    await seed_probe(probe_cache, abs_path, ok_probe(isolates))
     return ivy_verify, abs_path, verify_cache
 
 
 async def test_the_fold_is_cached_under_the_merged_key_and_a_repeat_is_a_hit(tmp_path):
     ivy_verify, abs_path, cache = await _with_cache(
-        tmp_path, {"c": _checkable("a", "b")}
+        tmp_path, {"c": checkable_isolate("a", "b")}
     )
-    stub = _by_action({"a": _check_run("c"), "b": _check_run("c")})
-    first = await _fan_out(ivy_verify, stub, use_cache=True, seed=3)
+    stub = checks_by_action({"a": check_run("c"), "b": check_run("c")})
+    first = await fan_out_actions(ivy_verify, stub, use_cache=True, seed=3)
     assert first["cached"] is False
 
     assert (abs_path, "c", ACTION_FAN_OUT_SLOT, 3) in cache
@@ -623,7 +589,11 @@ async def test_the_fold_is_cached_under_the_merged_key_and_a_repeat_is_a_hit(tmp
     assert (abs_path, "c", None, 3) not in cache
 
     stub.reset_mock()
-    again = await _fan_out(ivy_verify, stub, use_cache=True, seed=3)
+    # The first run's record ages out (progress_retention), so the repeat
+    # reaches the verify cache, which this test pins, and is not answered
+    # from the record.
+    progress.clear()
+    again = await fan_out_actions(ivy_verify, stub, use_cache=True, seed=3)
     assert again["cached"] is True
     assert stub.await_count == 0
     assert again["outcome"]["mode"] == "action_fan_out"
@@ -632,16 +602,17 @@ async def test_the_fold_is_cached_under_the_merged_key_and_a_repeat_is_a_hit(tmp
 
 async def test_the_fold_is_dated_under_its_merged_ledger_key(tmp_path):
     """One ledger record per call, for the merged key (B1's Interfaces for E)."""
-    proto, src = _bgp_workspace(tmp_path)
+    proto, src = bgp_workspace(tmp_path)
     mcp = get_mcp_app(workspace_root=str(tmp_path))
     with (
         patch(
-            "ivy_lsp.mcp.tools.verification.shared_ivy_check",
-            _by_action({"a": _check_run("c"), "b": _check_run("c")}),
+            "ivy_lsp.core.ivy_run.IvyRunner.check",
+            checks_by_action({"a": check_run("c"), "b": check_run("c")}),
         ),
-        patch(_IMPORTABLE_PATCH, return_value=True),
+        patch(IMPORTABLE_PATCH, return_value=True),
         patch(
-            _PROBE_PATCH, AsyncMock(return_value=_probe({"c": _checkable("a", "b")}))
+            PROBE_PATCH,
+            AsyncMock(return_value=ok_probe({"c": checkable_isolate("a", "b")})),
         ),
     ):
         await mcp.call_tool(
@@ -653,18 +624,18 @@ async def test_the_fold_is_dated_under_its_merged_ledger_key(tmp_path):
                 "seed": 5,
             },
         )
-    assert _ledger_keys(proto) == [f"{src}\x00c\x00{ACTION_FAN_OUT_SLOT}\x005"]
+    assert ledger_keys(proto) == [f"{src}\x00c\x00{ACTION_FAN_OUT_SLOT}\x005"]
 
 
 async def test_a_sub_run_entry_serves_a_later_per_action_call(tmp_path):
-    ivy_verify, _, _ = await _with_cache(tmp_path, {"c": _checkable("a", "b")})
-    stub = _by_action({"a": _check_run("c"), "b": _check_run("c")})
-    await _fan_out(ivy_verify, stub, use_cache=True)
+    ivy_verify, _, _ = await _with_cache(tmp_path, {"c": checkable_isolate("a", "b")})
+    stub = checks_by_action({"a": check_run("c"), "b": check_run("c")})
+    await fan_out_actions(ivy_verify, stub, use_cache=True)
 
     stub.reset_mock()
     with (
-        patch.object(verification, "shared_ivy_check", stub),
-        patch.object(verification, "ivy_entry_importable", return_value=True),
+        patch.object(IvyRunner, "check", stub),
+        patch.object(ServerInterpreter, "importable", return_value=True),
     ):
         hit = await ivy_verify(
             relative_path="entry.ivy", isolate="c", action="a", use_cache=True
@@ -677,18 +648,20 @@ async def test_a_sub_run_entry_serves_a_later_per_action_call(tmp_path):
 
 
 async def test_a_whole_isolate_call_is_never_served_the_fold(tmp_path):
-    ivy_verify, abs_path, cache = await _with_cache(tmp_path, {"c": _checkable("a")})
-    fold = await _fan_out(
-        ivy_verify, _by_action({"a": _check_run("c")}), use_cache=True
+    ivy_verify, abs_path, cache = await _with_cache(
+        tmp_path, {"c": checkable_isolate("a")}
+    )
+    fold = await fan_out_actions(
+        ivy_verify, checks_by_action({"a": check_run("c")}), use_cache=True
     )
     # The premise: a fold is cached, so a miss below is the key's doing.
     assert fold["outcome"]["mode"] == "action_fan_out"
     assert (abs_path, "c", ACTION_FAN_OUT_SLOT, 0) in cache
 
-    stub = AsyncMock(return_value=_check_run("c"))
+    stub = AsyncMock(return_value=check_run("c"))
     with (
-        patch.object(verification, "shared_ivy_check", stub),
-        patch.object(verification, "ivy_entry_importable", return_value=True),
+        patch.object(IvyRunner, "check", stub),
+        patch.object(ServerInterpreter, "importable", return_value=True),
     ):
         whole = await ivy_verify(relative_path="entry.ivy", isolate="c", use_cache=True)
     whole = getattr(whole, "structuredContent", whole)
@@ -699,17 +672,15 @@ async def test_a_whole_isolate_call_is_never_served_the_fold(tmp_path):
 
 
 async def test_a_fan_out_call_is_never_served_the_whole_isolate_entry(tmp_path):
-    ivy_verify, _, _ = await _with_cache(tmp_path, {"c": _checkable("a")})
+    ivy_verify, _, _ = await _with_cache(tmp_path, {"c": checkable_isolate("a")})
     with (
-        patch.object(
-            verification, "shared_ivy_check", AsyncMock(return_value=_check_run("c"))
-        ),
-        patch.object(verification, "ivy_entry_importable", return_value=True),
+        patch.object(IvyRunner, "check", AsyncMock(return_value=check_run("c"))),
+        patch.object(ServerInterpreter, "importable", return_value=True),
     ):
         await ivy_verify(relative_path="entry.ivy", isolate="c", use_cache=True)
 
-    stub = _by_action({"a": _check_run("c")})
-    data = await _fan_out(ivy_verify, stub, use_cache=True)
+    stub = checks_by_action({"a": check_run("c")})
+    data = await fan_out_actions(ivy_verify, stub, use_cache=True)
     assert data["cached"] is False
     assert [c.kwargs["action"] for c in stub.await_args_list] == ["a"]
     assert data["fan_out"] is True
@@ -795,11 +766,11 @@ def test_the_action_fold_ranks_an_error_over_a_neighbours_incomplete(reverse):
 
 async def test_through_the_tool_an_actions_refutation_beats_anothers_error(tmp_path):
     """The real route: an ERROR unknown_action run beside a refuted one."""
-    ivy_verify, _, _ = await _registered_with_probe(
-        tmp_path, {"c": _checkable("a", "b")}
+    ivy_verify, _, _ = await registered_with_probe(
+        tmp_path, {"c": checkable_isolate("a", "b")}
     )
-    stub = _by_action({"a": _refusal_run("a"), "b": _check_run("c", failed=1)})
-    data = await _fan_out(ivy_verify, stub)
+    stub = checks_by_action({"a": refusal_run("a"), "b": check_run("c", failed=1)})
+    data = await fan_out_actions(ivy_verify, stub)
     out = data["outcome"]
     assert (out["status"], out["reason"]) == (_outcome.FAIL, "check_failed")
     assert "a: unknown_action" in out["detail"]
@@ -807,7 +778,7 @@ async def test_through_the_tool_an_actions_refutation_beats_anothers_error(tmp_p
     assert out["evidence"]["subjects"] == ["b"]
 
 
-def test_the_rank_table_is_r8s_order():
+def test_the_rank_table_runs_from_fail_to_pass():
     rank = verification._STATUS_RANK
     order = [
         _outcome.FAIL,
@@ -830,16 +801,19 @@ async def test_an_empty_isolate_takes_the_isolate_fan_out_exactly_as_none(tmp_pa
     Both read the same fresh cached probe, so neither runs one.
     """
     listing = {
-        "iso_a": _checkable("iso_a.go"),
-        "iso_b": _checkable("iso_b.go"),
-        "this": _checkable("iso_a.go", "iso_b.go"),
+        "iso_a": checkable_isolate("iso_a.go"),
+        "iso_b": checkable_isolate("iso_b.go"),
+        "this": checkable_isolate("iso_a.go", "iso_b.go"),
     }
-    ivy_verify, _, _ = await _registered_with_probe(tmp_path, listing)
+    ivy_verify, _, _ = await registered_with_probe(tmp_path, listing)
     seen = {}
     for isolate in ("", None):
-        stub = AsyncMock(side_effect=lambda **kw: _check_run(kw["isolate"]))
-        probe_stub = _no_probe()
-        data = await _fan_out(ivy_verify, stub, probe_stub, isolate=isolate)
+        # Each call alone: inside progress_retention the second is the
+        # first's same call, answered with no run.
+        progress.clear()
+        stub = AsyncMock(side_effect=lambda **kw: check_run(kw["isolate"]))
+        probe_stub = no_probe()
+        data = await fan_out_actions(ivy_verify, stub, probe_stub, isolate=isolate)
         assert probe_stub.await_count == 0, f"isolate={isolate!r} ran the probe"
         seen[isolate] = (
             [(c.kwargs["isolate"], c.kwargs["action"]) for c in stub.await_args_list],
@@ -857,10 +831,102 @@ async def test_an_empty_isolate_takes_the_isolate_fan_out_exactly_as_none(tmp_pa
 
     # One key, too: on a fresh handler (an empty cache), an isolate="" fan-out
     # answers a later isolate=None one.
-    ivy_verify, _, _ = await _registered_with_probe(tmp_path, listing)
-    stub = AsyncMock(side_effect=lambda **kw: _check_run(kw["isolate"]))
-    first = await _fan_out(ivy_verify, stub, isolate="", use_cache=True)
-    hit = await _fan_out(ivy_verify, stub, isolate=None, use_cache=True)
+    ivy_verify, _, _ = await registered_with_probe(tmp_path, listing)
+    stub = AsyncMock(side_effect=lambda **kw: check_run(kw["isolate"]))
+    # A fresh table too: the loop's last run is this call's same call.
+    progress.clear()
+    first = await fan_out_actions(ivy_verify, stub, isolate="", use_cache=True)
+    # The first run's record ages out (progress_retention), so the second call
+    # reaches the verify cache, which this half pins.
+    progress.clear()
+    hit = await fan_out_actions(ivy_verify, stub, isolate=None, use_cache=True)
     assert first["cached"] is False
     assert hit["cached"] is True
     assert stub.await_count == 2
+
+
+# ---------------------------------------------------------------------------
+# 8. Ivy going missing during the call
+# ---------------------------------------------------------------------------
+
+
+async def test_ivy_gone_before_the_probe_answers_as_the_whole_file_check(tmp_path):
+    """Every Ivy module is gone; a later call runs at once, Ivy back."""
+    interpreter = leaving_ivy({"c": checkable_isolate("a", "b")})
+    ivy_verify = verify_on(interpreter, tmp_path / "parts")
+    call = {"fan_out": True, "isolate": "c"}
+
+    data = await verify_losing_ivy_before_any_run(ivy_verify, interpreter, **call)
+
+    assert interpreter.calls == [], "the probe started without Ivy"
+    assert (data["outcome"]["status"], data["outcome"]["reason"]) == (
+        _outcome.ERROR,
+        "environment_missing",
+    )
+    assert data["message"] == CHECK_REFUSAL
+    assert data == await whole_file_refusal(tmp_path / "whole")
+
+    interpreter.missing.clear()
+    again = payload(
+        await asyncio.wait_for(ivy_verify(relative_path="entry.ivy", **call), 5)
+    )
+    assert again["outcome"]["status"] == _outcome.PASS
+
+
+async def test_ivy_gone_before_every_action_answers_as_the_whole_file_check(tmp_path):
+    """Nothing is stored, dated or journalled; a later call runs, Ivy back."""
+    interpreter = leaving_ivy({"c": checkable_isolate("a", "b")}, after=1)
+    ivy_verify = verify_on(interpreter, tmp_path / "parts")
+    call = {"relative_path": "entry.ivy", "fan_out": True, "isolate": "c"}
+    call["use_cache"] = True
+
+    with (
+        patch.object(
+            verify_journal, "journal_verify_result", return_value=[]
+        ) as journal,
+        patch.object(verification, "_record_fingerprint") as dated,
+    ):
+        data = payload(await ivy_verify(**call))
+
+    assert [run.name for run in interpreter.calls] == ["public_action_probe"]
+    assert data == await whole_file_refusal(tmp_path / "whole")
+    assert (journal.call_count, dated.call_count) == (0, 0)
+
+    interpreter.missing.clear()
+    again = payload(await asyncio.wait_for(ivy_verify(**call), 5))
+    assert not again.get("cached")
+    assert again["outcome"]["status"] == _outcome.PASS
+
+
+async def test_ivy_gone_after_an_action_keeps_its_result_and_says_so(tmp_path):
+    interpreter = leaving_ivy({"c": checkable_isolate("a", "b", "z")}, after=2)
+    ivy_verify = verify_on(interpreter, tmp_path / "parts")
+
+    data = payload(
+        await ivy_verify(relative_path="entry.ivy", fan_out=True, isolate="c")
+    )
+
+    out = data["outcome"]
+    assert (out["status"], out["reason"]) == (_outcome.INCOMPLETE, "aborted")
+    assert out["detail"] == (
+        f"the public actions of isolate c: b: aborted; z: aborted; {CHECK_REFUSAL}"
+    )
+    assert out["evidence"]["subjects"] == ["a"]
+    assert out["evidence"]["unevaluated"] == ["b", "z"]
+    assert data["check_results"]["passed"] == 1
+    assert [row["status"] for row in data["runs"]] == ["PASS"] + ["INCOMPLETE"] * 2
+
+
+async def test_a_refuted_action_still_wins_once_ivy_is_gone(tmp_path):
+    interpreter = leaving_ivy(
+        {"c": checkable_isolate("a", "b")}, after=2, failing={"a"}
+    )
+    ivy_verify = verify_on(interpreter, tmp_path / "parts")
+
+    data = payload(
+        await ivy_verify(relative_path="entry.ivy", fan_out=True, isolate="c")
+    )
+
+    out = data["outcome"]
+    assert (out["status"], out["reason"]) == (_outcome.FAIL, "check_failed")
+    assert out["detail"].endswith(CHECK_REFUSAL)

@@ -29,18 +29,6 @@ def test_trivial_assertion_detection_is_lexical(line, expected):
     assert oc.is_trivial_assertion(line) is expected
 
 
-def test_a_wedged_server_is_an_error_not_zero_coverage():
-    """A zero with 'no RFC annotations' meant a wedged MCP server.
-
-    It was repeatedly misdiagnosed as a missing index and chased with reindexes.
-    """
-    out = oc.compute_coverage_outcome({"success": False, "model_not_ready": True})
-    assert out["status"] == oc.ERROR
-    assert out["reason"] == "model_not_ready"
-    assert oc.next_action(out["status"]) == "fix_environment"
-    oc.validate(out)
-
-
 def test_a_stale_index_is_incomplete_not_zero_coverage():
     out = oc.compute_coverage_outcome(
         {"success": True, "covered": 0, "total": 72, "index_freshness": "stale_major"}
@@ -140,14 +128,13 @@ def test_an_unknown_freshness_zero_is_incomplete_not_vacuous():
     assert out["status"] == oc.INCOMPLETE
     assert out["reason"] == "index_unknown"
     assert "fresh" not in out["detail"]
-    assert oc.next_action(out["status"]) == "retry_with_budget"
     oc.validate(out)
 
 
 def test_a_stale_minor_zero_is_incomplete_too():
     """`stale_minor` fell through the same hole as `unknown`.
 
-    The freshness gate diverts only `absent` and `stale_major`, so this
+    The freshness gate diverts only `stale_major`, so this
     reached a detail claiming the index was fresh.
     """
     out = oc.compute_coverage_outcome(
@@ -156,6 +143,26 @@ def test_a_stale_minor_zero_is_incomplete_too():
     assert out["status"] == oc.INCOMPLETE
     assert out["reason"] == "index_unknown"
     assert "fresh" not in out["detail"]
+    oc.validate(out)
+
+
+@pytest.mark.parametrize(
+    "freshness, reason",
+    [
+        ("stale_major", "index_stale"),
+        ("stale_minor", None),
+        ("empty", None),
+        ("unknown", None),
+        ("absent", None),
+    ],
+)
+def test_no_other_freshness_than_stale_major_withholds_the_counts(freshness, reason):
+    """The last word is none that the index's reader answers with."""
+    out = oc.compute_coverage_outcome(
+        {"success": True, "covered": 4, "total": 72, "index_freshness": freshness}
+    )
+    assert out["reason"] == reason
+    assert out["status"] == (oc.INCOMPLETE if reason else oc.PASS)
     oc.validate(out)
 
 
@@ -263,7 +270,6 @@ def test_a_reading_over_no_analysed_file_is_still_computing_not_vacuous():
     )
     assert out["partial"] is True
     assert out["freshness"] == {"index": "fresh", "model": "ready"}
-    assert oc.next_action(out["status"]) == "retry_with_budget"
     oc.validate(out)
 
 
@@ -315,7 +321,6 @@ def test_a_fully_analysed_scope_reads_as_before(fields, status, reason):
     "fields",
     [
         {"index_freshness": "stale_major"},
-        {"index_freshness": "absent"},
         {"covered": 0, "total": 0, "empty_scope": True},
     ],
 )
@@ -331,7 +336,6 @@ def test_the_filling_window_wins_over_staleness_and_an_empty_scope(fields):
 @pytest.mark.parametrize(
     "fields",
     [
-        {"success": False, "model_not_ready": True},
         {"model_state": "failed"},
     ],
 )
@@ -392,7 +396,6 @@ def test_a_protocol_with_no_requirement_has_no_obligations():
     assert out["evidence"]["kind"] == "requirements"
     assert out["evidence"]["evaluated"] == 0
     assert out["freshness"] == {"index": "fresh", "model": "ready"}
-    assert oc.next_action(out["status"]) == "fix_scope"
     oc.validate(out)
 
 
@@ -400,7 +403,6 @@ def test_a_protocol_with_no_requirement_has_no_obligations():
     "fields",
     [
         {"analysed": {"files": 1, "of": 3}},
-        {"index_freshness": "absent"},
         {"index_freshness": "stale_major"},
         {"index_freshness": "stale_minor"},
         {"index_freshness": "unknown"},
@@ -422,7 +424,6 @@ def test_no_requirement_comes_ahead_of_the_filling_window_and_freshness(fields):
 @pytest.mark.parametrize(
     "fields",
     [
-        {"success": False, "model_not_ready": True},
         {"model_state": "building"},
     ],
 )

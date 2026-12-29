@@ -13,7 +13,6 @@ every manifest load calls and which stays structural and offline.
 
 from __future__ import annotations
 
-import logging
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -21,8 +20,9 @@ from typing import Any, Dict, List, Optional
 
 from ivy_lsp.core.rfc.fetcher import FetchError, rfc_number
 from ivy_lsp.core.rfc.service import RfcOfflineError, RfcService
+from ivy_lsp.infra.observability import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 _WHITESPACE_RE = re.compile(r"\s+")
 

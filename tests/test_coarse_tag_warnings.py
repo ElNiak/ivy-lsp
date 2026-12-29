@@ -7,8 +7,11 @@ the sites the warnings name. Each distinct such tag gets one warning naming how
 many sites carry it, and the warnings are sorted by tag. A coarse tag's warning
 tells the requirements no tag in the reading credits from those an exact tag in
 the reading already credits, by coverage's own credit: after the trivial-witness
-demotion, and from the reply's own reading only. ``compute_coverage``, which the
-Language Server's monitoring panel calls, builds the same warnings.
+demotion, and from the reply's own reading only. A reply carries them as
+``tag_warnings`` entries (tag, kind, count, sites, text), never in ``warnings``;
+each entry says the same sentence
+(``tag_warning_sentence``). ``compute_coverage``, which the Language Server's
+monitoring panel calls, builds the same sentences.
 """
 
 import json
@@ -17,7 +20,7 @@ from pathlib import Path
 import pytest
 
 from ivy_lsp.core.semantic.nodes import RfcAnnotation, RfcRequirement
-from ivy_lsp.core.semantic.rfc_annotations import compute_coverage
+from ivy_lsp.core.semantic.rfc_annotations import compute_coverage, tag_warning_sentence
 from tests.helpers.mcp_helpers import extract_text, get_mcp_app
 
 
@@ -64,6 +67,15 @@ async def _reply(root: Path, mode: str, **args) -> dict:
 
 def _tag_warnings(warnings: list[str]) -> list[str]:
     return [w for w in warnings if w.startswith(("Coarse tag [", "Unresolvable tag ["))]
+
+
+def _tag_sentences(data: dict) -> list[str]:
+    """A reply's tag warnings, each as the sentence the monitoring panel reads.
+
+    None stays in ``warnings``: each is said once, as its entry.
+    """
+    assert _tag_warnings(data.get("warnings", [])) == []
+    return [tag_warning_sentence(entry) for entry in data.get("tag_warnings", [])]
 
 
 def _ann(tag: str, line: int, *, trivial: bool = False, file: str = "t.ivy"):
@@ -183,7 +195,7 @@ class TestOneUnitInBothModes:
 
         assert stats["coarse_matches"] == 2
         assert matrix["coarse_matches"] == 2
-        assert _tag_warnings(matrix.get("warnings", [])) == []
+        assert _tag_sentences(matrix) == []
 
 
 class TestOneWarningPerTag:
@@ -198,8 +210,10 @@ class TestOneWarningPerTag:
         data = await _reply(tmp_path, mode)
 
         assert data["coarse_matches"] == 5
-        # The tag warnings open the list, where the per-site ones stood.
-        assert data["warnings"][: len(_EVERY_KIND_WARNINGS)] == _EVERY_KIND_WARNINGS
+        assert _tag_sentences(data) == _EVERY_KIND_WARNINGS
+        # The coarse tag at two sites names both.
+        by_tag = {entry["tag"]: entry for entry in data["tag_warnings"]}
+        assert by_tag["rfc9000:6"]["count"] == len(by_tag["rfc9000:6"]["sites"]) == 2
 
     def test_compute_coverage_builds_the_same_warnings(self):
         anns = [_ann(tag, line) for line, tag in enumerate(_EVERY_KIND_TAGS)]
@@ -210,9 +224,7 @@ class TestOneWarningPerTag:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("mode", ["stats", "matrix"])
-    async def test_with_no_manifest_the_tag_warnings_still_come_first(
-        self, tmp_path, mode
-    ):
+    async def test_with_no_manifest_one_warning_counts_every_site(self, tmp_path, mode):
         _write_monitor(
             tmp_path, "monitor", [_check("rfc9000:4.1"), _check("rfc9000:4.1")]
         )
@@ -220,12 +232,11 @@ class TestOneWarningPerTag:
         data = await _reply(tmp_path, mode)
 
         assert data["coarse_matches"] == 2
-        assert data["warnings"][:2] == [
-            "Unresolvable tag [rfc9000:4.1] (2 sites) does not match any requirement "
-            "in the manifest, exactly or by prefix.",
-            "RFC annotations found but no requirement manifests loaded. "
-            "Coverage cannot be computed.",
-        ]
+        assert _tag_sentences(data) == []
+        assert data["warnings"][0] == (
+            "2 RFC tag sites (rfc9000) name no requirement of the workspace: no "
+            "requirements manifest of the workspace lists one."
+        )
 
 
 class TestCreditIsTheReadingsCoverage:
@@ -244,7 +255,7 @@ class TestCreditIsTheReadingsCoverage:
         data = await _reply(tmp_path, mode)
 
         assert data["vacuous_requirements"] == ["rfc9000:5.1"]
-        assert _tag_warnings(data["warnings"]) == [_NONE_CREDITED_5]
+        assert _tag_sentences(data) == [_NONE_CREDITED_5]
 
     def test_compute_coverage_takes_the_demoted_credit_too(self):
         anns = [_ann("rfc9000:5.1", 0, trivial=True), _ann("rfc9000:5", 1)]
@@ -266,5 +277,5 @@ class TestCreditIsTheReadingsCoverage:
         whole = await _reply(tmp_path, mode)
 
         assert scoped["scope_reading"]["read_as"] == "file"
-        assert _tag_warnings(scoped["warnings"]) == [_NONE_CREDITED_5]
-        assert _tag_warnings(whole["warnings"]) == [_SOME_CREDITED_5]
+        assert _tag_sentences(scoped) == [_NONE_CREDITED_5]
+        assert _tag_sentences(whole) == [_SOME_CREDITED_5]

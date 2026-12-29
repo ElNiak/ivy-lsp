@@ -33,7 +33,14 @@ if TYPE_CHECKING:
 
 @dataclass
 class TypeAnnotation:
-    """Type information extracted from an AST declaration."""
+    """Type information extracted from an AST declaration.
+
+    An action's annotation has ``sort_name`` ``"action"``, which marks it as an
+    action; ``params`` holds each formal parameter as ``name:sort``, and
+    ``return_sort``, despite its name, every formal return the same way, joined
+    by ``", "`` (``ok:bool``, ``a:t, b:u``): the text the converter keeps from a
+    row's ``returns (…)``. Neither carries the ``fml:`` prefix of Ivy's parse.
+    """
 
     name: str
     qualified_name: str

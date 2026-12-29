@@ -12,130 +12,12 @@ from lsprotocol import types as lsp
 from lsprotocol.types import SymbolKind
 
 from ivy_lsp.core.parsing.symbols import IvySymbol
+from ivy_lsp.core.parsing.token_stream import reserved_words
 from ivy_lsp.infra.utils import uri_to_path
 from ivy_lsp.infra.utils.scope_ranking import label_row_ranker, rank_by_scope
 from ivy_lsp.lsp.navigation.hover import detail_with_keyword
 
 MAX_COMPLETIONS = 300
-
-# Load keywords from ivy lexer with frozen fallback.
-try:
-    from ivy.ivy_lexer import all_reserved
-
-    IVY_KEYWORDS: List[str] = sorted(all_reserved.keys())
-except ImportError:
-    IVY_KEYWORDS = [
-        "action",
-        "after",
-        "alias",
-        "around",
-        "assert",
-        "assume",
-        "attribute",
-        "axiom",
-        "before",
-        "call",
-        "class",
-        "common",
-        "concept",
-        "conjecture",
-        "constructor",
-        "debug",
-        "decreases",
-        "definition",
-        "delegate",
-        "derived",
-        "destructor",
-        "else",
-        "ensure",
-        "ensures",
-        "entry",
-        "eventually",
-        "execute",
-        "exists",
-        "explicit",
-        "export",
-        "extract",
-        "false",
-        "field",
-        "finite",
-        "for",
-        "forall",
-        "forget",
-        "fresh",
-        "from",
-        "function",
-        "ghost",
-        "global",
-        "globally",
-        "if",
-        "implement",
-        "implementation",
-        "import",
-        "in",
-        "include",
-        "individual",
-        "init",
-        "instance",
-        "instantiate",
-        "interpret",
-        "invariant",
-        "isa",
-        "isolate",
-        "let",
-        "local",
-        "macro",
-        "match",
-        "maximizing",
-        "method",
-        "minimizing",
-        "mixin",
-        "mixord",
-        "module",
-        "named",
-        "null",
-        "object",
-        "of",
-        "old",
-        "parameter",
-        "params",
-        "private",
-        "process",
-        "progress",
-        "proof",
-        "property",
-        "relation",
-        "rely",
-        "require",
-        "requires",
-        "returns",
-        "scenario",
-        "schema",
-        "set",
-        "some",
-        "specification",
-        "state",
-        "struct",
-        "subclass",
-        "tactic",
-        "temporal",
-        "template",
-        "theorem",
-        "this",
-        "thunk",
-        "trigger",
-        "true",
-        "trusted",
-        "type",
-        "unfold",
-        "unprovable",
-        "update",
-        "using",
-        "var",
-        "variant",
-        "while",
-        "with",
-    ]
 
 
 class CompletionContext(enum.Enum):
@@ -400,7 +282,7 @@ def _general_completions(
     seen: Set[str] = set(rows_by_label)
 
     # Keywords
-    for kw in IVY_KEYWORDS:
+    for kw in sorted(reserved_words()):
         if kw in seen:
             continue
         if lower_prefix and not kw.startswith(lower_prefix):
@@ -435,7 +317,7 @@ def _gather_label_rows(
 
 
 def _detect_block_type(source_lines: List[str], line: int) -> str:
-    """Scan backwards from *line* to find if cursor is in a before/after/around block."""
+    """Scan back from *line* to find if cursor is in a before/after/around block."""
     for i in range(line, -1, -1):
         stripped = source_lines[i].strip()
         if re.match(r"^before\s+", stripped):

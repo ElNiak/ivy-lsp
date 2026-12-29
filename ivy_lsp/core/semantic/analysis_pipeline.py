@@ -32,6 +32,8 @@ from typing import (
     Tuple,
 )
 
+from ivy_lsp.infra.observability import get_logger
+
 if TYPE_CHECKING:
     from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel
 
@@ -41,7 +43,6 @@ from ivy_lsp.core.adapters.protocols import (
     IParserAdapter,
 )
 from ivy_lsp.core.compilation.ir import COMPILE_CAUSES, COMPILE_MARKERS
-from ivy_lsp.core.semantic.edges import SemanticEdgeType
 from ivy_lsp.core.semantic.model import SemanticModel
 from ivy_lsp.core.semantic.nodes import SymbolNode, TypeNode
 from ivy_lsp.core.semantic.rfc_annotations import parse_file_rfc_annotations
@@ -58,7 +59,7 @@ from ivy_lsp.infra.observability.core import (
     waits_scope,
 )
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 _T3_MAX_RESULTS = 100
@@ -391,6 +392,32 @@ class _BulkCompileRun:
         }
 
 
+def _lexer_tier_nodes(source: str, filepath: str) -> List[Any]:
+    """The model's nodes for the rows the lexer tier reads of a text Ivy cannot parse.
+
+    The rows are read and converted as an index build reads and converts them
+    (``TieredExtractor`` without its parser tier, then
+    :func:`~ivy_lsp.core.parsing.symbol_to_model.populate_model_from_symbols`),
+    so a live model and a stored one hold the same declarations of the file.
+
+    Args:
+        source: The file's text.
+        filepath: Its absolute path.
+
+    Returns:
+        The nodes, labelled ``tier2``; none when no tier reads any.
+    """
+    from ivy_lsp.core.parsing.symbol_to_model import populate_model_from_symbols
+    from ivy_lsp.core.parsing.tiered_extractor import TieredExtractor
+
+    extraction = TieredExtractor(skip_tier1=True).extract(source, filepath)
+    scratch = SemanticModel()
+    populate_model_from_symbols(
+        scratch, extraction.symbols, filepath, extraction.tier_used
+    )
+    return scratch.get_nodes_in_file(filepath)
+
+
 class AnalysisPipeline:
     """Orchestrates the three analysis tiers feeding into a SemanticModel."""
 
@@ -472,7 +499,10 @@ class AnalysisPipeline:
             self._tier2_files -= filepaths
 
     def reset_tracking(self) -> None:
-        """Clear all tracking sets and the latest pass's failures (full re-analysis fallback)."""
+        """Clear all tracking sets and the latest pass's failures.
+
+        The bulk pass calls it when it falls back to a full re-analysis.
+        """
         with self._state_lock:
             self._tier1_files.clear()
             self._tier2_files.clear()
@@ -573,7 +603,7 @@ class AnalysisPipeline:
         Each file's record says what its rows were last made from: the text an
         analysis read, or the file a stored index was built from. The disk is
         read now, as the bulk pass reads it, and compared with that record. A
-        file gone from disk is included; a file with no record never is.
+        file that cannot be read as text is included; one with no record never is.
 
         Returns:
             The files' paths, sorted.
@@ -588,7 +618,7 @@ class AnalysisPipeline:
                 try:
                     with open(filepath) as f:
                         same = _text_digest(f.read()) == digest
-                except OSError:
+                except (OSError, UnicodeDecodeError):
                     same = False
             if not same:
                 differing.append(filepath)
@@ -625,15 +655,13 @@ class AnalysisPipeline:
             channel="analysis",
             payload={"filepath": filepath},
         ):
-            edges: List[Tuple[str, SemanticEdgeType, str]] = []
-
             # RFC annotation parsing from comments
             annotations = parse_file_rfc_annotations(source, filepath)
 
             self._model.update_file(
                 filepath,
                 list(annotations),
-                edges,
+                [],
                 "tier1",
                 text_digest=_text_digest(source),
             )
@@ -668,8 +696,10 @@ class AnalysisPipeline:
         - Parse with parser_adapter, unless *parse_result* is handed in: a
           handed parse is used as it is, a failed one included, so a text
           that does not parse is not parsed a second time
+        - A text the parser fails on keeps the rows the lexer tier reads of it
+          (:func:`_lexer_tier_nodes`), as the stored index does, since Tier 2's
+          nodes replace the file's Tier 1 ones
         - Extract type info with enrichment_adapter
-        - Build cross-reference edges (HAS_PARAM)
         - Include RFC annotations (reused from T1 via *rfc_annotations*, or
           re-parsed if not provided)
         - Feed into model.update_file at tier2
@@ -693,7 +723,6 @@ class AnalysisPipeline:
             },
         ):
             nodes: List[Any] = []
-            edges: List[Tuple[str, SemanticEdgeType, str]] = []
 
             if parse_result is not None:
                 result = parse_result
@@ -701,50 +730,53 @@ class AnalysisPipeline:
                 result = self._parser.parse(source, filepath)
 
             if not result.success or result.ast is None:
-                logger.debug("Tier 2 parse failure for %s, RFC-only mode", filepath)
+                logger.debug(
+                    "Tier 2 parse failure for %s: the lexer tier's rows", filepath
+                )
+                nodes.extend(_lexer_tier_nodes(source, filepath))
             if result.success and result.ast is not None:
+                from ivy_lsp.core.parsing.symbol_to_model import _node_id
+
                 # Extract type info
                 type_annotations = self._enrichment.extract_type_info(
                     result.ast, filepath, source
                 )
                 for ta in type_annotations:
-                    if ta.is_enum or ta.sort_name != "action":
+                    # An annotation's line is 0-based, a node's 1-based. An
+                    # annotation's 0 is taken as unknown, and a node's 0 says so
+                    # too: the first line is ``#lang``'s, and a declaration there,
+                    # in a text without ``#lang``, counts as unknown with them.
+                    line = ta.line + 1 if ta.line else 0
+                    if ta.is_enum or ta.sort_name not in ("action", "module"):
                         node: Any = TypeNode(
-                            id=f"{filepath}:{ta.line}:{ta.name}",
+                            id=_node_id(filepath, line, ta.qualified_name, "type"),
                             name=ta.name,
                             qualified_name=ta.qualified_name,
                             file=filepath,
-                            line=ta.line,
+                            line=line,
                             sort_name=ta.sort_name,
                             is_enum=ta.is_enum,
                             variants=ta.variants,
                             tier="tier2",
                         )
                     else:
+                        # An action and a module have no sort name, as the
+                        # converter writes them; the annotation's only marks
+                        # the kind.
                         node = SymbolNode(
-                            id=f"{filepath}:{ta.line}:{ta.name}",
+                            id=_node_id(filepath, line, ta.qualified_name, "symbol"),
                             name=ta.name,
                             qualified_name=ta.qualified_name,
-                            kind="action",
+                            kind=ta.sort_name,
                             file=filepath,
-                            line=ta.line,
-                            sort_name=ta.sort_name,
+                            line=line,
+                            sort_name=None,
                             arity=ta.arity,
                             params=ta.params,
                             return_sort=ta.return_sort,
                             tier="tier2",
                         )
                     nodes.append(node)
-
-                    # Wire HAS_PARAM edges for actions with parameters
-                    if hasattr(node, "params") and node.params:
-                        for param in node.params:
-                            # param format: "name:sort"
-                            if ":" in param:
-                                sort_part = param.split(":", 1)[1]
-                                edges.append(
-                                    (node.id, SemanticEdgeType.HAS_PARAM, sort_part)
-                                )
 
             # Reuse RFC annotations from T1 when provided; otherwise re-parse.
             if rfc_annotations is not None:
@@ -755,7 +787,7 @@ class AnalysisPipeline:
                 nodes.append(ann)
 
             self._model.update_file(
-                filepath, nodes, edges, "tier2", text_digest=_text_digest(source)
+                filepath, nodes, [], "tier2", text_digest=_text_digest(source)
             )
         with self._state_lock:
             self._tier2_files.add(filepath)
@@ -764,15 +796,10 @@ class AnalysisPipeline:
             category=LogCategory.MILESTONE,
             phase="tier2",
             message="Tier 2 complete",
-            data={"filepath": filepath, "nodes": len(nodes), "edges": len(edges)},
+            data={"filepath": filepath, "nodes": len(nodes)},
             level=logging.INFO,
         )
-        logger.debug(
-            "Tier 2 complete for %s: %d nodes, %d edges",
-            filepath,
-            len(nodes),
-            len(edges),
-        )
+        logger.debug("Tier 2 complete for %s: %d nodes", filepath, len(nodes))
         return result
 
     # -- Tier 3 ----------------------------------------------------------------
@@ -927,7 +954,8 @@ class AnalysisPipeline:
 
         Args:
             filepaths: Absolute paths to ``.ivy`` files.
-            progress_callback: Called after each file with (completed, total, current_file).
+            progress_callback: Called after each file with (completed, total,
+                current_file).
             cancel_event: If set, the batch aborts early. A newer pass stops
                 it too.
             include_t2: When *False*, only T1 runs (~5x faster), on every
@@ -1174,7 +1202,8 @@ class AnalysisPipeline:
 
         A parse that raises or returns ``success=False`` is a ``parse_error``
         and the file is not counted in ``t2_completed``; ``run_tier2`` still
-        runs so its RFC-only fallback populates the model.
+        runs so its fallback (the RFC annotations and the lexer tier's rows)
+        populates the model.
         """
         parse_result = None
         parse_ok = True
@@ -1364,7 +1393,7 @@ class AnalysisPipeline:
         ``queue_timeout`` result stops submission: when a file is left
         unsubmitted the run is aborted, and the outstanding submissions
         drain.  A start line logs the run's estimate, and every notification
-        carries it.
+        carries it.  A cancel that comes before that line leaves out both.
 
         The run finishes exactly once: when submission has ended and every
         submitted file has completed.  That is checked in each callback and
@@ -1383,8 +1412,9 @@ class AnalysisPipeline:
                 throttled progress and at the finish; *filepath* is None when
                 the finish comes after the submission loop.
             cancel_event: If set, no further compilations are submitted.  It
-                is read before every submission, and at least every 0.5 s
-                while the window is full.
+                is read before each file's cache look-up for the estimate,
+                before every submission, and at least every 0.5 s while the
+                window is full.
         """
         if self._compiler_manager is None:
             logger.info("Bulk T3 skipped: no CompilerManager available")
@@ -1588,7 +1618,7 @@ class AnalysisPipeline:
 
         try:
             # Inside the try, so an error here still finishes the run.
-            run.estimate = self._log_bulk_t3_start(test_files)
+            run.estimate = self._log_bulk_t3_start(test_files, _cancelled)
             for test_file in test_files:
                 with self._state_lock:
                     # submitted - completed is exact here: submitted moves
@@ -1660,7 +1690,9 @@ class AnalysisPipeline:
             if is_final:
                 _finish(None, None, stale_final=False)
 
-    def _log_bulk_t3_start(self, test_files: List[str]) -> Dict[str, Any]:
+    def _log_bulk_t3_start(
+        self, test_files: List[str], cancelled: Callable[[], bool]
+    ) -> Optional[Dict[str, Any]]:
         """Log the bulk T3 start line and return the run's estimate payload.
 
         Files with a live cache entry are left out of the estimate (69 Q5).
@@ -1668,15 +1700,20 @@ class AnalysisPipeline:
 
         Args:
             test_files: The run's files (non-empty).
+            cancelled: Says whether the run was cancelled; it cuts short the
+                count of the cached files.
 
         Returns:
-            The ``ivy/compilationProgress`` estimate: ``files`` (to compile),
-            ``seconds``, ``workers``, ``perFileSeconds`` and ``basis``
-            (``"measured"`` or ``"seed"``).
+            None, and no line is logged, when the run was cancelled by the end
+            of that count.  Else the ``ivy/compilationProgress`` estimate:
+            ``files`` (to compile), ``seconds``, ``workers``,
+            ``perFileSeconds`` and ``basis`` (``"measured"`` or ``"seed"``).
         """
         manager = self._compiler_manager
         files = len(test_files)
-        cached = manager.cached_count(test_files)
+        cached = manager.cached_count(test_files, cancelled)
+        if cancelled():
+            return None  # the count may be partial, and nothing will compile
         to_compile = files - cached
         workers = manager.get_stats()["maxConcurrent"]
         with self._state_lock:

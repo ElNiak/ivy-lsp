@@ -9,47 +9,31 @@ server-level wrapper ``_start_bulk_compilation_via_pipeline`` that:
 * collects test files from the ScopedRequirementModel
 * delegates to pipeline.run_bulk_tier3
 * sends ``ivy/compilationProgress`` notifications via ``_send_compilation_progress``
+
+They also verify how the server's loop holds the compile that ``ivy/recompileAll``
+starts: the end of the loop tells it to stop, and its failure is logged, as is a
+start the loop's executor refuses.
 """
 
 from __future__ import annotations
 
+import asyncio
+import gc
+import logging
 import threading
 import types
+import weakref
 from unittest.mock import MagicMock
 
+from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel, TestScope
 from ivy_lsp.core.compilation.ir import ActionIR, CompiledModuleIR
 from ivy_lsp.core.semantic.analysis_pipeline import AnalysisPipeline
 from ivy_lsp.core.semantic.model import SemanticModel
 from ivy_lsp.infra.config import reset_config
+from ivy_lsp.lsp.server import IvyLanguageServer
+from tests.helpers.fake_compiler_manager import FakeCompilerManager
 
-
-class FakeCompilerManager:
-    """CompilerManager stub that calls back immediately."""
-
-    def __init__(self, results=None):
-        self._results = results or {}
-        self.compile_calls = []
-
-    def compile_async(self, source, filepath, callback):
-        self.compile_calls.append(filepath)
-        ir = self._results.get(filepath, CompiledModuleIR.empty(filepath))
-        callback(ir)
-
-    def get_cached(self, filepath):
-        return self._results.get(filepath)
-
-    def cached_count(self, filepaths):
-        return sum(1 for f in filepaths if self.get_cached(f) is not None)
-
-    def get_stats(self):
-        return {
-            "cachedFiles": len(self._results),
-            "activeProcesses": 0,
-            "maxConcurrent": 1,
-        }
-
-    def shutdown(self):
-        pass
+WAIT = 5.0  # seconds: the bound on every wait in this file
 
 
 class FakeIndexer:
@@ -83,8 +67,6 @@ class TestBulkCompilationViaPipeline:
 
     def _make_server(self, test_files=None, compile_results=None):
         """Build a minimal server-like object for testing."""
-        from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel, TestScope
-
         graph = ScopedRequirementModel()
         if test_files:
             for tf in test_files:
@@ -119,16 +101,14 @@ class TestBulkCompilationViaPipeline:
         server.work_done_progress = MagicMock()
 
         # Bind the actual server methods
-        from ivy_lsp.lsp.server import IvyLanguageServer
-
         server._start_bulk_compilation_via_pipeline = types.MethodType(
             IvyLanguageServer._start_bulk_compilation_via_pipeline, server
         )
         server._send_compilation_progress = types.MethodType(
             IvyLanguageServer._send_compilation_progress, server
         )
-        server._make_progress_callback = types.MethodType(
-            IvyLanguageServer._make_progress_callback, server
+        server.make_progress_callback = types.MethodType(
+            IvyLanguageServer.make_progress_callback, server
         )
         server._send_model_ready_notification = lambda: None
 
@@ -288,3 +268,116 @@ class TestBulkCompilationViaPipeline:
         assert state_after["bulkCompileRunning"] is False
         assert state_after["bulkCompileTotal"] == 1
         assert state_after["bulkCompileCompleted"] == 1
+
+
+class TestRecompileAll:
+    """``ivy/recompileAll`` as the server's own loop runs it."""
+
+    def _handler(self, monkeypatch, run_bulk_tier3):
+        """Make a server with one test file, whose compile is *run_bulk_tier3*.
+
+        Returns the server and its ``ivy/recompileAll`` handler.
+        """
+        graph = ScopedRequirementModel()
+        graph.register_test_scope(
+            TestScope(
+                test_file="/ws/a_test.ivy",
+                include_closure=frozenset(["/ws/a_test.ivy"]),
+                exported_actions=frozenset(),
+                imported_actions=frozenset(),
+                tester_role="client",
+                kind="entry_point",
+            )
+        )
+        pipeline = MagicMock()
+        pipeline.get_pipeline_state.return_value = {}
+        pipeline.run_bulk_tier3.side_effect = run_bulk_tier3
+        monkeypatch.setattr(IvyLanguageServer, "indexer", FakeIndexer(graph))
+        monkeypatch.setattr(IvyLanguageServer, "analysis_pipeline", pipeline)
+        server = IvyLanguageServer()
+        return server, server.protocol.fm.features["ivy/recompileAll"]
+
+    @staticmethod
+    async def _to_its_end(handler):
+        """Send the request, then keep the loop until the compile has ended."""
+        await handler()
+        await asyncio.wait(asyncio.all_tasks() - {asyncio.current_task()})
+
+    def test_the_end_of_the_loop_stops_it(self, monkeypatch):
+        """A client that closes stdin sends no ``shutdown``: the loop just ends."""
+        told_to_stop = []
+
+        def compile_until_told(_files, *, cancel_event, **_kwargs):
+            told_to_stop.append(cancel_event.wait(WAIT))
+
+        server, handler = self._handler(monkeypatch, compile_until_told)
+        reply = asyncio.run(handler())  # the loop ends right after the reply
+
+        # The loop's end waited for the compile, and the stop reached it.
+        assert told_to_stop == [True]
+        assert (reply["success"], reply["testFileCount"]) == (True, 1)
+        assert server.shutdown_event.is_set()
+        assert server.bulk_analysis_cancel.is_set()
+
+    def test_it_sets_no_stop_event_when_it_ends_first(self, monkeypatch):
+        server, handler = self._handler(monkeypatch, lambda *_args, **_kwargs: None)
+
+        asyncio.run(self._to_its_end(handler))
+
+        server.analysis_pipeline.run_bulk_tier3.assert_called_once()
+        assert not server.shutdown_event.is_set()
+        assert not server.bulk_analysis_cancel.is_set()
+
+    def test_an_ended_one_is_not_kept(self, monkeypatch):
+        _server, handler = self._handler(monkeypatch, lambda *_args, **_kwargs: None)
+
+        async def serve():
+            await handler()
+            (task,) = asyncio.all_tasks() - {asyncio.current_task()}
+            await task
+            return weakref.ref(task)
+
+        ended = asyncio.run(serve())
+        gc.collect()
+
+        assert ended() is None
+
+    def test_its_failure_is_logged(self, monkeypatch, caplog):
+        def fail(*_args, **_kwargs):
+            raise RuntimeError("no compiler here")
+
+        _server, handler = self._handler(monkeypatch, fail)
+        asyncio.run(self._to_its_end(handler))
+
+        self._assert_failure_logged(caplog, "no compiler here")
+
+    def test_its_failure_after_a_stop_is_logged(self, monkeypatch, caplog):
+        def fail_once_told(_files, *, cancel_event, **_kwargs):
+            assert cancel_event.wait(WAIT)
+            raise RuntimeError("no compiler here")
+
+        _server, handler = self._handler(monkeypatch, fail_once_told)
+        asyncio.run(handler())
+
+        self._assert_failure_logged(caplog, "no compiler here")
+
+    def test_a_refusal_by_the_executor_is_warned_about(self, monkeypatch, caplog):
+        """The loop is ending: the reply is sent, so a warning says nothing ran."""
+        server, handler = self._handler(monkeypatch, lambda *_args, **_kwargs: None)
+
+        async def serve():
+            await asyncio.get_running_loop().shutdown_default_executor()
+            await self._to_its_end(handler)
+
+        asyncio.run(serve())
+
+        server.analysis_pipeline.run_bulk_tier3.assert_not_called()
+        (record,) = [r for r in caplog.records if r.levelno >= logging.WARNING]
+        assert record.levelno == logging.WARNING
+        assert "ivy/recompileAll not started" in record.getMessage()
+
+    @staticmethod
+    def _assert_failure_logged(caplog, reason):
+        (record,) = [r for r in caplog.records if r.levelno >= logging.ERROR]
+        assert record.getMessage() == "Recompilation failed"
+        assert str(record.exc_info[1]) == reason

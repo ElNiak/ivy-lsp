@@ -191,8 +191,8 @@ class TestTheLayerPartitionStays:
 
     def _resolver(self):
         return SimpleNamespace(
-            _file_to_layer={HERE: "a", self.ONE: "a", self.THREE: "b"},
-            _layer_by_id={
+            file_to_layer={HERE: "a", self.ONE: "a", self.THREE: "b"},
+            layer_by_id={
                 "a": SimpleNamespace(depends_on=[]),
                 "b": SimpleNamespace(depends_on=[]),
             },

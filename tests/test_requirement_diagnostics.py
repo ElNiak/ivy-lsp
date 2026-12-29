@@ -1,17 +1,9 @@
 """Tests for requirement diagnostics (ivy_lsp.lsp.diagnostics.publisher)."""
 
 import os
-import sys
-from pathlib import Path
 from unittest.mock import MagicMock
 
-import pytest
-from lsprotocol import types as lsp
 from lsprotocol.types import DiagnosticSeverity
-
-IVY_ROOT = Path(__file__).resolve().parent.parent
-if str(IVY_ROOT) not in sys.path:
-    sys.path.insert(0, str(IVY_ROOT))
 
 from ivy_lsp.core.analysis.requirement_graph import (
     EdgeType,
@@ -93,7 +85,7 @@ class TestIncludeChainPropagation:
             kind="require",
             formula_text="x > 0",
             line=5,
-            col=0,
+            start_col=0,
             file=other_file,
             monitor_action="foo.step",
             mixin_kind="before",
@@ -155,7 +147,7 @@ class TestIncludeChainPropagation:
             kind="ensure",
             formula_text="result = expected",
             line=3,
-            col=0,
+            start_col=0,
             file=other_file,
             monitor_action="bar.check",
             mixin_kind="after",
@@ -192,7 +184,7 @@ class TestIncludeChainPropagation:
             kind="require",
             formula_text="true",
             line=1,
-            col=0,
+            start_col=0,
             file="/other.ivy",
             monitor_action="foo.step",
             mixin_kind="before",
@@ -221,7 +213,7 @@ class TestIncludeChainPropagation:
                     kind="require",
                     formula_text=f"r{i}",
                     line=i,
-                    col=0,
+                    start_col=0,
                     file=types_file,
                     monitor_action="foo.step",
                     mixin_kind="before",
@@ -234,7 +226,7 @@ class TestIncludeChainPropagation:
                 kind="ensure",
                 formula_text="s0",
                 line=0,
-                col=0,
+                start_col=0,
                 file=utils_file,
                 monitor_action="bar.check",
                 mixin_kind="after",
@@ -275,7 +267,7 @@ class TestIncludeChainPropagation:
                 kind="require",
                 formula_text="ra",
                 line=0,
-                col=0,
+                start_col=0,
                 file=a_file,
                 monitor_action="foo.step",
                 mixin_kind="before",
@@ -288,7 +280,7 @@ class TestIncludeChainPropagation:
                 kind="require",
                 formula_text="rs",
                 line=0,
-                col=0,
+                start_col=0,
                 file=shared_file,
                 monitor_action="foo.step",
                 mixin_kind="before",
@@ -301,7 +293,7 @@ class TestIncludeChainPropagation:
                 kind="ensure",
                 formula_text="rb",
                 line=0,
-                col=0,
+                start_col=0,
                 file=b_file,
                 monitor_action="bar.check",
                 mixin_kind="after",
@@ -362,7 +354,7 @@ class TestUnmonitoredAction:
             kind="require",
             formula_text="src ~= dst",
             line=5,
-            col=0,
+            start_col=0,
             file=filepath,
             monitor_action="send",
             mixin_kind="before",
@@ -421,7 +413,7 @@ class TestHighImpactStateVariable:
                 kind="require",
                 formula_text=f"connected(X{i},Y{i})",
                 line=i,
-                col=0,
+                start_col=0,
                 file=f,
                 monitor_action="foo.step",
                 mixin_kind="before",
@@ -463,7 +455,7 @@ class TestHighImpactStateVariable:
                 kind="require",
                 formula_text="connected(A,B)",
                 line=i + 10,
-                col=0,
+                start_col=0,
                 file=filepath,
                 monitor_action="foo.step",
                 mixin_kind="before",
@@ -489,7 +481,7 @@ class TestHighImpactStateVariable:
                 kind="require",
                 formula_text="status(X)",
                 line=i + 10,
-                col=0,
+                start_col=0,
                 file=filepath,
                 monitor_action="foo.step",
                 mixin_kind="before",
@@ -516,7 +508,7 @@ class TestHighImpactStateVariable:
                 kind="require",
                 formula_text="data(X)",
                 line=i,
-                col=0,
+                start_col=0,
                 file=f,
                 monitor_action="foo.step",
                 mixin_kind="before",
@@ -563,28 +555,25 @@ class TestComputeDiagnosticsIntegration:
         ]
         assert len(action_diags) >= 1
 
-    def test_compute_diagnostics_without_parser_still_has_req_diags(self):
-        """Even with parser=None, requirement diagnostics are emitted."""
+    def test_with_no_parser_and_no_parse_an_unmonitored_action_is_not_reported(self):
+        """With no parser and no parse only the structural checks run.
+
+        They find nothing in this text. The parse alone brings the hint: neither
+        call has a parser.
+        """
         filepath = _abs("test.ivy")
-        graph = RequirementGraph()
-
-        indexer = _make_indexer(graph=graph)
+        indexer = _make_indexer(graph=RequirementGraph())
         source = "#lang ivy1.7\n    action lonely(x:t)\n"
+        parsed = MagicMock(success=True, errors=[])
 
-        diags = compute_diagnostics(None, source, filepath, indexer=indexer)
-
-        action_diags = [
-            d
-            for d in diags
-            if d.severity == DiagnosticSeverity.Hint
-            and "has no requirement in scope" in d.message
+        with_a_parse = compute_diagnostics(
+            None, source, filepath, indexer=indexer, parse_result=parsed
+        )
+        assert "Action 'lonely' has no requirement in scope" in [
+            d.message for d in with_a_parse
         ]
-        # When parser is None, compute_diagnostics returns structural + req diags
-        # Requirement diagnostics should still be present
-        # Note: compute_diagnostics returns early when parser is None,
-        # so req diags are NOT included in that path.
-        # This test documents the current behavior.
-        assert isinstance(diags, list)
+
+        assert compute_diagnostics(None, source, filepath, indexer=indexer) == []
 
     def test_mixed_diagnostics_from_all_sources(self):
         """Structural, parse, and requirement diagnostics are all present."""
@@ -598,7 +587,7 @@ class TestComputeDiagnosticsIntegration:
             kind="require",
             formula_text="cond",
             line=1,
-            col=0,
+            start_col=0,
             file=other_file,
             monitor_action="foo.step",
             mixin_kind="before",
@@ -625,7 +614,8 @@ class TestComputeDiagnosticsIntegration:
 
         diags = compute_diagnostics(parser, source, filepath, indexer=indexer)
 
-        # Should have at least one include propagation diag and one unmonitored action diag
+        # Should have at least one include propagation diag and one
+        # unmonitored action diag
         sources = {d.source for d in diags}
         assert "ivy-semantic" in sources
 

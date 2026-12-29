@@ -18,7 +18,10 @@ from pathlib import Path
 import pytest
 from lsprotocol import types as lsp
 
+from ivy_lsp.core.diagnostics import get_active_mode
+from ivy_lsp.lsp.diagnostics.compute import compute_diagnostics
 from ivy_lsp.lsp.server import IvyLanguageServer
+from tests.helpers.mcp_helpers import extract_text, get_mcp_app
 
 _URI = "file:///workspace/spec.ivy"
 _PUBLISH = "textDocument/publishDiagnostics"
@@ -115,6 +118,109 @@ class TestPushGate:
         assert len(withheld) == 1
         assert _URI in withheld[0].getMessage()
         assert "pulls" in withheld[0].getMessage()
+
+
+def _diagnostic(severity: lsp.DiagnosticSeverity | None) -> lsp.Diagnostic:
+    return lsp.Diagnostic(
+        range=lsp.Range(lsp.Position(0, 0), lsp.Position(0, 1)),
+        message=severity.name if severity else "none",
+        severity=severity,
+    )
+
+
+def _one_of_each() -> list[lsp.Diagnostic]:
+    """One diagnostic of each severity, and one that names none."""
+    return [_diagnostic(severity) for severity in (*lsp.DiagnosticSeverity, None)]
+
+
+class TestThePushFollowsTheDiagnosticMode:
+    """A push holds what the ``diagnostic_mode`` setting shows, and is counted so."""
+
+    @pytest.mark.parametrize(
+        ("mode", "sent_messages"),
+        [
+            (None, ["Error", "Warning", "Information", "Hint", "none"]),
+            ("strict", ["Error", "Warning", "Information", "Hint", "none"]),
+            ("standard", ["Error", "Warning", "Information", "none"]),
+            ("basic", ["Error", "none"]),
+        ],
+    )
+    def test_a_push_holds_the_severities_the_mode_shows(
+        self, monkeypatch, caplog, mode, sent_messages
+    ):
+        monkeypatch.delenv("IVY_LSP_DIAGNOSTIC_MODE", raising=False)
+        if mode is not None:
+            monkeypatch.setenv("IVY_LSP_DIAGNOSTIC_MODE", mode)
+        sent: list = []
+        server = _server_sending_to(sent)
+        caplog.set_level(logging.DEBUG, logger="ivy_lsp.lsp.server")
+        given = _one_of_each()
+
+        server.text_document_publish_diagnostics(
+            lsp.PublishDiagnosticsParams(uri=_URI, version=7, diagnostics=given)
+        )
+
+        [(_method, params)] = sent
+        assert (params.uri, params.version) == (_URI, 7)
+        assert [d.message for d in params.diagnostics] == sent_messages
+        # The caller's list, which may be the cache's own, keeps every one.
+        assert given == _one_of_each()
+        assert any(
+            f"count={len(sent_messages)}" in r.getMessage() for r in caplog.records
+        )
+
+    def test_a_push_the_mode_empties_is_sent_to_clear_the_last_one(self, monkeypatch):
+        monkeypatch.setenv("IVY_LSP_DIAGNOSTIC_MODE", "basic")
+        sent: list = []
+        server = _server_sending_to(sent)
+
+        server.text_document_publish_diagnostics(
+            lsp.PublishDiagnosticsParams(
+                uri=_URI, diagnostics=[_diagnostic(lsp.DiagnosticSeverity.Hint)]
+            )
+        )
+
+        [(_method, params)] = sent
+        assert params.diagnostics == []
+        assert server.audit_summary()["diagnostics_published"] == 1
+
+    def test_a_mistyped_mode_sends_everything_and_warns_once(self, monkeypatch, caplog):
+        monkeypatch.setenv("IVY_LSP_DIAGNOSTIC_MODE", "standrad")
+        sent: list = []
+        server = _server_sending_to(sent)
+
+        for _ in range(3):
+            server.text_document_publish_diagnostics(
+                lsp.PublishDiagnosticsParams(uri=_URI, diagnostics=_one_of_each())
+            )
+
+        assert [len(params.diagnostics) for _method, params in sent] == [5, 5, 5]
+        warned = [
+            r.getMessage()
+            for r in caplog.records
+            if r.levelno == logging.WARNING and "standrad" in r.getMessage()
+        ]
+        assert len(warned) == 1, warned
+
+
+@pytest.mark.asyncio
+async def test_a_mode_hides_nothing_from_the_tool_or_the_computed_list(
+    monkeypatch, tmp_path
+):
+    """``ivy_diagnostics`` can list a problem that the editor is not shown."""
+    monkeypatch.setenv("IVY_LSP_DIAGNOSTIC_MODE", "basic")
+    source = "#lang ivy1.7\naction a = {\n    # require x > 0\n    y := 1\n}\n"
+    (tmp_path / "a.ivy").write_text(source, encoding="utf-8")
+    hidden = "ivy.require.commentedOut"
+
+    computed = compute_diagnostics(None, source, str(tmp_path / "a.ivy"), None, None)
+    answer = await get_mcp_app(str(tmp_path)).call_tool(
+        "ivy_diagnostics", {"relative_path": "a.ivy", "mode": "structural"}
+    )
+
+    assert hidden in {d.code for d in computed}
+    assert hidden not in {d.code for d in get_active_mode().shown(computed)}
+    assert hidden in extract_text(answer)
 
 
 @pytest.mark.parametrize(

@@ -2,21 +2,20 @@
 
 import os
 import threading
-from types import SimpleNamespace
 from unittest.mock import MagicMock
 
-from ivy_lsp.core.adapters.null_adapter import (
-    NullAstEnrichmentAdapter,
-    NullCompilerAdapter,
-)
-from ivy_lsp.core.indexer.include_resolver import IncludeResolver
-from ivy_lsp.core.semantic.analysis_pipeline import AnalysisPipeline
 from ivy_lsp.core.semantic.model import SemanticModel
 from ivy_lsp.core.semantic.nodes import RfcAnnotation, RfcRequirement, SymbolNode
 from ivy_lsp.infra.config import reset_config
 from ivy_lsp.lsp.diagnostics.compute import compute_semantic_diagnostics
 from ivy_lsp.mcp.context import ToolContext
-from tests.helpers.null_parser import NullParserAdapter
+from tests.helpers.diagnostics_tool import (
+    TAGGED_SOURCE,
+    in_a_workspace,
+    language_server_stand_in,
+    semantic_layer,
+)
+from tests.helpers.lsp_helpers import model_with_an_orphaned_tag
 
 
 class TestComputeSemanticDiagnostics:
@@ -291,31 +290,6 @@ async def test_the_mcp_semantic_layer_draws_no_hint_for_an_untagged_assertion(
 # The MCP semantic layer checks a file's RFC tags only once it is analysed
 # ---------------------------------------------------------------------------
 
-_TAGGED_SOURCE = (
-    "#lang ivy1.7\n"
-    "before send_pkt {\n"
-    "    require y > 0;  # [rfc9000:99.99]\n"
-    "}\n"
-)
-
-
-def _model_with_an_orphaned_tag(path) -> SemanticModel:
-    """A model whose rows for *path* hold one RFC tag no requirement matches."""
-    model = SemanticModel()
-    model.add_node(
-        RfcRequirement(
-            id="rfc9000:4.1",
-            rfc="RFC9000",
-            section="4.1",
-            text="senders MUST NOT...",
-            level="MUST",
-        )
-    )
-    model.add_node(
-        RfcAnnotation(id=f"{path}:2:0", file=str(path), line=2, tags=["rfc9000:99.99"])
-    )
-    return model
-
 
 def _language_server_context(root, model):
     """A Language Server's sidecar context over *root*, its model ready.
@@ -326,61 +300,8 @@ def _language_server_context(root, model):
     Returns:
         ``(ctx, pipeline)``.
     """
-    ctx, pipeline, _server = _language_server(root, model)
+    ctx, pipeline, _server = language_server_stand_in(root, model)
     return ctx, pipeline
-
-
-def _language_server(root, model):
-    """:func:`_language_server_context`, with the stand-in server it reads.
-
-    Returns:
-        ``(ctx, pipeline, server)``.
-    """
-    pipeline = AnalysisPipeline(
-        model=SemanticModel(),
-        parser_adapter=NullParserAdapter(),
-        enrichment_adapter=NullAstEnrichmentAdapter(),
-        compiler_adapter=NullCompilerAdapter(),
-    )
-    server = MagicMock()
-    server._indexer = SimpleNamespace(
-        resolver=IncludeResolver(str(root)),
-        _workspace_root=str(root),
-        get_deep_index_progress=lambda: {
-            "running": False,
-            "total_test_files": 0,
-            "completed_test_files": 0,
-            "current_file": None,
-            "started_at": 1.0,
-            "file_status_count": 0,
-            "file_statuses": {},
-        },
-    )
-    server._semantic_model = model
-    server._workspace_context = None
-    server.analysis_pipeline = pipeline
-    return ToolContext.from_lsp_server(server), pipeline, server
-
-
-async def _semantic_layer(ctx, relative_path) -> dict:
-    """Run ``ivy_diagnostics``' semantic layer alone on *relative_path*."""
-    from ivy_lsp.mcp.tools.diagnostics_tool import register_diagnostic_tools
-
-    tools = {}
-    mcp = MagicMock()
-
-    def capture_tool():
-        def decorator(fn):
-            tools[fn.__name__] = fn
-            return fn
-
-        return decorator
-
-    mcp.tool = capture_tool
-    register_diagnostic_tools(mcp, ctx, dict)
-    return await tools["ivy_diagnostics"].__wrapped__(
-        relative_path=relative_path, mode="full", layers=["semantic"]
-    )
 
 
 async def test_an_unanalysed_workspace_file_is_named_and_its_tags_go_unchecked(
@@ -388,12 +309,12 @@ async def test_an_unanalysed_workspace_file_is_named_and_its_tags_go_unchecked(
 ):
     """A file the server has not analysed has empty rows: no tag scan reads them."""
     ivy_file = tmp_path / "x.ivy"
-    ivy_file.write_text(_TAGGED_SOURCE)
+    ivy_file.write_text(TAGGED_SOURCE)
     ctx, _pipeline = _language_server_context(
-        tmp_path, _model_with_an_orphaned_tag(ivy_file)
+        tmp_path, model_with_an_orphaned_tag(str(ivy_file), line=2)
     )
 
-    result = await _semantic_layer(ctx, "x.ivy")
+    result = await semantic_layer(ctx, "x.ivy")
 
     assert result["layer_errors"] == [
         {
@@ -419,33 +340,20 @@ async def _semantic_error(server_setup, tmp_path, content=None) -> str:
     the tagged source on disk when given.
     """
     ivy_file = tmp_path / "x.ivy"
-    ivy_file.write_text(_TAGGED_SOURCE)
-    ctx, pipeline, server = _language_server(
-        tmp_path, _model_with_an_orphaned_tag(ivy_file)
+    ivy_file.write_text(TAGGED_SOURCE)
+    ctx, pipeline, server = language_server_stand_in(
+        tmp_path, model_with_an_orphaned_tag(str(ivy_file), line=2)
     )
     if content is not None:
         ivy_file.write_bytes(content)
     server_setup(ctx, pipeline, server, str(ivy_file))
 
-    result = await _semantic_layer(ctx, "x.ivy")
+    result = await semantic_layer(ctx, "x.ivy")
 
     (error,) = result["layer_errors"]
     assert error["layer"] == "semantic"
     assert result["diagnostics"] == []
     return error["error"]
-
-
-def _in_a_workspace(group, covered=()):
-    """Start the server with workspace *group* active, its passes covering *covered*."""
-
-    def setup(ctx, _pipeline, server, _path):
-        server._indexer.covered_files = lambda: list(covered)
-        server._workspace_context = SimpleNamespace(
-            active_workspace=SimpleNamespace(active_group=group)
-        )
-        ctx.discovery_filtered_to_active = lambda: True
-
-    return setup
 
 
 async def test_a_file_with_the_analysis_pass_turned_off_is_named_so(
@@ -454,7 +362,7 @@ async def test_a_file_with_the_analysis_pass_turned_off_is_named_so(
     monkeypatch.setenv("IVY_LSP_BULK_ANALYSIS", "0")
     reset_config()
     try:
-        error = await _semantic_error(_in_a_workspace("quic"), tmp_path)
+        error = await _semantic_error(in_a_workspace("quic"), tmp_path)
     finally:
         monkeypatch.undo()
         reset_config()
@@ -467,7 +375,7 @@ async def test_a_file_with_the_analysis_pass_turned_off_is_named_so(
 
 
 async def test_a_file_outside_the_active_workspace_is_named_so(tmp_path):
-    error = await _semantic_error(_in_a_workspace("bgp"), tmp_path)
+    error = await _semantic_error(in_a_workspace("bgp"), tmp_path)
 
     assert error == (
         "x.ivy lies outside the active workspace 'bgp', which no analysis pass "
@@ -477,7 +385,7 @@ async def test_a_file_outside_the_active_workspace_is_named_so(tmp_path):
 
 
 async def test_a_workspace_with_no_group_name_is_the_active_workspace(tmp_path):
-    error = await _semantic_error(_in_a_workspace(None), tmp_path)
+    error = await _semantic_error(in_a_workspace(None), tmp_path)
 
     assert error.startswith(
         "x.ivy lies outside the active workspace, which no analysis pass covers,"
@@ -498,13 +406,13 @@ async def test_a_file_the_latest_bulk_pass_failed_is_named_with_its_cause(tmp_pa
 
 async def test_an_analysed_workspace_file_has_its_tags_checked(tmp_path):
     ivy_file = tmp_path / "x.ivy"
-    ivy_file.write_text(_TAGGED_SOURCE)
+    ivy_file.write_text(TAGGED_SOURCE)
     ctx, pipeline = _language_server_context(
-        tmp_path, _model_with_an_orphaned_tag(ivy_file)
+        tmp_path, model_with_an_orphaned_tag(str(ivy_file), line=2)
     )
-    pipeline.run_tier1(_TAGGED_SOURCE, str(ivy_file))
+    pipeline.run_tier1(TAGGED_SOURCE, str(ivy_file))
 
-    result = await _semantic_layer(ctx, "x.ivy")
+    result = await semantic_layer(ctx, "x.ivy")
 
     assert result["layer_errors"] == []
     assert [d["code"] for d in result["diagnostics"]] == ["ivy.rfc.orphanedTag"]
@@ -515,8 +423,8 @@ async def test_the_mcp_process_context_has_every_file_checked(tmp_path):
     from ivy_lsp.infra.utils.ivy_output import find_ivy_files
 
     ivy_file = tmp_path / "x.ivy"
-    ivy_file.write_text(_TAGGED_SOURCE)
-    model = _model_with_an_orphaned_tag(ivy_file)
+    ivy_file.write_text(TAGGED_SOURCE)
+    model = model_with_an_orphaned_tag(str(ivy_file), line=2)
     ctx = ToolContext(root=str(tmp_path), staging_dir=None)
     walks = []
 
@@ -532,7 +440,7 @@ async def test_the_mcp_process_context_has_every_file_checked(tmp_path):
 
     ctx.get_model = _get_model
 
-    result = await _semantic_layer(ctx, "x.ivy")
+    result = await semantic_layer(ctx, "x.ivy")
 
     assert result["layer_errors"] == []
     assert [d["code"] for d in result["diagnostics"]] == ["ivy.rfc.orphanedTag"]
@@ -543,12 +451,12 @@ async def test_a_file_outside_the_workspace_draws_no_analysis_error(tmp_path):
     """Only workspace files are analysed, so only they can be waiting on it."""
     ivy_file = tmp_path / "build" / "x.ivy"
     ivy_file.parent.mkdir()
-    ivy_file.write_text(_TAGGED_SOURCE)
+    ivy_file.write_text(TAGGED_SOURCE)
     ctx, _pipeline = _language_server_context(
-        tmp_path, _model_with_an_orphaned_tag(ivy_file)
+        tmp_path, model_with_an_orphaned_tag(str(ivy_file), line=2)
     )
 
-    result = await _semantic_layer(ctx, "build/x.ivy")
+    result = await semantic_layer(ctx, "build/x.ivy")
 
     assert result["layer_errors"] == []
     assert [d["code"] for d in result["diagnostics"]] == ["ivy.rfc.orphanedTag"]
@@ -560,12 +468,12 @@ async def test_a_file_outside_the_workspace_with_no_rows_says_why_it_went_unchec
     """No pass analyses it and no open has: a tag check would pass on nothing."""
     ivy_file = tmp_path / "build" / "x.ivy"
     ivy_file.parent.mkdir()
-    ivy_file.write_text(_TAGGED_SOURCE)
+    ivy_file.write_text(TAGGED_SOURCE)
     ctx, _pipeline = _language_server_context(
-        tmp_path, _model_with_an_orphaned_tag(tmp_path / "elsewhere.ivy")
+        tmp_path, model_with_an_orphaned_tag(str(tmp_path / "elsewhere.ivy"), line=2)
     )
 
-    result = await _semantic_layer(ctx, "build/x.ivy")
+    result = await semantic_layer(ctx, "build/x.ivy")
 
     assert result["layer_errors"] == [
         {
@@ -612,6 +520,50 @@ def test_shadow_declaration_detected():
     assert len(shadow) >= 1
     assert "zero_rtt_allowed" in shadow[0].message
     assert "quic_shim.ivy" in shadow[0].message
+
+
+def _shadow_hint(base_line, ext_line):
+    """The hint on ``foo`` of ext.ivy, whose node and base.ivy's have these lines."""
+    base, ext = "/test/base.ivy", "/test/ext.ivy"
+    model = SemanticModel()
+    for path, line in ((base, base_line), (ext, ext_line)):
+        model.add_node(
+            SymbolNode(
+                id=f"{path}:{line}:foo:symbol",
+                name="foo",
+                qualified_name="foo",
+                kind="relation",
+                file=path,
+                line=line,
+            )
+        )
+
+    source = "#lang ivy1.7\ninclude base\nrelation foo\n"
+    [hint] = [
+        d
+        for d in compute_semantic_diagnostics(model, ext, source)
+        if d.code == "ivy.include.shadowDeclaration"
+    ]
+    return hint
+
+
+def test_the_shadow_hint_stands_on_the_line_its_node_names():
+    """A node counts lines from 1 and an editor position from 0."""
+    hint = _shadow_hint(base_line=5, ext_line=3)
+
+    assert hint.message == "'foo' shadows a declaration in 'base.ivy' (line 5)."
+    assert (hint.line, hint.end_line) == (2, 2)
+    assert hint.end_character == len("relation foo")
+    assert [(r.file, r.line) for r in hint.related] == [("/test/base.ivy", 4)]
+
+
+def test_the_shadow_hint_names_no_line_for_a_node_whose_line_is_unknown():
+    """A node's line 0 is no line: the hint stands at the top and names none."""
+    hint = _shadow_hint(base_line=0, ext_line=0)
+
+    assert hint.message == "'foo' shadows a declaration in 'base.ivy'."
+    assert (hint.line, hint.end_line) == (0, 0)
+    assert [r.line for r in hint.related] == [0]
 
 
 def test_no_shadow_when_different_kind():
@@ -669,7 +621,7 @@ def test_shadow_pass_survives_a_write_to_the_model_while_it_runs():
         qualified_name="hook_symbol",
         kind="action",
         file="/ws/protocol-testing/bgp/bgp_utils/hook.ivy",
-        line=0,
+        line=1,
     )
     model.add_node(hook)
     model.add_node(
@@ -679,7 +631,7 @@ def test_shadow_pass_survives_a_write_to_the_model_while_it_runs():
             qualified_name="show_connected",
             kind="action",
             file="/ws/protocol-testing/bgp/bgp_shims/bgp_shim.ivy",
-            line=60,
+            line=61,
         )
     )
     model.add_node(
@@ -689,7 +641,7 @@ def test_shadow_pass_survives_a_write_to_the_model_while_it_runs():
             qualified_name="show_connected",
             kind="action",
             file="/ws/protocol-testing/bgp/bgp_utils/helpers.ivy",
-            line=9,
+            line=10,
         )
     )
     intruder = SymbolNode(
@@ -698,7 +650,7 @@ def test_shadow_pass_survives_a_write_to_the_model_while_it_runs():
         qualified_name="intruder_symbol",
         kind="action",
         file="/ws/protocol-testing/bgp/bgp_utils/late.ivy",
-        line=0,
+        line=1,
     )
     # A new name grows the index; a write under an existing name would not.
     assert model.get_nodes_by_name("intruder_symbol") == []

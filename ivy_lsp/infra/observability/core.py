@@ -1,8 +1,8 @@
-"""Shared observability primitives: correlation, structured logging, timing, and instrumentation.
+"""Observability primitives: correlation, structured logs, timing, instrumentation.
 
 Consolidates ivy_lsp.correlation, ivy_lsp.structured_logging, and the
-original ivy_lsp.observability into a single module with a lightweight
-logger factory for per-subsystem verbosity control.
+original ivy_lsp.observability into a single module, with the one place that
+sets each subsystem's log level.
 """
 
 from __future__ import annotations
@@ -104,7 +104,7 @@ _waits_var: contextvars.ContextVar[Waits | None] = contextvars.ContextVar(
 
 @contextmanager
 def waits_scope() -> Generator[Waits, None, None]:
-    """Collect the waits of the work run inside the block, on any thread its context reaches."""
+    """Collect the waits of the block's work, on any thread its context reaches."""
     waits = Waits(parent=_waits_var.get())
     token = _waits_var.set(waits)
     try:
@@ -623,24 +623,18 @@ def enable_package_instrumentation(
     # Wrapping these creates circular calls because the wrappers
     # themselves use timed_phase -> log_phase -> get_session_logger
     # -> get_config, so any module in that call chain must be excluded.
-    _skip = frozenset(
-        {
-            f"{package_name}.observability",
-            f"{package_name}.observability.core",
-            f"{package_name}.observability.session",
-            f"{package_name}.observability.handlers",
-            f"{package_name}.config",
-        }
-    )
+    own = (f"{package_name}.infra.observability", f"{package_name}.infra.config")
 
-    if package_name not in _skip:
-        callables_wrapped += instrument_module_functions(
-            package,
-            category=category,
-            phase=phase,
-            channel=channel,
-        )
-        modules_scanned += 1
+    def _is_own(module_name: str) -> bool:
+        return any(module_name == o or module_name.startswith(f"{o}.") for o in own)
+
+    callables_wrapped += instrument_module_functions(
+        package,
+        category=category,
+        phase=phase,
+        channel=channel,
+    )
+    modules_scanned += 1
 
     pkg_path = getattr(package, "__path__", None)
     if pkg_path is None:
@@ -652,7 +646,7 @@ def enable_package_instrumentation(
         # Skip tests, caches, and generated pycache paths.
         if ".__pycache__" in mod_name or mod_name.endswith(".__main__"):
             continue
-        if mod_name in _skip:
+        if _is_own(mod_name):
             logger.debug("Skipping self-instrumentation for %s", mod_name)
             continue
         try:
@@ -675,61 +669,75 @@ def enable_package_instrumentation(
 # 4. Logger factory and diagnostics
 # ---------------------------------------------------------------------------
 
-# Subsystem detection map
+# The package whose loggers each ``subsystem_levels`` entry sets the level of. One
+# package may lie inside another, as ``tools`` lies inside ``mcp``.
 SUBSYSTEM_MAP = {
     "parsing": "ivy_lsp.core.parsing",
     "indexer": "ivy_lsp.core.indexer",
     "compilation": "ivy_lsp.core.compilation",
     "semantic": "ivy_lsp.core.semantic",
     "features": "ivy_lsp.lsp",
-    "tools": "ivy_lsp.tools",
+    "tools": "ivy_lsp.mcp.tools",
     "mcp": "ivy_lsp.mcp",
     "analysis": "ivy_lsp.core.analysis",
     "rfc": "ivy_lsp.core.rfc",
     "adapters": "ivy_lsp.core.adapters",
 }
 
-# Reverse map for auto-detection
-_PREFIX_TO_SUBSYSTEM: dict[str, str] = {}
-for _sub, _prefix in SUBSYSTEM_MAP.items():
-    _PREFIX_TO_SUBSYSTEM[_prefix] = _sub
 
+def apply_subsystem_levels() -> None:
+    """Set each level of the ``subsystem_levels`` setting on its package's logger.
 
-def _detect_subsystem(name: str) -> str | None:
-    """Auto-detect subsystem from a logger name like 'ivy_lsp.core.parsing.tiered_extractor'."""
-    for prefix, subsystem in _PREFIX_TO_SUBSYSTEM.items():
-        if name == prefix or name.startswith(prefix + "."):
-            return subsystem
-    return None
+    A server calls this once, when its configuration is loaded; the ``index`` and
+    ``detect`` commands do not. The package's module loggers have no level of
+    their own, so they take the nearest one above them: a subsystem's level wins
+    over the ``ivy_lsp`` logger's and the root's, whichever was set first, and
+    ``tools`` wins over ``mcp`` for the tools. A subsystem with no entry keeps
+    the level it had.
 
+    A level decides which records are made, not where they are written. Each
+    handler still applies its own level, so a DEBUG record of a DEBUG subsystem
+    is not written by a handler that stands at WARNING.
 
-_logger_cache: dict[str, logging.Logger] = {}
+    An entry whose subsystem or level is unknown is skipped with a WARNING. An
+    entry of the environment variable that lacks its ``=`` or its subsystem is
+    dropped before this function sees it, with none.
 
-
-def get_logger(name: str, *, subsystem: str | None = None) -> logging.Logger:
-    """Return a configured logger for the ivy-lsp package.
-
-    Uses Python's standard hierarchy (propagate=True) so root handlers
-    (rotating file, LspLogHandler, SessionJsonLogHandler, DedupFilter)
-    all see the events. Only sets the effective level per subsystem.
+    The setting is read in this process only; a worker process that does not
+    call this keeps its own levels.
     """
-    if name in _logger_cache:
-        return _logger_cache[name]
+    from ivy_lsp.infra.config import get_config
 
-    logger = logging.getLogger(name)
-    resolved_subsystem = subsystem or _detect_subsystem(name)
-    if resolved_subsystem:
-        from ivy_lsp.infra.config import get_config
+    levels = logging.getLevelNamesMapping()
+    for subsystem, level_name in get_config().subsystem_levels.items():
+        package = SUBSYSTEM_MAP.get(subsystem)
+        level = levels.get(level_name.upper())
+        if package is None or level is None:
+            logging.getLogger(__name__).warning(
+                "subsystem_levels entry %s=%s ignored; the subsystems are %s and "
+                "the levels %s",
+                subsystem,
+                level_name,
+                ", ".join(SUBSYSTEM_MAP),
+                ", ".join(levels),
+            )
+            continue
+        logging.getLogger(package).setLevel(level)
 
-        try:
-            level_str = get_config().subsystem_levels.get(resolved_subsystem)
-            if level_str:
-                logger.setLevel(getattr(logging, level_str.upper(), logging.NOTSET))
-        except (AttributeError, TypeError, ValueError):
-            pass  # Config not yet initialized or malformed
 
-    _logger_cache[name] = logger
-    return logger
+def get_logger(name: str) -> logging.Logger:
+    """Return the logger called *name*, as ``logging.getLogger`` does.
+
+    It sets no level and adds no handler: :func:`apply_subsystem_levels` sets
+    the levels, and the record reaches the root logger's handlers.
+
+    Args:
+        name: The logger's name, a module's ``__name__``.
+
+    Returns:
+        The logger.
+    """
+    return logging.getLogger(name)
 
 
 def describe_logging_config() -> dict[str, Any]:

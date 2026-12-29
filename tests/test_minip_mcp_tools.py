@@ -123,7 +123,7 @@ class TestFileDiscoveryMinip:
     def test_file_count_matches_expected(self, minip_indexer):
         """Should find exactly 19 .ivy files (17 stack + 2 test specs).
 
-        The test/ subdirectory is excluded by _EXCLUDED_DIR_BASENAMES, so
+        The test/ subdirectory is excluded by RESOLVER_EXCLUDE_DIRS, so
         the actual count may be less if minip_tests is structured under test/.
         """
         all_files = minip_indexer.get_all_ivy_file_paths()

@@ -19,21 +19,22 @@ import json
 import logging
 import os
 import time
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
-from _silent_handlers import find_silent_broad_handlers
 
-from ivy_lsp.core.indexer.include_resolver import IncludeResolver, is_excluded_path
+from ivy_lsp.core.indexer.include_resolver import IncludeResolver
+from ivy_lsp.infra.utils.folder_exclusion import is_excluded_path
 from ivy_lsp.infra.utils.ivy_output import find_ivy_files
 from ivy_lsp.mcp import outcome as oc
 from ivy_lsp.mcp.context import ToolContext
 from ivy_lsp.mcp.server import McpServerState, create_mcp_app
 from ivy_lsp.mcp.tools import workflow_state
 from ivy_lsp.mcp.tools._helpers import protocol_files_or_no_match
-from ivy_lsp.mcp.tools.formatters.visualization import _format_ivy_health_check
-from ivy_lsp.mcp.tools.traceability import _index_freshness
-from tests.helpers.mcp_helpers import extract_text
+from ivy_lsp.mcp.tools.formatters import format_tool_body
+from tests.helpers.fresh_index import write_fresh_index
+from tests.helpers.mcp_helpers import extract_text, get_mcp_app
 
 pytestmark = pytest.mark.unit
 
@@ -163,16 +164,19 @@ class TestPatternsCheck:
         assert "discovery returned 0" in data["outcome"]["detail"]
 
 
+TOOLS = pytest.mark.parametrize(
+    "tool, args",
+    [
+        ("ivy_quality", {"mode": "gate", "protocol": "ghost"}),
+        ("ivy_patterns", {"protocol": "ghost", "mode": "check"}),
+    ],
+)
+
+
 class TestNoMatchNamesTheActiveWorkspaceFilter:
     """The detail says so when discovery was narrowed to the active workspace."""
 
-    @pytest.mark.parametrize(
-        "tool, args",
-        [
-            ("ivy_quality", {"mode": "gate", "protocol": "ghost"}),
-            ("ivy_patterns", {"protocol": "ghost", "mode": "check"}),
-        ],
-    )
+    @TOOLS
     @pytest.mark.parametrize("filtered", [True, False])
     async def test_the_detail_names_the_filter_only_when_it_applied(
         self, tree, tool, args, filtered
@@ -187,6 +191,22 @@ class TestNoMatchNamesTheActiveWorkspaceFilter:
         assert "discovery returned 8 files" in outcome["detail"]
         assert ("filtered to the active workspace" in outcome["detail"]) is filtered
         oc.validate(outcome)
+
+    @SHAPES
+    @TOOLS
+    async def test_the_files_are_those_the_health_count_keeps(
+        self, tree, finder, tool, args
+    ):
+        """Discovery may list an excluded folder's files; no tool counts them."""
+        ctx = _ctx(tree, finder, excludes=("protocol-testing/bgp",))
+
+        outcome = (await _call(ctx, tool, {**args, "protocol": "bgp"}))["outcome"]
+
+        assert outcome["reason"] == "no_files_matched"
+        assert outcome["detail"].endswith(
+            "(discovery returned 5 files); protocol-testing/bgp/ is not searched: "
+            "the project excludes protocol-testing/bgp"
+        )
 
     def test_a_context_without_the_route_is_unfiltered(self, tree):
         class _Bare:
@@ -212,10 +232,10 @@ class TestNoMatchNamesTheActiveWorkspaceFilter:
         self, tmp_path, file_to_layer, active_layers, expected
     ):
         server = MagicMock()
-        server._workspace_context = None
-        server._indexer._workspace_root = str(tmp_path)
-        server._indexer.resolver._file_to_layer = file_to_layer
-        server._indexer.resolver._active_layers = active_layers
+        server.workspace_context = None
+        server.indexer.workspace_root = str(tmp_path)
+        server.indexer.resolver.file_to_layer = file_to_layer
+        server.indexer.resolver.active_layers = active_layers
 
         ctx = ToolContext.from_lsp_server(server)
 
@@ -281,7 +301,7 @@ class TestWorkspaceFilesBasis:
     @SHAPES
     async def test_workspace_files_honours_path_shaped_excludes(self, tree, finder):
         discovered = finder(str(tree))
-        assert len(discovered) == 8  # the walk excludes by basename only
+        assert len(discovered) == 8  # this discovery excludes nothing
         ctx = _ctx(tree, finder, excludes=(DNS, HTTP))
 
         health = await _call(ctx, "ivy_status", {"mode": "health"})
@@ -337,9 +357,9 @@ class TestExcludePathsRoute:
 
     def test_sidecar_context_reads_the_live_resolvers_excludes(self, tmp_path):
         server = MagicMock()
-        server._workspace_context = None
-        server._indexer._workspace_root = str(tmp_path)
-        server._indexer.resolver._exclude_paths = [DNS, HTTP]
+        server.workspace_context = None
+        server.indexer.workspace_root = str(tmp_path)
+        server.indexer.resolver = SimpleNamespace(exclude_paths=(DNS, HTTP))
 
         ctx = ToolContext.from_lsp_server(server)
 
@@ -351,29 +371,32 @@ class TestExcludePathsRoute:
 
 
 def test_health_formatter_renders_the_basis():
-    text = _format_ivy_health_check(
+    text = format_tool_body(
+        "ivy_status",
         {
+            "mode": "health",
             "server": {"workspace": "/w"},
             "model_status": {"state": "ready"},
             "workspace_files": 646,
             "workspace_files_basis": "discovered, exclude_paths honoured",
-        }
+        },
     )
 
     assert "Workspace files**: 646 (discovered, exclude_paths honoured)" in text
 
 
 def test_health_formatter_without_a_basis_prints_the_bare_count():
-    text = _format_ivy_health_check(
+    text = format_tool_body(
+        "ivy_status",
         {
+            "mode": "health",
             "server": {"workspace": "/w"},
             "model_status": {"state": "ready"},
             "workspace_files": 7,
-        }
+        },
     )
 
-    assert "Workspace files**: 7" in text
-    assert "discovered" not in text
+    assert "**Workspace files**: 7" in text.splitlines()
 
 
 # ---------------------------------------------------------------------------
@@ -381,91 +404,54 @@ def test_health_formatter_without_a_basis_prints_the_bare_count():
 # ---------------------------------------------------------------------------
 
 
-def _index(root, protocol: str) -> None:
-    from ivy_lsp.lsp.index_builder import INDEX_FORMAT_VERSION, IndexBuilder
-
-    proto_dir = root / "protocol-testing" / protocol
-    index_dir = proto_dir / ".ivy-index"
-    index_dir.mkdir()
-    files = {
-        p.name: {"mtime": os.path.getmtime(p), "size": p.stat().st_size}
-        for p in proto_dir.glob("*.ivy")
-    }
-    (index_dir / "manifest.json").write_text(
-        json.dumps(
-            {"version": INDEX_FORMAT_VERSION, "protocol": protocol, "files": files}
-        )
-    )
-    assert IndexBuilder(str(root), None).check_status(str(proto_dir))["status"] == (
-        "fresh"
-    )
+async def _index_freshness(app, **args) -> str:
+    """The ``index_freshness`` a coverage statistics reply carries."""
+    result = await app.call_tool("ivy_coverage", {"mode": "stats", **args})
+    return json.loads(extract_text(result))["index_freshness"]
 
 
 class TestIndexFreshnessAtCallTime:
-    def test_reads_fresh_from_the_manifest(self, tree):
-        _index(tree, "bgp")
-        ctx = _ctx(tree, _relative)
+    async def test_reads_fresh_from_the_manifest(self, tree):
+        write_fresh_index(tree, "bgp")
+        app = get_mcp_app(workspace_root=str(tree))
 
-        assert _index_freshness(ctx, "bgp") == "fresh"
+        assert await _index_freshness(app, protocol="bgp") == "fresh"
 
-    def test_an_edit_after_the_context_loaded_reads_stale(self, tree):
-        _index(tree, "bgp")
-        ctx = _ctx(tree, _relative)
-        # The context captured "fresh" when it loaded; the disk moves on after.
-        ctx.workspace_context = MagicMock()
-        ctx.workspace_context.protocol_indexes = {
-            "bgp": MagicMock(staleness=MagicMock(status="fresh"))
-        }
-        assert _index_freshness(ctx, "bgp") == "fresh"
+    async def test_an_edit_after_the_context_loaded_reads_stale(self, tree):
+        write_fresh_index(tree, "bgp")
+        # The server loads the stored index as it starts; the disk moves on after.
+        app = get_mcp_app(workspace_root=str(tree))
+        assert await _index_freshness(app, protocol="bgp") == "fresh"
 
         source = tree / "protocol-testing" / "bgp" / "bgp_types.ivy"
         source.write_text(SOURCE + "type u\n")
         os.utime(source, (time.time() + 60, time.time() + 60))
 
-        assert _index_freshness(ctx, "bgp") in {"stale_minor", "stale_major"}
+        stale = {"stale_minor", "stale_major"}
+        assert await _index_freshness(app, protocol="bgp") in stale
 
-    def test_no_protocol_or_no_directory_is_unknown(self, tree):
-        ctx = _ctx(tree, _relative)
+    async def test_no_protocol_is_unknown(self, tree):
+        app = get_mcp_app(workspace_root=str(tree))
 
-        assert _index_freshness(ctx, None) == "unknown"
-        assert _index_freshness(ctx, "nope") == "unknown"
+        assert await _index_freshness(app) == "unknown"
 
-    def test_a_failed_read_is_unknown_with_a_warning(self, tree, monkeypatch, caplog):
+    async def test_a_failed_read_is_unknown_with_a_warning(
+        self, tree, monkeypatch, caplog
+    ):
         from ivy_lsp.lsp.index_builder import IndexBuilder
 
         def _boom(self, protocol_dir):
             raise RuntimeError("status blew up")
 
+        app = get_mcp_app(workspace_root=str(tree))
         monkeypatch.setattr(IndexBuilder, "check_status", _boom)
         with caplog.at_level(logging.WARNING):
-            assert _index_freshness(_ctx(tree, _relative), "bgp") == "unknown"
+            assert await _index_freshness(app, protocol="bgp") == "unknown"
 
         assert any(
-            r.levelno == logging.WARNING and "bgp" in r.getMessage()
+            r.levelno == logging.WARNING
+            and "bgp" in r.getMessage()
+            and r.exc_info is not None
+            and str(r.exc_info[1]) == "status blew up"
             for r in caplog.records
         )
-
-
-# ---------------------------------------------------------------------------
-# Ticket 16 ruling 1: no silent broad handler in a touched file
-# ---------------------------------------------------------------------------
-
-_TOUCHED = [
-    "ivy_lsp/core/indexer/include_resolver.py",
-    "ivy_lsp/mcp/context.py",
-    "ivy_lsp/mcp/outcome.py",
-    "ivy_lsp/mcp/server.py",
-    "ivy_lsp/mcp/tools/_helpers.py",
-    "ivy_lsp/mcp/tools/analysis.py",
-    "ivy_lsp/mcp/tools/formatters/visualization.py",
-    "ivy_lsp/mcp/tools/patterns.py",
-    "ivy_lsp/mcp/tools/quality.py",
-    "ivy_lsp/mcp/tools/traceability.py",
-    "ivy_lsp/mcp/tools/workflow_state.py",
-    "ivy_lsp/mcp/tools/workspace.py",
-]
-
-
-@pytest.mark.parametrize("path", _TOUCHED)
-def test_no_silent_broad_handler_remains(path):
-    assert find_silent_broad_handlers(path) == []

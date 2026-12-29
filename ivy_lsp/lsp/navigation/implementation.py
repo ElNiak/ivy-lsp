@@ -8,17 +8,18 @@ In Ivy, ``before`` and ``after`` monitors are the closest analogue to
   related layers.
 * Cursor on a **before/after block** → returns the action declaration
   (reverse direction).
-* Fallback: delegates to ``goto_definition``.
+* Fallback: delegates to ``goto_definition_by_word``, go-to-definition's lookup
+  by the word, without the method-call step of hover and definition.
 """
 
 from __future__ import annotations
 
-import logging
 from typing import TYPE_CHECKING, Any, List, Optional, Union
 
 from lsprotocol import types as lsp
 
 from ivy_lsp.core.patterns import MONITOR_RE
+from ivy_lsp.infra.observability import get_logger
 from ivy_lsp.infra.utils.name_utils import get_last_component
 from ivy_lsp.infra.utils.position_utils import word_at_position
 from ivy_lsp.infra.utils.scope_ranking import FileScope
@@ -30,7 +31,7 @@ from ivy_lsp.lsp.navigation._handler import (
 if TYPE_CHECKING:
     from ivy_lsp.lsp.navigation.library_lookup import LibraryLookup
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 # Monitor declarations (start of line) come from the canonical grammar. The
 # local pattern this replaced required only whitespace after the keyword, so it
@@ -82,16 +83,18 @@ def goto_implementation(
         monitors = _find_monitors_for_action(indexer, word, scope)
         if monitors:
             return monitors if len(monitors) != 1 else monitors[0]
-        # Fallback: delegate to goto_definition.
-        from ivy_lsp.lsp.navigation.definition import goto_definition as _goto_def
+        # Fallback: delegate to goto_definition's lookup by the word, without the
+        # method-call step that hover and definition alone take.
+        from ivy_lsp.lsp.navigation.definition import goto_definition_by_word
 
-        return _goto_def(
+        return goto_definition_by_word(
             indexer,
             filepath,
             position,
             source_lines,
             semantic_model=semantic_model,
             library=library,
+            scope=scope,
         )
 
 
@@ -125,7 +128,8 @@ def _find_monitors_for_action(
             continue
 
         # Check if this monitor targets the action we're looking for.
-        # The symbol name is the dotted path after before/after (e.g. "connect" or "foo.step").
+        # The symbol name is the dotted path after before/after (e.g. "connect" or
+        # "foo.step").
         if sym.name == action_name or sym.name == last_component:
             found.append(sym)
 

@@ -1,8 +1,8 @@
-"""Tests for ``token_scopes``: each token's enclosing object-like and module bodies."""
+"""Tests for ``token_scopes`` and ``module_parameters``: a token's bodies, by name."""
 
 import pytest
 
-from ivy_lsp.core.analysis.lexer_requirement_extractor import token_scopes
+from ivy_lsp.core.parsing.object_scopes import module_parameters, token_scopes
 from ivy_lsp.core.parsing.token_stream import tokenize_ivy
 
 pytestmark = pytest.mark.unit
@@ -100,3 +100,12 @@ class TestTokenScopes:
         assert first is same
         assert reopened is not first
         assert (reopened.kind, reopened.name) == (first.kind, first.name)
+
+
+class TestModuleParameters:
+    def test_a_header_that_never_closes_gives_the_parameters_it_names(self):
+        assert module_parameters(*_scoped("module m(a, b")) == {"m.a", "m.b"}
+
+    def test_a_module_in_a_body_without_a_name_gives_none(self):
+        source = "object = {\n    module m(a) = {\n    }\n}\nmodule n(b) = {\n}\n"
+        assert module_parameters(*_scoped(source)) == {"n.b"}

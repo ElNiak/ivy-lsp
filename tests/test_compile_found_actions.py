@@ -30,8 +30,10 @@ from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel
 from ivy_lsp.core.compilation.graph_enrichment import enrich_requirement_graph
 from ivy_lsp.core.compilation.ir import ActionIR, CompiledModuleIR
 from ivy_lsp.core.coverage_hints import compute_coverage_hints
+from ivy_lsp.core.parsing.symbols import IvySymbol
 from ivy_lsp.lsp.visualization import handle_action_requirements
 from ivy_lsp.lsp.viz_suggestions import handle_smart_suggestions
+from tests.helpers.state_writes import add_write
 
 TEST_A = "/ws/proto/tests/a_test.ivy"
 TEST_B = "/ws/proto/tests/b_test.ivy"
@@ -61,9 +63,13 @@ def _parsed(name: str, file: str = MODULE, line: int = 7) -> ActionNode:
     )
 
 
-def _symbol(name: str, file: str = MODULE, line: int = 7) -> SimpleNamespace:
-    return SimpleNamespace(
-        kind=SymbolKind.Method, name=name, file_path=file, range=(line, 4, line, 9)
+def _symbol(name: str, file: str = MODULE, line: int = 7) -> IvySymbol:
+    return IvySymbol(
+        name=name,
+        kind=SymbolKind.Method,
+        range=(line, 4, line, 9),
+        file_path=file,
+        decl_keyword="action",
     )
 
 
@@ -73,7 +79,7 @@ def _monitor(action: str, file: str = MODULE, line: int = 12) -> RequirementNode
         kind="require",
         formula_text="true",
         line=line,
-        col=0,
+        start_col=0,
         file=file,
         monitor_action=action,
         mixin_kind="before",
@@ -192,14 +198,6 @@ class TestAParsedActionOfTheSameNameWins:
         assert graph.actions["/watched"].file == MODULE
         assert graph.actions["/watched"].line == 12
         assert "/watched" not in graph.compile_found_ids()
-
-    def test_adding_a_stand_in_if_absent_replaces_the_compile_node(self):
-        graph = ScopedRequirementModel()
-        enrich_requirement_graph(graph, _compile(TEST_A, ["watched"], 1))
-
-        graph.add_action_if_absent(_parsed("watched", line=12))
-
-        assert graph.actions["/watched"].file == MODULE
 
     def test_the_compile_node_returns_when_the_parsed_one_goes(self):
         graph = ScopedRequirementModel()
@@ -352,7 +350,6 @@ class _Server:
 def _compiled_test_graph() -> ScopedRequirementModel:
     """A test with one parsed action that writes a state var, and a compile."""
     graph = ScopedRequirementModel()
-    graph.add_file_requirements(TEST_A, [], [("var_v", TEST_A, 3)])
     graph.add_action(_parsed("own_step", file=TEST_A, line=10))
     graph.add_state_var(
         StateVarNode(
@@ -364,6 +361,7 @@ def _compiled_test_graph() -> ScopedRequirementModel:
             protocol="",
         )
     )
+    add_write(graph, "/own_step", "/var_v", TEST_A, 3)
     enrich_requirement_graph(graph, _compile(TEST_A, ["ext:lib.append"], 1))
     return graph
 

@@ -17,23 +17,23 @@ left there. With no staging root it lives in the system's temporary folder.
 A file the workspace marker puts in a layer compiles only through that
 layer's folder. When the server has none linking it -- its layer folders are
 not built yet, or its layer folder does not link the file -- the compile is
-refused and nothing is made. A file the marker's ``exclude_paths`` or the
+refused and nothing is made. A file a marker's ``exclude_paths`` or the
 walk's pruned folder names keep out of every walk is a file in no layer.
 """
 
 from __future__ import annotations
 
-import logging
 import os
 import shutil
 import tempfile
 from dataclasses import dataclass
 from typing import Any
 
-from ivy_lsp.core.indexer.include_resolver import excluded_folder
 from ivy_lsp.core.workspace.detection import detect_ivy_workspace
+from ivy_lsp.infra.observability import get_logger
+from ivy_lsp.infra.utils.folder_exclusion import excluded_folder
 
-log = logging.getLogger(__name__)
+log = get_logger(__name__)
 
 # The folder of compile folders inside a staging root. No include can name it:
 # Ivy opens a module as ``<name>.ivy``.
@@ -138,7 +138,7 @@ def prepare_compile_folder(
 def _marker_layer(filepath: str) -> str | None:
     """Name the layer the workspace marker puts *filepath* in, or None.
 
-    None as well for a file the marker's ``exclude_paths`` or the walk's
+    None as well for a file that any marker's ``exclude_paths`` or the walk's
     pruned folder names keep out of every walk: such a file is in no layer.
     """
     real = os.path.realpath(filepath)
@@ -161,7 +161,7 @@ def _marker_layer(filepath: str) -> str | None:
 
 def _no_layer_folder(filepath: str, layer: str, resolver: Any | None) -> str:
     """Say why a file in *layer* has no layer folder to compile through."""
-    built = getattr(resolver, "_partition_staging", None) or {}
+    built = getattr(resolver, "partition_staging", None) or {}
     if built.get(layer):
         return f"the layer folder for {layer} does not link {filepath}"
     return (

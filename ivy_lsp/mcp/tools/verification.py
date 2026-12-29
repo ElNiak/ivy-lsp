@@ -3,25 +3,30 @@
 from __future__ import annotations
 
 import asyncio
-import logging
+import json
 import os
 import re
-import sys
 import time
 from collections.abc import Awaitable, Callable
 from typing import Annotated, Any, NamedTuple
 
 from pydantic import Field
 
-from ivy_lsp.core.environment import ivy_entry_importable
-from ivy_lsp.core.verification import run_ivy_check as shared_ivy_check
-from ivy_lsp.core.verification import run_ivy_compile as shared_ivy_compile
-from ivy_lsp.core.verification import run_ivy_show as shared_ivy_show
-from ivy_lsp.infra.observability import trace_tool
+from ivy_lsp.core.ivy_run import IvyRunner, RunResult, RunWorkspace, ServerInterpreter
+from ivy_lsp.infra.config import get_config
+from ivy_lsp.infra.observability import get_logger, trace_tool
+from ivy_lsp.infra.progress import set_detail
 from ivy_lsp.infra.utils.ivy_output import parse_ivy_output
 from ivy_lsp.infra.utils.validation import validate_ivy_param as _validate_ivy_param
 from ivy_lsp.mcp import outcome as _outcome
-from ivy_lsp.mcp.tools import error_response, preserved, safe_tool, tool_phase
+from ivy_lsp.mcp.tools import (
+    error_response,
+    file_not_found,
+    invalid_argument,
+    preserved,
+    recovery,
+    safe_tool,
+)
 from ivy_lsp.mcp.tools._helpers import (
     _typed,
     deep_index_ended_early,
@@ -54,15 +59,15 @@ from ivy_lsp.mcp.tools.verification_cache import (
     resolve_include_closure,
     verify_cache_key,
 )
-from ivy_lsp.mcp.tools.workflow_state import _resolve_protocol_dir
+from ivy_lsp.mcp.tools.workflow_state import _resolve_protocol_dir, home_refusal
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 #: Fold order for a fan-out's outcomes, most severe first, in the isolate fold
 #: and the action fold alike (Engine Landing 67 R8). A refutation outranks an
 #: unfinished neighbour: FAIL is a fact about the model that no amount of
 #: unfinished work elsewhere can undo, and collapsing it into the timeout would
-#: send the caller to ``retry_with_budget`` for a defect a longer budget cannot
+#: send the caller to a retry for a defect a longer budget cannot
 #: fix. The timed-out isolate is not lost either -- it is named in
 #: ``evidence.unevaluated``, the field built for exactly this. ERROR comes
 #: next, so a refutation is never hidden by a neighbour's error, and an error
@@ -76,6 +81,151 @@ _STATUS_RANK = {
     _outcome.VACUOUS: 3,
     _outcome.PASS: 4,
 }
+
+
+def _ivy_param_refusal(argument: str, value: str | None, tool: str) -> dict | None:
+    """Refuse a value Ivy's command line cannot take as a name.
+
+    Args:
+        argument: The tool argument's name.
+        value: The value to check; None or empty is an argument left out.
+        tool: The calling tool's bare name, for the refusal's outcome.
+
+    Returns:
+        None for a value it takes, else an error reply typed ERROR
+        ``invalid_argument``.
+    """
+    if not value:
+        return None
+    try:
+        _validate_ivy_param(value)
+    except ValueError as exc:
+        return invalid_argument(
+            tool,
+            f"{exc}. '{argument}' takes a name of letters, digits, '_' and '.', "
+            "which starts with a letter or '_'.",
+        )
+    return None
+
+
+def _no_ivy_file(relative_path: str, abs_path: str, tool: str) -> dict | None:
+    """Refuse a path that names no file, or a file that is no ``.ivy`` file.
+
+    Args:
+        relative_path: The path as the caller gave it, for the message.
+        abs_path: The path resolved in the workspace.
+        tool: The calling tool's bare name, for the refusal's outcome.
+
+    Returns:
+        None for an ``.ivy`` file, else an error reply typed ERROR
+        ``file_not_found`` or ``invalid_argument``.
+    """
+    if not os.path.isfile(abs_path):
+        return file_not_found(tool, f"File not found: {relative_path}")
+    if not abs_path.endswith(".ivy"):
+        return invalid_argument(
+            tool,
+            "Invalid 'relative_path': it takes a model, and "
+            f"{relative_path} is not an .ivy file.",
+        )
+    return None
+
+
+def _bad_target(target: str) -> str:
+    """Name what ``ivy_compile``'s ``target`` takes, for a target ivyc refuses."""
+    return (
+        f"Invalid 'target' {target!r}: ivyc takes the target impl, gen, repl, test "
+        "or class."
+    )
+
+
+def _ivy_missing(sentence: str, tool: str) -> dict:
+    """Return ERROR ``environment_missing``: *tool* started no Ivy run.
+
+    Args:
+        sentence: The runner's sentence naming what does not import, the
+            reply's message.
+        tool: The tool that asks, for the outcome.
+
+    Returns:
+        A fresh error reply, of one shape whether the tool's own reading of
+        readiness or a run found Ivy missing.
+    """
+    return _typed(error_response(sentence), tool, _outcome.ERROR, "environment_missing")
+
+
+def _refusal_unless_ready(runner: IvyRunner, run: str, tool: str) -> dict | None:
+    """Return *tool*'s refusal when *run* cannot start Ivy here.
+
+    Importability, not PATH: every run starts in this server's interpreter, so
+    a console script on PATH is never used. A broken ivy package reads as not
+    importable (with a WARNING), so this stays an ``environment_missing`` ERROR
+    rather than an ``internal_error``.
+
+    Args:
+        runner: The server's Ivy runner.
+        run: ``"check"``, ``"compile"`` or ``"show"``.
+        tool: The tool that asks, for the outcome.
+
+    Returns:
+        None when the run is ready; otherwise ERROR ``environment_missing``,
+        whose message is the runner's readiness sentence.
+    """
+    readiness = runner.readiness()
+    if readiness["ready"][run]:
+        return None
+    return _ivy_missing(str(readiness["refusal"]), tool)
+
+
+#: What a reply keeps of an Ivy run, in the reply's order. A run's result always
+#: carries every key; a reply carries only those that mean something for its tool.
+_CHECK_KEYS = (
+    "success",
+    "diagnostics",
+    "diagnostic_count",
+    "error_summary",
+    "check_results",
+    "raw_output",
+    "duration_seconds",
+)
+_COMPILE_KEYS = (
+    "success",
+    "diagnostics",
+    "diagnostic_count",
+    "error_summary",
+    "raw_output",
+    "target",
+    "duration_seconds",
+    "exit_message",
+)
+_SHOW_KEYS = (
+    "success",
+    "diagnostics",
+    "diagnostic_count",
+    "error_summary",
+    "raw_output",
+    "duration_seconds",
+)
+
+
+def _reply_of(
+    run: RunResult, keys: tuple[str, ...], when_set: tuple[str, ...] = ()
+) -> dict[str, Any]:
+    """Return what a tool's reply keeps of an Ivy run, as a dict of its own.
+
+    Args:
+        run: The run's result.
+        keys: The keys the reply always carries, in order.
+        when_set: The keys it carries only when the run set them, such as
+            ``timed_out``.
+
+    Returns:
+        A new dict; the handler adds its own keys to it.
+    """
+    result: Any = run
+    reply = {key: result[key] for key in keys}
+    reply.update({key: result[key] for key in when_set if result[key]})
+    return reply
 
 
 def _holds_nothing_to_prove(out: dict) -> bool:
@@ -164,7 +314,8 @@ def _record_fingerprint(
     not only a write that fails (its ``OSError``): both are logged at WARNING.
 
     Args:
-        ctx: The tool context, for ``root`` and ``workspace_context``.
+        ctx: The tool context, for ``root``, ``validate_path`` and
+            ``workspace_context``.
         relative_path: The path the caller asked about, used to place the
             protocol.
         key: The `VerifyKey` the result is keyed under,
@@ -174,9 +325,16 @@ def _record_fingerprint(
         tool: Name of the tool that produced *result*.
         result: The result being dated, read only for its status.
     """
-    protocol = resolve_effective_protocol(
-        None, relative_path, getattr(ctx, "workspace_context", None)
-    )
+    try:
+        protocol = resolve_effective_protocol(ctx, None, relative_path)
+    except OSError:
+        logger.warning(
+            "[fingerprint] not recorded for %s: its protocol's folder could not be "
+            "looked up",
+            relative_path,
+            exc_info=True,
+        )
+        return
     problem = identifier_problem("protocol", protocol) if protocol else None
     if problem is not None:
         logger.warning(
@@ -225,8 +383,8 @@ def _with_verify_outcome(
     report a genuinely passing isolate as VACUOUS and a failing one as aborted.
     They are skipped here and carry the outcome ``cache_per_isolate_results``
     built for them, which knows the isolate's verdict directly. Leaving them to
-    the default outcome instead reported a failing isolate as ERROR --
-    ``fix_environment`` when the model is what is wrong.
+    the default outcome instead reported a failing isolate as ERROR,
+    a fault in the tool, when the model is what is wrong.
 
     A fan-out result is skipped for a third reason: its outcome is folded from
     the per-isolate outcomes by `_fold_fan_out_outcome` (or from the
@@ -314,6 +472,73 @@ def _bare_action(action: str | None, isolate: str | None, fan_out: bool) -> str 
     return bare
 
 
+def _call_cache_key(
+    abs_path: str,
+    isolate: str | None,
+    bare_action: str | None,
+    seed_key: int,
+    fan_out: bool,
+) -> VerifyKey:
+    """Return the `VerifyKey` one ``ivy_verify`` call is cached and claimed under.
+
+    The slots ``ivy_verify``'s body explains: an isolate fan-out takes
+    `FAN_OUT_CACHE_SLOT`, a per-action fan-out (``fan_out`` with ``isolate``)
+    `ACTION_FAN_OUT_SLOT`. A repeat call is the same call by this key too.
+
+    Args:
+        abs_path: The verified file.
+        isolate: The isolate, None for none.
+        bare_action: The action, ``ext:`` stripped (`_bare_action`), or None.
+        seed_key: The seed, 0 for none (`_seed_key`).
+        fan_out: The call's ``fan_out``.
+
+    Returns:
+        The key.
+    """
+    entry_slot = FAN_OUT_CACHE_SLOT if fan_out and isolate is None else isolate
+    action_slot = (
+        ACTION_FAN_OUT_SLOT if fan_out and isolate is not None else bare_action
+    )
+    return verify_cache_key(abs_path, entry_slot, action_slot, seed_key)
+
+
+def _closure_stamp(abs_path: str, entry: CacheEntry) -> tuple[str, dict]:
+    """Return what a verify result is dated by for a repeat call: its entry's closure.
+
+    The fields `cache_is_fresh` reads, from the entry the verify cache
+    recorded; the result itself is left out.
+
+    Args:
+        abs_path: The verified file.
+        entry: The cache entry the result was stored, or served, as.
+
+    Returns:
+        ``(abs_path, fields)``, read back by `_closure_is_fresh`.
+    """
+    return (
+        abs_path,
+        {
+            "file_mtime": entry.file_mtime,
+            "include_mtimes": dict(entry.include_mtimes),
+            "content_sha": entry.content_sha,
+            "closure_complete": entry.closure_complete,
+        },
+    )
+
+
+def _closure_is_fresh(stamp: tuple[str, dict]) -> bool:
+    """Whether a verify result noted with `_closure_stamp` still holds.
+
+    Args:
+        stamp: The noted stamp.
+
+    Returns:
+        `cache_is_fresh` on the noted closure.
+    """
+    abs_path, fields = stamp
+    return cache_is_fresh(CacheEntry(result={}, **fields), abs_path)
+
+
 def _seed_key(seed: object) -> int:
     """Validate ``seed=``; return the seed the run is keyed under.
 
@@ -343,8 +568,8 @@ class _ProbeVerdict(NamedTuple):
 
     Attributes:
         refusal: The argument error to return, naming the argument.
-        isolate_error: The ``IvyError`` the probe's ``create_isolate`` raised
-            for the requested isolate (22's P5: FAIL ``diagnostic_error``).
+        isolate_error: The error of Ivy's own that the probe's ``create_isolate``
+            raised for the requested isolate (22's P5: FAIL ``diagnostic_error``).
         known_actions: The isolate's actions from a **stale** entry, for the
             ERROR ``unknown_action`` detail (67 R2), or None.
     """
@@ -420,6 +645,103 @@ def _judge_against_cached_probe(
     return _ProbeVerdict()
 
 
+def _probe_as_run(probe: dict) -> dict:
+    """An `IvyRunner.probe` result that is not ``ok``, shaped as an Ivy run's."""
+    return {
+        "success": False,
+        "diagnostics": probe.get("diagnostics") or [],
+        "raw_output": probe.get("raw_output_tail") or "",
+    }
+
+
+def _unread_probe(probe: dict, message: str) -> tuple[str, str, str]:
+    """Say why a probe that ended with no readable result gives a fan-out no list.
+
+    Args:
+        probe: An `IvyRunner.probe` result of status ``unparseable``, which
+            `_probe_rejection` does not read as a rejection.
+        message: The probe's message.
+
+    Returns:
+        ``(reason, message, why)``: the ERROR reason, the text the outcome's
+        detail carries, and the words the warnings give. A probe Ivy died in is
+        ``ivy_crashed``, with the exception's line; any other is the server's
+        ``internal_error``, with *message*.
+    """
+    run = _probe_as_run(probe)
+    if _outcome.ivy_crashed(run):
+        why = "Ivy died in the public-action probe"
+        return "ivy_crashed", _outcome.crash_detail(run), why
+    why = "the public-action probe's result could not be read"
+    return "internal_error", message, why
+
+
+#: The frame a traceback has when the exception came while Ivy loaded the file.
+_LOADING_FRAME = ", in ivy_load_file"
+
+
+def _probe_rejection(
+    relative_path: str,
+    probe: dict,
+    message: str,
+    scope: str,
+    *,
+    isolate: str | None = None,
+) -> tuple[dict, str] | None:
+    """The result for a file that Ivy rejects in the public-action probe.
+
+    The probe reports the rejection itself (``load_failed``), or it ends before
+    it can print its result. The second is a rejection when it is no crash of
+    Ivy's and the output holds an error diagnostic, as a plain check reads an
+    error of the load.
+
+    After the load the probe goes through every isolate, so an error that ended
+    it there may be about another isolate than the one a per-action fan-out asks
+    for. It says nothing of that one, and only an error of the load counts then.
+
+    Args:
+        relative_path: The file the caller asked about.
+        probe: An `IvyRunner.probe` result that is not ``ok``.
+        message: The probe's message.
+        scope: The fold's scope, which opens the detail.
+        isolate: Keyword-only. The one isolate the fan-out is about, if any.
+
+    Returns:
+        ``(result, why)``: `_isolate_failure_result`'s result, and the words the
+        warnings give. None when the probe holds no error that rejects what was
+        asked for.
+    """
+    why = "the public-action probe could not load the file"
+    if probe.get("status") != "load_failed":
+        run = _probe_as_run(probe)
+        if _outcome.ivy_crashed(run) or not _outcome.load_failed(run):
+            return None
+        loading = _LOADING_FRAME in run["raw_output"]
+        if isolate is not None and not loading:
+            return None
+        errors = _outcome.error_diagnostics(run)
+        ivys = [
+            error
+            for error in errors
+            if error.get("source") != "python_exception"
+            or error["message"].startswith("ivy.")
+        ]
+        first = (ivys or errors)[0]
+        at = f"{first['file']}:{first['line']}: " if first.get("file") else ""
+        whose = "Ivy's" if ivys else "an"
+        stopped = f"the public-action probe stopped on {whose} error"
+        message = f"{stopped}: {at}{first['message']}"
+        if not loading:
+            why = stopped
+    failed = _isolate_failure_result(
+        relative_path,
+        message,
+        diagnostics=list(probe.get("diagnostics") or []),
+        summary=f"{scope}: {message}",
+    )
+    return failed, why
+
+
 def _isolate_failure_result(
     relative_path: str,
     message: str,
@@ -427,11 +749,12 @@ def _isolate_failure_result(
     diagnostics: list[dict] | None = None,
     summary: str | None = None,
 ) -> dict:
-    """A ``run_ivy_check``-shaped result for a file or isolate the probe failed on.
+    """A check-shaped result for a file or isolate the probe failed on.
 
-    22's P5: an isolate whose ``create_isolate`` failed, or a file the probe
-    could not load at all, reads as FAIL ``diagnostic_error``, the word
-    ``ivy_verify`` gives when ``ivy_check`` fails to load, through
+    22's P5: an isolate whose ``create_isolate`` failed, a file the probe could
+    not load at all, or one on which the probe stopped on an error, reads as FAIL
+    ``diagnostic_error``, the word ``ivy_verify`` gives when ``ivy_check`` fails
+    to load, through
     ``compute_verify_outcome``'s own route. That route needs an error
     diagnostic, and a location-less ``IvyError`` parses to none (it would read
     INCOMPLETE ``aborted``), so one is supplied for it, naming the requested
@@ -440,7 +763,7 @@ def _isolate_failure_result(
     Args:
         relative_path: The file the caller asked about.
         message: The probe's ``error`` for the requested isolate, or its
-            ``message`` for a file that did not load.
+            ``message`` for a file that did not load or that stopped it.
         diagnostics: Keyword-only. The probe's own parsed diagnostics, read
             instead of parsing *message*: a ``load_failed`` probe's message
             wraps Ivy's error in a sentence, which the unanchored patterns of
@@ -487,7 +810,7 @@ def _enrich_counterexample(result: dict) -> None:
     """Attach a parsed counterexample to a failing run, in place.
 
     Args:
-        result: One ``run_ivy_check`` result. Left untouched when the run
+        result: One check's result. Left untouched when the run
             succeeded or its output carries no counterexample.
     """
     if result.get("success", True):
@@ -565,11 +888,11 @@ async def _run_isolates(
             # progress reading. It reaches the spinner only when this fan-out
             # runs in the same process as the beat -- `fan_out=True` and no
             # sidecar up. Its usual absence is by construction, not a defect.
-            tool_phase.set(f"{unit} {index + 1} of {len(isolates)}")
+            set_detail(f"{unit} {index + 1} of {len(isolates)}")
             runs.append((isolate, budget, await run_one(isolate, budget)))
         return runs, []
     finally:
-        tool_phase.set(None)
+        set_detail(None)
 
 
 def _unevaluated_entry(isolate: str) -> dict:
@@ -594,8 +917,18 @@ def _unevaluated_entry(isolate: str) -> dict:
     return {"name": isolate, "passed": 0, "failed": 0, "by_type": {}}
 
 
+def _refusal_among(runs: list[tuple[str, float, dict]]) -> str | None:
+    """The refusal of the first of a fan-out's runs that found Ivy missing, or None."""
+    return next(
+        (sub["error_summary"] for _name, _budget, sub in runs if sub.get("cannot_run")),
+        None,
+    )
+
+
 def _fold_fan_out_outcome(
-    per_isolate: list[tuple[str, dict]], skipped: list[str]
+    per_isolate: list[tuple[str, dict]],
+    skipped: list[str],
+    refusal: str | None = None,
 ) -> dict:
     """Fold N per-isolate outcomes into the one outcome ivy_verify returns.
 
@@ -614,6 +947,8 @@ def _fold_fan_out_outcome(
     Args:
         per_isolate: ``(isolate, outcome)`` for each isolate that ran.
         skipped: Isolates the budget never reached.
+        refusal: Why an isolate's run could not start, when Ivy went missing
+            during the fan-out: it closes the detail and ranks nothing.
 
     Returns:
         A validated outcome envelope carrying ``mode: "fan_out"``.
@@ -687,8 +1022,8 @@ def _fold_fan_out_outcome(
         # They are already named in ``unevaluated``, but a status of PASS beside
         # a populated ``isolates_skipped`` is a contradictory envelope, and it is
         # the ``success: True`` that a caller branches on. INCOMPLETE says the
-        # true thing -- part of the scope was never reached -- and its action,
-        # retry_with_budget, is exactly the right one here.
+        # true thing -- part of the scope was never reached -- and a retry with
+        # a larger budget is exactly the right remedy here.
         status, reason = _outcome.INCOMPLETE, "timeout"
     elif status == _outcome.PASS and empty_runs == len(per_isolate):
         # Every isolate that ran held nothing to prove (317's R2): no verdict
@@ -697,6 +1032,8 @@ def _fold_fan_out_outcome(
         status, reason = _outcome.VACUOUS, "no_obligations"
     if empty:
         details.append(_outcome.nothing_to_prove_clause(empty, "isolate"))
+    if refusal:
+        details.append(refusal)
 
     out = _outcome.make(
         "ivy_verify",
@@ -720,6 +1057,16 @@ def _fold_fan_out_outcome(
     return out
 
 
+def _run_row(unit: str, name: str, out: dict) -> dict:
+    """One fan-out run as its ``runs`` row: the isolate or action, outcome, detail."""
+    return {unit: name, "status": out.get("status"), "detail": out.get("detail") or ""}
+
+
+def _skipped_row(unit: str, name: str) -> dict:
+    """A fan-out unit the budget never reached, as its ``runs`` row."""
+    return {unit: name, "status": "not run", "detail": "budget exhausted"}
+
+
 def _merge_fan_out(
     runs: list[tuple[str, float, dict]], skipped: list[str], probe_seconds: float
 ) -> dict:
@@ -738,12 +1085,15 @@ def _merge_fan_out(
             before the fair share was split; 0 for a fresh cached probe.
 
     Returns:
-        A ``run_ivy_check``-shaped dict with the fan-out's own fields added:
+        A check-shaped dict with the fan-out's own fields added:
         ``fan_out``, ``isolates``, ``isolates_skipped``, ``isolate_budgets``,
-        ``probe_seconds`` and the folded ``outcome``.
+        ``probe_seconds``, ``runs`` (each isolate's own outcome, and each
+        skipped one) and the folded ``outcome``. Each diagnostic names the run
+        that reported it in ``seen_in``.
     """
     per_isolate: list[tuple[str, dict]] = []
     diagnostics: list[dict] = []
+    run_rows: list[dict] = []
     summary: list[dict] = []
     failed_checks: list[dict] = []
     raw_parts: list[str] = []
@@ -757,7 +1107,12 @@ def _merge_fan_out(
         out = _outcome.compute_verify_outcome(sub, isolate)
         per_isolate.append((isolate, out))
         duration += sub.get("duration_seconds") or 0.0
-        diagnostics.extend(sub.get("diagnostics") or [])
+        # Each diagnostic names its run, so one shared by several collapses
+        # into one row naming them all.
+        diagnostics.extend(
+            {**diag, "seen_in": [isolate]} for diag in sub.get("diagnostics") or []
+        )
+        run_rows.append(_run_row("isolate", isolate, out))
         raw = sub.get("raw_output") or ""
         if raw:
             raw_parts.append(f"=== isolate {isolate} ===\n{raw}")
@@ -775,12 +1130,14 @@ def _merge_fan_out(
 
     for isolate in skipped:
         summary.append(_unevaluated_entry(isolate))
+        run_rows.append(_skipped_row("isolate", isolate))
 
-    outcome = _fold_fan_out_outcome(per_isolate, skipped)
+    outcome = _fold_fan_out_outcome(per_isolate, skipped, _refusal_among(runs))
     return {
         "success": outcome["status"] == _outcome.PASS,
         "diagnostics": diagnostics,
         "diagnostic_count": len(diagnostics),
+        "runs": run_rows,
         "error_summary": "; ".join(error_bits),
         "check_results": {
             "total": total,
@@ -806,7 +1163,10 @@ def _action_fold_scope(isolate: str) -> str:
 
 
 def _fold_action_fan_out_outcome(
-    isolate: str, per_action: list[tuple[str, dict]], skipped: list[str]
+    isolate: str,
+    per_action: list[tuple[str, dict]],
+    skipped: list[str],
+    refusal: str | None = None,
 ) -> dict:
     """Fold one isolate's per-action outcomes into the one outcome ivy_verify returns.
 
@@ -840,6 +1200,7 @@ def _fold_action_fan_out_outcome(
         per_action: ``(action, outcome)`` for each action that ran, each
             outcome action-scoped by ``compute_verify_outcome``.
         skipped: Actions the budget never reached.
+        refusal: As in `_fold_fan_out_outcome`, for an action's run.
 
     Returns:
         A validated outcome envelope carrying ``mode: "action_fan_out"``.
@@ -907,7 +1268,7 @@ def _fold_action_fan_out_outcome(
         if clause:
             detail += f" {clause}"
     else:
-        reasons = details + ([clause] if clause else [])
+        reasons = details + [part for part in (clause, refusal) if part]
         detail = f"{scope}: " + ("; ".join(reasons) or str(reason))
 
     out = _outcome.make(
@@ -959,12 +1320,15 @@ def _merge_action_fan_out(
             before the fair share was split; 0 for a fresh cached probe.
 
     Returns:
-        A ``run_ivy_check``-shaped dict with the fan-out's own fields added:
+        A check-shaped dict with the fan-out's own fields added:
         ``fan_out``, ``actions``, ``actions_skipped``, ``action_budgets``,
-        ``probe_seconds`` and the folded ``outcome``.
+        ``probe_seconds``, ``runs`` (each action's own outcome, and each
+        skipped one) and the folded ``outcome``. Each diagnostic names the run
+        that reported it in ``seen_in``.
     """
     per_action: list[tuple[str, dict]] = []
     diagnostics: list[dict] = []
+    run_rows: list[dict] = []
     summary: list[dict] = []
     failed_checks: list[dict] = []
     raw_parts: list[str] = []
@@ -978,7 +1342,10 @@ def _merge_action_fan_out(
         out = _outcome.compute_verify_outcome(sub, isolate, requested_action=action)
         per_action.append((action, out))
         duration += sub.get("duration_seconds") or 0.0
-        diagnostics.extend(sub.get("diagnostics") or [])
+        diagnostics.extend(
+            {**diag, "seen_in": [action]} for diag in sub.get("diagnostics") or []
+        )
+        run_rows.append(_run_row("action", action, out))
         raw = sub.get("raw_output") or ""
         if raw:
             raw_parts.append(f"=== action {action} ===\n{raw}")
@@ -994,11 +1361,15 @@ def _merge_action_fan_out(
         summary.extend(checks.get("isolate_summary") or [])
         failed_checks.extend(checks.get("failed_checks") or [])
 
-    outcome = _fold_action_fan_out_outcome(isolate, per_action, skipped)
+    run_rows.extend(_skipped_row("action", action) for action in skipped)
+    outcome = _fold_action_fan_out_outcome(
+        isolate, per_action, skipped, _refusal_among(runs)
+    )
     return {
         "success": outcome["status"] == _outcome.PASS,
         "diagnostics": diagnostics,
         "diagnostic_count": len(diagnostics),
+        "runs": run_rows,
         "error_summary": "; ".join(error_bits),
         "check_results": {
             "total": total,
@@ -1050,7 +1421,7 @@ def _result_without_runs(
             and `_merge_action_fan_out` name them.
         probe_seconds: Keyword-only. What the probe took; 0 for a fresh
             cached probe.
-        base: Keyword-only. A ``run_ivy_check``-shaped result to build on
+        base: Keyword-only. A check-shaped result to build on
             (P5's `_isolate_failure_result`), or None for an empty one.
         unevaluated: Keyword-only. The units never run, when they are known.
 
@@ -1112,7 +1483,7 @@ def _action_fan_out_without_runs(
         outcome: The fold-level envelope, with ``mode: "action_fan_out"``.
         why: What stopped the fan-out, for the warning.
         probe_seconds: What the probe took; 0 for a fresh cached probe.
-        base: A ``run_ivy_check``-shaped result to build on (P5's
+        base: A check-shaped result to build on (P5's
             `_isolate_failure_result`), or None for an empty one.
         unevaluated: The actions never run, when they are known.
 
@@ -1199,8 +1570,8 @@ class _ActionFanOutPlan(NamedTuple):
     Attributes:
         actions: The public actions to run, in the probe's (sorted) order.
         refusal: An argument error's message. The handler returns it as its
-            bare ``error_response``, like every other argument error
-            (controller Ruling 23).
+            bare ``invalid_argument`` reply, like every other argument
+            error (controller Ruling 23).
         finished: A verdict reached with no run, returned as it is.
     """
 
@@ -1220,33 +1591,38 @@ def _plan_action_fan_out(
     """Read the public-action probe for ``fan_out=True, isolate=I``.
 
     The outcomes reached here run no ``ivy_check``, so none is cached or
-    journalled. Each verdict among them (1-3 and 6-8) says ``no check ran`` in
+    journalled. Each verdict among them (1-3 and 6-9) says ``no check ran`` in
     its warnings (controller Ruling 10). The two argument errors (4 and 5)
     are only a message, which the handler returns as its bare
-    ``error_response``, with no such warning, like every other argument
-    error (controller Ruling 23). They are checked in this order:
+    ``invalid_argument`` reply, with no such warning, like every other
+    argument error (controller Ruling 23). They are checked in this order:
 
     1. The probe timed out: INCOMPLETE ``timeout``, with every action
        unevaluated (67 R3). The probe never listed the actions, so
        ``evidence.unevaluated`` names none and the detail says why.
-    2. The probe could not load the file: FAIL ``diagnostic_error`` (22's P5).
+    2. The probe could not load the file, or an exception ended it during the
+       load and its output holds an error diagnostic: FAIL
+       ``diagnostic_error`` (22's P5).
     3. Any other failed probe, an unparseable one: ERROR ``internal_error``,
-       carrying the probe's message (controller Ruling 13).
+       carrying the probe's message (controller Ruling 13); ERROR
+       ``ivy_crashed``, carrying the exception, when Ivy died in it.
     4. The probe does not list the isolate: an argument error naming
        ``isolate=`` and listing the file's isolates (controller Ruling 14).
     5. ``ivy_check`` skips the isolate: an argument error naming ``isolate=``
        and quoting why (67 R3, with Ruling 6's ``method``).
     6. The probe could not create the isolate: FAIL ``diagnostic_error`` (P5).
-       Another isolate's error never blocks this one (Ruling 7).
-    7. The isolate has no public action: ERROR ``model_unavailable`` (map
+       Another isolate's error or crash never blocks this one (Ruling 7).
+    7. Ivy died, or exited with no error printed, while the probe built the
+       isolate: ERROR ``ivy_crashed``, carrying what the entry says of it.
+    8. The isolate has no public action: ERROR ``model_unavailable`` (map
        #9's 33 ruling 5, 67 R3).
-    8. The probe used the whole budget: INCOMPLETE ``timeout``, with every
+    9. The probe used the whole budget: INCOMPLETE ``timeout``, with every
        action unevaluated (67 R3).
 
     Args:
         relative_path: The file the caller asked about.
         isolate: The requested isolate.
-        probe: A ``probe_public_actions`` result, fresh from the cache or run.
+        probe: An `IvyRunner.probe` result, fresh from the cache or run.
         budget: The caller's ``timeout``, which the probe's time came out of.
         probe_seconds: What the probe took; 0 for a fresh cached probe.
 
@@ -1275,25 +1651,20 @@ def _plan_action_fan_out(
             f"action could run, and the actions are unknown ({message})",
         )
         return _without_runs(outcome, "the public-action probe timed out")
-    if status == "load_failed":
-        failed = _isolate_failure_result(
-            relative_path,
-            message,
-            diagnostics=list(probe.get("diagnostics") or []),
-            summary=f"{scope}: {message}",
-        )
-        return _without_runs(
-            _action_fold_failure(isolate, failed),
-            "the public-action probe could not load the file",
-            base=failed,
-        )
+    rejection = None
     if status != "ok":
+        rejection = _probe_rejection(
+            relative_path, probe, message, scope, isolate=isolate
+        )
+    if rejection is not None:
+        failed, why = rejection
+        return _without_runs(_action_fold_failure(isolate, failed), why, base=failed)
+    if status != "ok":
+        reason, message, why = _unread_probe(probe, message)
         outcome = _action_fold_envelope(
-            isolate, _outcome.ERROR, "internal_error", f"{scope}: {message}"
+            isolate, _outcome.ERROR, reason, f"{scope}: {message}"
         )
-        return _without_runs(
-            outcome, "the public-action probe's result could not be read"
-        )
+        return _without_runs(outcome, why)
 
     isolates = probe.get("isolates") or {}
     entry = isolates.get(isolate)
@@ -1328,6 +1699,17 @@ def _plan_action_fan_out(
             f"the public-action probe could not create isolate {isolate}",
             base=failed,
         )
+    if entry.get("crashed"):
+        outcome = _action_fold_envelope(
+            isolate,
+            _outcome.ERROR,
+            "ivy_crashed",
+            f"{scope}: {entry['crashed']}",
+        )
+        return _without_runs(
+            outcome,
+            f"Ivy died while the public-action probe built isolate {isolate}",
+        )
     actions = list(entry.get("actions") or [])
     if not actions:
         outcome = _action_fold_envelope(
@@ -1357,10 +1739,9 @@ async def _probe_for_fan_out(
     cache: dict[str, CacheEntry],
     abs_path: str,
     *,
+    runner: IvyRunner,
     closure: IncludeClosure,
     content_sha: str,
-    staging_dir: str | None,
-    resolver: Any,
     timeout: float,
 ) -> tuple[dict, float]:
     """The public-action probe of *abs_path*, and what it took from the budget.
@@ -1377,14 +1758,13 @@ async def _probe_for_fan_out(
     Args:
         cache: The handler's probe cache, from `create_probe_cache`.
         abs_path: Absolute path of the entry file.
+        runner: Keyword-only. The runner the checks go through.
         closure: Keyword-only. Its include closure, sampled before the probe.
         content_sha: Keyword-only. Its digest, sampled before the probe.
-        staging_dir: Keyword-only. The staging root ``ivy_check`` runs under.
-        resolver: Keyword-only. The workspace's ``IncludeResolver``.
         timeout: Keyword-only. Seconds the probe may take: the caller's own.
 
     Returns:
-        ``(probe, probe_seconds)``: a ``probe_public_actions`` result, fresh
+        ``(probe, probe_seconds)``: an `IvyRunner.probe` result, fresh
         from the cache or run, and the seconds it took; 0 for a cached one.
     """
     lookup = cached_probe(cache, abs_path)
@@ -1394,10 +1774,9 @@ async def _probe_for_fan_out(
     probe = await probe_and_cache(
         cache,
         abs_path,
+        runner=runner,
         closure=closure,
         content_sha=content_sha,
-        staging_dir=staging_dir,
-        resolver=resolver,
         timeout=timeout,
     )
     return probe, max(0.0, time.monotonic() - started)
@@ -1483,25 +1862,27 @@ def _plan_isolate_fan_out(
     would check, under the full name Ivy gives it, in the probe's sorted
     order: every isolate the probe lists but ``this`` (`_TOP_LEVEL_SCOPE`),
     an ``extract`` and a ``trusted`` isolate (`_NEVER_CHECKED`). An isolate
-    whose ``create_isolate`` failed in the probe runs like any other, so
+    whose ``create_isolate`` failed or died in the probe runs like any other, so
     Ivy's own run reports its error. The semantic model's isolate rows are
     never read: every stored row is named ``iso``, which no ``isolate=``
     spelling reaches, and a Language Server's analysis writes none.
 
     The outcomes reached with no run mirror `_plan_action_fan_out`'s (1-3 and
-    8), and none is cached or journalled. They are checked in this order:
+    9), and none is cached or journalled. They are checked in this order:
 
     1. The probe timed out: INCOMPLETE ``timeout``; the isolates are unknown.
-    2. The probe could not load the file: FAIL ``diagnostic_error``, carrying
-       Ivy's error (22's P5).
+    2. The probe could not load the file, or it ended with no result and its
+       output holds an error diagnostic: FAIL ``diagnostic_error``, carrying
+       that error (22's P5).
     3. Any other failed probe, an unparseable one: ERROR ``internal_error``,
-       carrying the probe's message.
+       carrying the probe's message; ERROR ``ivy_crashed``, carrying the
+       exception, when Ivy died in it.
     4. The probe used the whole budget: INCOMPLETE ``timeout``, with every
        isolate it lists unevaluated.
 
     Args:
         relative_path: The file the caller asked about.
-        probe: A ``probe_public_actions`` result, fresh from the cache or run.
+        probe: An `IvyRunner.probe` result, fresh from the cache or run.
         budget: Keyword-only. The caller's ``timeout``, which the probe's time
             came out of.
         probe_seconds: Keyword-only. What the probe took; 0 for a fresh
@@ -1530,25 +1911,16 @@ def _plan_isolate_fan_out(
             f"run, and the isolates are unknown ({message})",
         )
         return _without_runs(outcome, "the public-action probe timed out")
-    if status == "load_failed":
-        failed = _isolate_failure_result(
-            relative_path,
-            message,
-            diagnostics=list(probe.get("diagnostics") or []),
-            summary=f"fan-out: {message}",
-        )
-        return _without_runs(
-            _fan_out_failure(failed),
-            "the public-action probe could not load the file",
-            base=failed,
-        )
+    rejection = None
     if status != "ok":
-        outcome = _fan_out_envelope(
-            _outcome.ERROR, "internal_error", f"fan-out: {message}"
-        )
-        return _without_runs(
-            outcome, "the public-action probe's result could not be read"
-        )
+        rejection = _probe_rejection(relative_path, probe, message, "fan-out")
+    if rejection is not None:
+        failed, why = rejection
+        return _without_runs(_fan_out_failure(failed), why, base=failed)
+    if status != "ok":
+        reason, message, why = _unread_probe(probe, message)
+        outcome = _fan_out_envelope(_outcome.ERROR, reason, f"fan-out: {message}")
+        return _without_runs(outcome, why)
 
     isolates = [
         name
@@ -1612,25 +1984,32 @@ def _compile_stop_detail(result: dict, what: str) -> str:
     return f"{detail}: {summary}" if summary else detail
 
 
-def _compile_outcome(result: dict) -> dict:
-    """Derive ``ivy_compile``'s outcome from ``run_ivy_compile``'s result.
+def _compile_outcome(
+    result: dict, *, target: str | None = None, isolate: str | None = None
+) -> dict:
+    """Derive ``ivy_compile``'s outcome from one compile's result.
 
     First, a result carrying ``staging_failed`` reads ERROR ``staging_failed``:
     the compile folder could not be prepared, so the compiler never ran and
     nothing in the model was read. Then, in ``ivy_verify``'s
     order: a run that hit its timeout reads INCOMPLETE
-    ``timeout``, whatever its partial output holds. Else an error diagnostic
-    reads FAIL ``diagnostic_error``, the error diagnostics as the evidence --
-    unless every error is the host's C++ build missing an included file, which
-    reads ERROR ``environment_missing``: Ivy's front end and C++ generation
-    passed, and this host cannot build the test binary. Else a failed run with
-    no error diagnostic reads INCOMPLETE ``aborted``; nothing in it points at
-    the model. Else PASS, one thing evaluated: the compile itself.
+    ``timeout``, whatever its partial output holds. Else a Python traceback
+    with no word of Ivy's on the model reads ERROR ``ivy_crashed``, and a
+    target or isolate Ivy refuses reads ERROR ``invalid_argument``. Else an
+    error diagnostic reads FAIL ``diagnostic_error``, the error diagnostics as
+    the evidence -- unless every error is the host's C++ build missing an
+    included file, which reads ERROR ``environment_missing``: Ivy's front end
+    and C++ generation passed, and this host cannot build the test binary. Else
+    a failed run with no error diagnostic reads INCOMPLETE ``aborted``; nothing
+    in it points at the model. Else PASS, one thing evaluated: the compile
+    itself.
 
     Args:
-        result: The dict ``run_ivy_compile`` returns. ``timed_out`` and
+        result: What the reply keeps of the compile. ``timed_out`` and
             ``exit_message`` are read with ``get``: a result without them
             reads as a run that did not time out and left no exit message.
+        target: Keyword-only. The call's ``target``, to know Ivy's refusal of it.
+        isolate: Keyword-only. The call's ``isolate``, likewise.
 
     Returns:
         A validated outcome envelope.
@@ -1647,6 +2026,17 @@ def _compile_outcome(result: dict) -> dict:
     elif result.get("timed_out"):
         status, reason = _outcome.INCOMPLETE, "timeout"
         detail = _compile_stop_detail(result, "the compile did not finish")
+    elif _outcome.ivy_crashed(result):
+        status, reason = _outcome.ERROR, "ivy_crashed"
+        detail = _outcome.crash_detail(result)
+    elif _outcome.isolate_unknown(result, isolate):
+        status, reason = _outcome.ERROR, "invalid_argument"
+        detail = _outcome.unknown_isolate_detail(isolate)
+    elif target and _outcome.ivy_reported(
+        result, f"bad parameter value: target={target}"
+    ):
+        status, reason = _outcome.ERROR, "invalid_argument"
+        detail = _bad_target(target)
     elif errors and (headers := _missing_host_headers(errors)):
         status, reason = _outcome.ERROR, "environment_missing"
         detail = (
@@ -1691,8 +2081,112 @@ def _compile_outcome(result: dict) -> dict:
     return out
 
 
+def _model_info_outcome(
+    result: dict, shown: str, *, isolate: str | None, exit_message: str
+) -> dict:
+    """Derive ``ivy_model_info``'s outcome from one ``ivy_show`` run's result.
+
+    A run that hit its time limit reads INCOMPLETE ``timeout``. Else a Python
+    traceback with no word of Ivy's on the model reads ERROR ``ivy_crashed``,
+    and an isolate Ivy does not find ERROR ``invalid_argument``. Else any error
+    diagnostic is the model Ivy rejects: FAIL ``diagnostic_error``, the errors
+    as its evidence, naming the file each is in, or the file shown for an error
+    that names none. Else a failed run reads INCOMPLETE ``aborted``. Else PASS,
+    one thing evaluated: the show itself.
+
+    Args:
+        result: What the reply keeps of the run.
+        shown: The file ``ivy_show`` was given, relative to the workspace root.
+        isolate: Keyword-only. The call's ``isolate``, if any.
+        exit_message: Keyword-only. How the process ended.
+
+    Returns:
+        A validated outcome envelope.
+    """
+    ended = {**result, "exit_message": exit_message}
+    reason: str | None = None
+    evidence: dict | None = None
+    if result.get("timed_out"):
+        status, reason = _outcome.INCOMPLETE, "timeout"
+        detail = _compile_stop_detail(ended, "the show did not finish")
+    elif _outcome.ivy_crashed(result):
+        status, reason = _outcome.ERROR, "ivy_crashed"
+        detail = _outcome.crash_detail(result)
+    elif _outcome.isolate_unknown(result, isolate):
+        status, reason = _outcome.ERROR, "invalid_argument"
+        detail = _outcome.unknown_isolate_detail(isolate)
+    elif errors := _outcome.error_diagnostics(result):
+        status, reason = _outcome.FAIL, "diagnostic_error"
+        subjects = list(dict.fromkeys(diag.get("file") or shown for diag in errors))
+        # The summary words the first error, with its file when it has one.
+        first = errors[0]
+        detail = (
+            str(result.get("error_summary") or first.get("message"))
+            if first.get("file")
+            else f"{shown}: {first.get('message')}"
+        )
+        evidence = _outcome.evidence(
+            "diagnostics",
+            evaluated=len(errors),
+            refuted=len(errors),
+            subjects=subjects,
+        )
+    elif result.get("success") is False:
+        status, reason = _outcome.INCOMPLETE, "aborted"
+        detail = _compile_stop_detail(
+            ended, f"the show of {shown} failed with no error diagnostic"
+        )
+    else:
+        status, detail = _outcome.PASS, ""
+        evidence = _outcome.evidence("none", evaluated=1, discharged=1)
+    out = _outcome.make(
+        "ivy_model_info",
+        status,
+        reason=reason,
+        detail=detail,
+        evidence_=evidence,
+        partial=_outcome.is_partial(reason),
+    )
+    _outcome.validate(out)
+    return out
+
+
 def register_verification_tools(mcp: Any, ctx: Any) -> None:
-    """Register verification-related MCP tools."""
+    """Register verification-related MCP tools.
+
+    Their runs all go through one Ivy runner, made here. It reads the
+    context's include resolver and staging root when each run starts, so a
+    resolver built after registration is the one the next run stages through.
+    """
+    runner = IvyRunner(
+        ServerInterpreter(),
+        lambda: RunWorkspace(
+            resolver=ctx.include_resolver, staging_dir=ctx.staging_dir
+        ),
+    )
+
+    async def _check(
+        path: str,
+        isolate: str | None,
+        budget: float,
+        *,
+        action: str | None,
+        seed: int | None,
+    ) -> dict[str, Any]:
+        """Run Ivy's checker once, for a call or for one unit of a fan-out.
+
+        A run that found Ivy missing carries ``cannot_run``. When every run of
+        the call did, the call answers `_ivy_missing`; else such a unit of a
+        fan-out reads INCOMPLETE ``aborted``, its detail the refusal, beside the
+        units that ran.
+        """
+        run = await runner.check(
+            path=path, isolate=isolate, action=action, seed=seed, timeout=budget
+        )
+        checked = _reply_of(run, _CHECK_KEYS, when_set=("timed_out", "cannot_run"))
+        _enrich_counterexample(checked)
+        return checked
+
     _verify_cache, _verify_cache_lock, _verify_in_flight = create_cache()
     # The public-action probe's cache (controller Ruling 1): read with
     # `cached_probe`, filled with `probe_and_cache`; bounded like _verify_cache.
@@ -1712,7 +2206,9 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
             bool,
             Field(
                 description="When True, return the cached result if one is "
-                "available."
+                "available; a repeat of the same check within "
+                "progress_retention is answered from the earlier run "
+                "(Recovered from), whatever use_cache says."
             ),
         ] = False,
         compact: Annotated[
@@ -1779,17 +2275,26 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
     ) -> dict:
         """Runs ivy_check on an Ivy file to verify formal properties.
 
-        Returns: {success, diagnostics: [{file, line, severity, message}], check_results, cached, duration_seconds, warnings?, journal_event_ids?, journal_protocol_dir?, full_output?, preserved_output?}
+        Returns: {success, diagnostics: [{file, line, severity, message}], \
+check_results, cached, duration_seconds, warnings?, journal_event_ids?, \
+journal_protocol_dir?, full_output?, preserved_output?, recovered_from?, completed_at?}
 
-        When raw_output is left out (compact) or cut, full_output is the path of a file in the session's folder holding the checker's whole output (its list of checks, not a trace), or says why none was kept.
+        When raw_output is left out (compact) or cut, full_output is the path of a \
+file in the session's folder holding the checker's whole output (its list of checks, \
+not a trace), or says why none was kept.
 
-        preserved_output names the run's whole output kept, never rotated, in the protocol's preserved-output store ({digest, size, sub_kind, protocol}), or says why none was kept.
+        preserved_output names the run's whole output kept, never rotated, in the \
+protocol's preserved-output store ({digest, size, sub_kind, protocol}), or says why \
+none was kept.
 
-        Run ivy_compile first to catch compilation errors. For fast structural lint, use ivy_diagnostics mode=structural.
+        Run ivy_compile first to catch compilation errors. For fast structural lint, \
+use ivy_diagnostics mode=structural.
 
-        A per-action check (action=) is not an isolate verdict: only that action's preservation of the invariants is checked; initialization and properties are not.
+        A per-action check (action=) is not an isolate verdict: only that action's \
+preservation of the invariants is checked; initialization and properties are not.
 
-        IMPORTANT: verification takes 30s-10min depending on model complexity. Use compact=True (default) to reduce output size.
+        IMPORTANT: verification takes 30s-10min depending on model complexity. Use \
+compact=True (default) to reduce output size.
         """
         # An empty isolate is no isolate, as the engine already reads it
         # (controller Ruling 24). Normalised first, before validation and
@@ -1798,22 +2303,9 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
         # only to refuse an isolate named "".
         isolate = isolate or None
 
-        # Importability, not PATH: the runner launches `sys.executable -c
-        # "from ivy.ivy_check import main"` (core/verification.py's
-        # _ivy_entry_command), so a console script on PATH is never used. A
-        # broken ivy package reads as not importable (with a WARNING), so this
-        # stays an environment_missing ERROR rather than an internal_error.
-        if not ivy_entry_importable("ivy_check"):
-            return _typed(
-                error_response(
-                    "ivy.ivy_check is not importable by this server's "
-                    f"interpreter ({sys.executable}). ivy_verify runs Ivy in "
-                    "that interpreter, so Ivy must be installed into it."
-                ),
-                "ivy_verify",
-                _outcome.ERROR,
-                "environment_missing",
-            )
+        refusal = _refusal_unless_ready(runner, "check", "ivy_verify")
+        if refusal is not None:
+            return refusal
         logger.debug(
             "[ivy_verify] workspace=%s, args=%r",
             ctx.root,
@@ -1837,21 +2329,22 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                 "seed": seed,
             },
         ) as _tt:
-            abs_path, err = validated_path_or_error(ctx, relative_path)
+            abs_path, err = validated_path_or_error(ctx, relative_path, "ivy_verify")
             if err:
                 _tt[0] = err
                 return err
             assert abs_path is not None
-            if not os.path.isfile(abs_path):
-                _tt[0] = error_response(f"File not found: {relative_path}")
-                return _tt[0]
+            refusal = _no_ivy_file(relative_path, abs_path, "ivy_verify")
+            if refusal is not None:
+                _tt[0] = refusal
+                return refusal
 
-            if isolate:
-                try:
-                    _validate_ivy_param(isolate)
-                except ValueError as exc:
-                    _tt[0] = error_response(str(exc))
-                    return _tt[0]
+            refusal = _ivy_param_refusal("isolate", isolate, "ivy_verify")
+            if refusal is None and protocol:
+                refusal = home_refusal(ctx, protocol, "ivy_verify")
+            if refusal is not None:
+                _tt[0] = refusal
+                return refusal
 
             # action= and seed= (map #9's 33 ruling 1): argument errors that
             # name the argument, in 22's order -- P1, P2, the ext: strip and
@@ -1862,7 +2355,7 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                 bare_action = _bare_action(action, isolate, fan_out)
                 seed_key = _seed_key(seed)
             except ValueError as exc:
-                _tt[0] = error_response(str(exc))
+                _tt[0] = invalid_argument("ivy_verify", str(exc))
                 return _tt[0]
             seed_arg = seed_key or None
 
@@ -1875,7 +2368,7 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                     cached_probe(_probe_cache, abs_path), isolate, bare_action
                 )
                 if verdict.refusal is not None:
-                    _tt[0] = error_response(verdict.refusal)
+                    _tt[0] = invalid_argument("ivy_verify", verdict.refusal)
                     return _tt[0]
                 if verdict.isolate_error is not None:
                     # P5: the word ivy_verify gives a model that fails to load.
@@ -1921,15 +2414,16 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
             # whole-isolate call is never served the fold, nor the reverse.
             # Its sub-runs are ordinary per-action entries; see Phase 3.
             action_fan_out = fan_out and isolate is not None
-            entry_slot = FAN_OUT_CACHE_SLOT if fan_out and isolate is None else isolate
-            action_slot = ACTION_FAN_OUT_SLOT if action_fan_out else bare_action
-            cache_key = verify_cache_key(abs_path, entry_slot, action_slot, seed_key)
+            cache_key = _call_cache_key(
+                abs_path, isolate, bare_action, seed_key, fan_out
+            )
 
             # Phase 1: Acquire lock, check cache / in-flight
             async with _verify_cache_lock:
                 if use_cache and cache_key in _verify_cache:
                     entry = _verify_cache[cache_key]
                     if cache_is_fresh(entry, abs_path):
+                        recovery.note_stamp(_closure_stamp(abs_path, entry))
                         cached_result = dict(entry.result)
                         cached_result["cached"] = True
                         _tt[0] = _with_verify_outcome(
@@ -1946,7 +2440,17 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                 # In-flight dedup: ALWAYS check, regardless of use_cache.
                 # Prevents spawning duplicate ivy_check for the same
                 # (file, isolate, action, seed) key.  use_cache=False callers
-                # still get a fresh run — just sequentially, not concurrently.
+                # that reach here still get a fresh run — just sequentially,
+                # not concurrently; a repeat of the same check within
+                # progress_retention never reaches here, being answered from
+                # the earlier run before this body runs. Two identical calls join
+                # on the first call's record before reaching here, keyed by this
+                # same key, so the wait below is reached only when the call
+                # holding the key has no unfinished record: recovery is off
+                # (progress_retention=0), a second cancel ended the wait for a
+                # run that is still being stopped, or a record left the progress
+                # table. It never covered a fan-out's sub-runs: they call the
+                # checker directly and claim no key.
                 if cache_key in _verify_in_flight:
                     need_wait = True
                 else:
@@ -1963,6 +2467,7 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                             if use_cache and cache_key in _verify_cache:
                                 entry = _verify_cache[cache_key]
                                 if cache_is_fresh(entry, abs_path):
+                                    recovery.note_stamp(_closure_stamp(abs_path, entry))
                                     cached_result = dict(entry.result)
                                     cached_result["cached"] = True
                                     _tt[0] = _with_verify_outcome(
@@ -2009,15 +2514,25 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                 probe_seconds = 0.0
                 fan_out_skipped_reason: str | None = None
                 if fan_out:
+                    # The probe asks for no module, and Ivy may have gone missing
+                    # since the call began, so ask here what a check would be
+                    # refused with. No check ran: only the slot is released. Ivy
+                    # leaving between here and the probe's own import of it reads
+                    # as a probe that cannot be read.
+                    missing = runner.refusal("check")
+                    if missing is not None:
+                        async with _verify_cache_lock:
+                            _verify_in_flight.discard(cache_key)
+                        _tt[0] = _ivy_missing(missing, "ivy_verify")
+                        return _tt[0]
                     # Both fan-outs read their list from the public-action
                     # probe (67 R1): the isolates, or isolate='s actions.
                     probe, probe_seconds = await _probe_for_fan_out(
                         _probe_cache,
                         abs_path,
+                        runner=runner,
                         closure=closure,
                         content_sha=content_sha,
-                        staging_dir=ctx.staging_dir,
-                        resolver=ctx.include_resolver,
                         timeout=timeout,
                     )
                 if action_fan_out:
@@ -2041,7 +2556,7 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                         if finished is None:
                             # The bare argument error every other one is
                             # (controller Ruling 23).
-                            _tt[0] = error_response(str(plan.refusal))
+                            _tt[0] = invalid_argument("ivy_verify", str(plan.refusal))
                             return _tt[0]
                         _tt[0] = finished
                         return _tt[0]
@@ -2103,17 +2618,9 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                     async def _run_action(act: str, budget: float) -> dict:
                         # One action of isolate=, through the runner the
                         # single-action path uses (map #9's 33 ruling 5).
-                        sub = await shared_ivy_check(
-                            filepath=abs_path,
-                            isolate=isolate,
-                            staging_dir=ctx.staging_dir,
-                            resolver=ctx.include_resolver,
-                            timeout=budget,
-                            action=act,
-                            seed=seed_arg,
+                        return await _check(
+                            abs_path, isolate, budget, action=act, seed=seed_arg
                         )
-                        _enrich_counterexample(sub)
-                        return sub
 
                     # The isolate fan-out's own schedule, over what the probe
                     # left of the budget (67 R3): no second scheme.
@@ -2129,17 +2636,9 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                 elif fan_out_isolates:
 
                     async def _run_one(iso: str, budget: float) -> dict:
-                        sub = await shared_ivy_check(
-                            filepath=abs_path,
-                            isolate=iso,
-                            staging_dir=ctx.staging_dir,
-                            resolver=ctx.include_resolver,
-                            timeout=budget,
-                            action=None,
-                            seed=seed_arg,
+                        return await _check(
+                            abs_path, iso, budget, action=None, seed=seed_arg
                         )
-                        _enrich_counterexample(sub)
-                        return sub
 
                     runs, skipped = await _run_isolates(
                         _run_one, fan_out_isolates, timeout - probe_seconds
@@ -2149,20 +2648,27 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                     # A fan-out whose probe listed no isolate to fan out over
                     # runs the whole file under what the probe left; any
                     # other call spent no probe time.
-                    result = await shared_ivy_check(
-                        filepath=abs_path,
-                        isolate=isolate,
-                        staging_dir=ctx.staging_dir,
-                        resolver=ctx.include_resolver,
-                        timeout=timeout - probe_seconds,
+                    result = await _check(
+                        abs_path,
+                        isolate,
+                        timeout - probe_seconds,
                         action=bare_action,
                         seed=seed_arg,
                     )
-                    _enrich_counterexample(result)
                     if fan_out:
                         result["fan_out"] = False
                         result["probe_seconds"] = round(probe_seconds, 2)
                         result["fan_out_skipped_reason"] = fan_out_skipped_reason
+
+                units = [sub for _name, _budget, sub in runs] or [result]
+                if all(unit.get("cannot_run") for unit in units):
+                    # No check ran, so nothing is cached, dated or journalled,
+                    # and the slot is released here, as for a fan-out whose
+                    # probe left nothing to run.
+                    async with _verify_cache_lock:
+                        _verify_in_flight.discard(cache_key)
+                    _tt[0] = _ivy_missing(units[0]["error_summary"], "ivy_verify")
+                    return _tt[0]
 
                 result["cached"] = False
                 if not closure.complete:
@@ -2220,6 +2726,9 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                     entry = _entry(result)
                     if cacheable:
                         _store(cache_key, entry)
+                        # What a repeat call of this call is dated by: the
+                        # closure this entry was sampled with, before the run.
+                        recovery.note_stamp(_closure_stamp(abs_path, entry))
 
                     # Date the result the caller is about to receive, whether
                     # or not it was stored. One record per call, for the entry
@@ -2253,19 +2762,22 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                         )
 
                     _verify_in_flight.discard(cache_key)
-            except Exception:
+            except BaseException:
+                # A cancel too: a key left behind would hold the next call for
+                # this file in the wait above.
                 async with _verify_cache_lock:
                     _verify_in_flight.discard(cache_key)
                 raise
 
             # The verdict and the journal rows are read from the run as it
             # ended, BEFORE the compact strip and the raw-output cap, which the
-            # tool wrapper applies once this returns (controller Ruling 19). Ivy's refusal of an unknown action can
-            # survive only as raw_output's last non-empty line (Ruling 12), so
-            # either cut turned ERROR unknown_action into INCOMPLETE aborted,
-            # on the fresh result and in its journal row, while the cache hit,
-            # which reads the stored unstripped copy, said unknown_action. The
-            # two steps sit together so they always read the same dict.
+            # tool wrapper applies once this returns (controller Ruling 19). Ivy's
+            # refusal of an unknown action can survive only as raw_output's last
+            # non-empty line (Ruling 12), so either cut turned ERROR unknown_action
+            # into INCOMPLETE aborted, on the fresh result and in its journal row,
+            # while the cache hit, which reads the stored unstripped copy, said
+            # unknown_action. The two steps sit together so they always read the
+            # same dict.
             _with_verify_outcome(
                 result, isolate, action=bare_action, known_actions=known_actions
             )
@@ -2358,46 +2870,119 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
             _tt[0] = result
             return _tt[0]
 
+    def _recovery_fingerprint(call: dict) -> str | None:
+        """Return a verify call's fingerprint: its cache key.
+
+        So ``use_cache``, ``compact``, ``timeout`` and the output caps never
+        split one check. A call the body would refuse has none.
+
+        Args:
+            call: The call's arguments with the tool's defaults filled in.
+
+        Returns:
+            The key as JSON, or None.
+        """
+        isolate = call.get("isolate") or None
+        fan_out = bool(call.get("fan_out"))
+        abs_path, err = validated_path_or_error(
+            ctx, call.get("relative_path"), "ivy_verify"
+        )
+        if err or abs_path is None:
+            return None
+        try:
+            if isolate:
+                _validate_ivy_param(isolate)
+            bare_action = _bare_action(call.get("action"), isolate, fan_out)
+            seed_key = _seed_key(call.get("seed"))
+        except ValueError:
+            return None
+        key = _call_cache_key(abs_path, isolate, bare_action, seed_key, fan_out)
+        return json.dumps(list(key))
+
+    # A repeat verify is the same call by its cache key, and fresh by its
+    # closure check, never by the workspace's files. Its journal rows are its
+    # caller's: a recovery by another session or protocol names none of them.
+    from ivy_lsp.mcp.tools import verify_journal
+
+    recovery.register(
+        getattr(ivy_verify, "__wrapped__", ivy_verify),
+        fingerprint=_recovery_fingerprint,
+        is_fresh=_closure_is_fresh,
+        per_run=verify_journal.drop_run_journal,
+    )
+
     @mcp.tool()
     @safe_tool(ctx=ctx)
     async def ivy_compile(
-        relative_path: str,
-        target: str = "test",
-        isolate: str | None = None,
-        protocol: str | None = None,
+        relative_path: Annotated[
+            str,
+            Field(
+                description="The .ivy file to compile, relative to the workspace "
+                "root or to its protocol-testing/."
+            ),
+        ],
+        target: Annotated[
+            str,
+            Field(
+                description='What ivyc generates: "test" (default, a randomized '
+                'tester), "impl", "gen", "repl" or "class". Another '
+                "value is refused."
+            ),
+        ] = "test",
+        isolate: Annotated[
+            str | None,
+            Field(
+                description="Optional name of the one isolate to compile (letters, "
+                "digits, '_' and '.'). A name Ivy does not find is "
+                "refused."
+            ),
+        ] = None,
+        protocol: Annotated[
+            str | None,
+            Field(
+                description="Where to keep this run's whole output for good: with "
+                "the workflow records of this protocol, or of "
+                '"plugin" (work on the plugin itself). Never derived '
+                "from relative_path; omitted, only a reply that was cut "
+                "is kept, in the session's folder."
+            ),
+        ] = None,
     ) -> dict:
-        """Compiles an Ivy file with ivyc in this server's own interpreter, in a private folder removed after; keeps no binary.
+        """Checks that an Ivy file compiles with ivyc.
 
-        Returns: {success: bool, diagnostics: [{file, line, severity, message, source}], error_summary, raw_output, exit_message, timed_out?, staging_failed?, preserved_output}. exit_message is how the process ended (OK, Exit code N, Timed out after Ns). preserved_output names the run's whole output kept in the protocol's preserved-output store ({digest, size, sub_kind, protocol}), or says why none was kept. A diagnostic's source is ivy_check (Ivy's front-end check), ivy_error (an Ivy error traceback), cpp_compiler (the host's C++ build of the generated code) or python_exception.
+        It runs in this server's own interpreter, in a private folder removed after; \
+it keeps no binary.
 
-        A result whose only error comes from cpp_compiler means the front-end check and C++ generation passed and the host's C++ build failed.
+        Use it to check a test after an edit to it or to a file it includes, and \
+before ivy_verify.
 
-        An error diagnostic reads FAIL diagnostic_error, the errors as its evidence, unless every error is a cpp_compiler report of an included file this host lacks (a missing host header): that reads ERROR environment_missing, as does an Ivy not installed in this interpreter. A run that hit its timeout reads INCOMPLETE timeout; one that failed with no error diagnostic, INCOMPLETE aborted. Else PASS. A layered file with no layer folder here yet reads ERROR staging_failed (the cause); nothing was compiled.
+        Returns: {success: bool, diagnostics: [{file, line, severity, message, \
+source}], error_summary, raw_output, duration_seconds, exit_message, timed_out?, \
+staging_failed?, preserved_output}. exit_message is how the process ended (OK, Exit \
+code N, Timed out after Ns). preserved_output names the run's whole output kept in the \
+protocol's preserved-output store ({digest, size, sub_kind, protocol}), or says why \
+none was kept. A diagnostic's source is ivy_check (Ivy's front-end check), ivy_error \
+(an Ivy error traceback), cpp_compiler (the host's C++ build of the generated code) or \
+python_exception.
 
-        For property checking without compilation, use ivy_verify instead.
+        A result whose only error comes from cpp_compiler means the front-end check \
+and C++ generation passed and the host's C++ build failed.
 
-        IMPORTANT: compilation takes 1-6 minutes. Use ivy_diagnostics mode=structural for fast lint.
+        Outcomes: PASS. FAIL diagnostic_error: an error diagnostic, the errors as its \
+evidence. ERROR environment_missing: every error is a cpp_compiler report of a header \
+this host lacks, or Ivy is not installed in this interpreter. ERROR ivy_crashed: Ivy \
+itself failed. ERROR staging_failed (the cause): a layered file with no layer folder \
+here yet; nothing was compiled. INCOMPLETE timeout: the run was cut. INCOMPLETE \
+aborted: any other failed run.
 
-        Args:
-            relative_path: Relative path to the .ivy file to compile.
-            target: Compilation target (default: "test").
-            isolate: Optional isolate name to compile in isolation.
-            protocol: The home whose preserved-output store keeps this run's
-                whole output: the workflow's protocol, or "plugin". Never
-                derived from relative_path; omitted means nothing is kept.
+        A run is cut at compile_timeout, 300 s by default.
+
+        For property checking without compilation, use ivy_verify instead. Use \
+ivy_diagnostics mode=structural for fast lint.
         """
-        # ivyc is ivy.ivy_to_cpp's entry.
-        if not ivy_entry_importable("ivy_to_cpp"):
-            return _typed(
-                error_response(
-                    "ivy.ivy_to_cpp is not importable by this server's "
-                    f"interpreter ({sys.executable}). ivy_compile runs Ivy in "
-                    "that interpreter, so Ivy must be installed into it."
-                ),
-                "ivy_compile",
-                _outcome.ERROR,
-                "environment_missing",
-            )
+        refusal = _refusal_unless_ready(runner, "compile", "ivy_compile")
+        if refusal is not None:
+            return refusal
         logger.debug(
             "[ivy_compile] workspace=%s, args=%r",
             ctx.root,
@@ -2412,22 +2997,26 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
             "ivy_compile",
             {"relative_path": relative_path, "target": target, "isolate": isolate},
         ) as _tt:
-            abs_path, err = validated_path_or_error(ctx, relative_path)
+            abs_path, err = validated_path_or_error(ctx, relative_path, "ivy_compile")
             if err:
                 _tt[0] = err
                 return err
             assert abs_path is not None
-            if not os.path.isfile(abs_path):
-                _tt[0] = error_response(f"File not found: {relative_path}")
-                return _tt[0]
+            refusal = _no_ivy_file(relative_path, abs_path, "ivy_compile")
+            if refusal is not None:
+                _tt[0] = refusal
+                return refusal
 
-            try:
-                _validate_ivy_param(target)
-                if isolate:
-                    _validate_ivy_param(isolate)
-            except ValueError as exc:
-                _tt[0] = error_response(str(exc))
-                return _tt[0]
+            refusal = (
+                _ivy_param_refusal("target", target, "ivy_compile")
+                if target
+                else invalid_argument("ivy_compile", _bad_target(target))
+            ) or _ivy_param_refusal("isolate", isolate, "ivy_compile")
+            if refusal is None and protocol:
+                refusal = home_refusal(ctx, protocol, "ivy_compile")
+            if refusal is not None:
+                _tt[0] = refusal
+                return refusal
 
             # Sampled before the run for the reason ivy_verify states at its
             # own sampling site: a compile can take minutes, and an include
@@ -2460,22 +3049,31 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                     result=payload,
                 )
 
-            result = await shared_ivy_compile(
-                filepath=abs_path,
+            # Cut at compile_timeout, the key that raises the budget a timeout
+            # hits; the tool's own row derives from it (infra/config.py).
+            run = await runner.compile(
+                path=abs_path,
                 target=target,
                 isolate=isolate,
-                staging_dir=ctx.staging_dir,
-                resolver=ctx.include_resolver,
+                timeout=get_config().compile_timeout,
+            )
+            if run["cannot_run"]:
+                _tt[0] = _ivy_missing(run["error_summary"], "ivy_compile")
+                return _tt[0]
+            result = _reply_of(
+                run, _COMPILE_KEYS, when_set=("timed_out", "staging_failed")
             )
 
             raw = result.get("raw_output")
-            if isinstance(raw, str):
+            if isinstance(raw, str) and (raw or result["success"]):
                 preserved.keep_tool_output(result, ctx, protocol, raw.encode("utf-8"))
+            elif result["duration_seconds"]:
+                result[preserved.FIELD] = preserved.REASON_NO_OUTPUT
 
             _date_compile(result)
             # Attached after the dating: the ledger prefers an outcome's
             # status, and a compile is dated as a tool call, never as PASS.
-            result["outcome"] = _compile_outcome(result)
+            result["outcome"] = _compile_outcome(result, target=target, isolate=isolate)
             _tt[0] = result
             return _tt[0]
 
@@ -2491,21 +3089,17 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
 
         Use to inspect model structure before ivy_verify or ivy_compile.
 
+        A model Ivy rejects reads FAIL diagnostic_error, the file named; a run that hit
+        its time limit, INCOMPLETE timeout; an Ivy that died on a Python exception,
+        ERROR ivy_crashed; any other failed run, INCOMPLETE aborted.
+
         Args:
             relative_path: Relative path to the .ivy file to inspect.
             isolate: Optional isolate name for a specific isolate.
         """
-        if not ivy_entry_importable("ivy_show"):
-            return _typed(
-                error_response(
-                    "ivy.ivy_show is not importable by this server's "
-                    f"interpreter ({sys.executable}). ivy_model_info runs Ivy "
-                    "in that interpreter, so Ivy must be installed into it."
-                ),
-                "ivy_model_info",
-                _outcome.ERROR,
-                "environment_missing",
-            )
+        refusal = _refusal_unless_ready(runner, "show", "ivy_model_info")
+        if refusal is not None:
+            return refusal
         logger.debug(
             "[ivy_model_info] workspace=%s, args=%r",
             ctx.root,
@@ -2514,21 +3108,22 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
         with trace_tool(
             "ivy_model_info", {"relative_path": relative_path, "isolate": isolate}
         ) as _tt:
-            abs_path, err = validated_path_or_error(ctx, relative_path)
+            abs_path, err = validated_path_or_error(
+                ctx, relative_path, "ivy_model_info"
+            )
             if err:
                 _tt[0] = err
                 return err
             assert abs_path is not None
-            if not os.path.isfile(abs_path):
-                _tt[0] = error_response(f"File not found: {relative_path}")
-                return _tt[0]
+            refusal = _no_ivy_file(relative_path, abs_path, "ivy_model_info")
+            if refusal is not None:
+                _tt[0] = refusal
+                return refusal
 
-            if isolate:
-                try:
-                    _validate_ivy_param(isolate)
-                except ValueError as exc:
-                    _tt[0] = error_response(str(exc))
-                    return _tt[0]
+            refusal = _ivy_param_refusal("isolate", isolate, "ivy_model_info")
+            if refusal is not None:
+                _tt[0] = refusal
+                return refusal
 
             # Auto-redirect: with no isolate, show the file's check target so
             # ivy_show has context: the file itself when it has a test scope,
@@ -2539,7 +3134,10 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
             if not isolate:
                 try:
                     # The redirect reads the test scopes, so it waits for the
-                    # deep index: while it runs the file is shown as itself.
+                    # deep index: while it runs the file is shown as itself. An
+                    # early end is read on both sides of the graph: a Re-index can
+                    # start in between, or while ivy_show runs.
+                    ended_early = deep_index_ended_early(ctx)
                     graph, graph_status = await read_req_graph(
                         ctx, wait_for_deep_index=True
                     )
@@ -2581,12 +3179,18 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
             # not iterate over isolates itself, so it fails with
             # "no isolate specified on command line" when the compiled
             # module contains isolates and coi is enabled.
-            result = await shared_ivy_show(
-                filepath=effective_path,
+            run = await runner.show(
+                path=effective_path, isolate=isolate, coi=bool(isolate)
+            )
+            if run["cannot_run"]:
+                _tt[0] = _ivy_missing(run["error_summary"], "ivy_model_info")
+                return _tt[0]
+            result = _reply_of(run, _SHOW_KEYS, when_set=("timed_out",))
+            result["outcome"] = _model_info_outcome(
+                result,
+                os.path.relpath(effective_path, ctx.root),
                 isolate=isolate,
-                staging_dir=ctx.staging_dir,
-                resolver=ctx.include_resolver,
-                coi=bool(isolate),
+                exit_message=run["exit_message"],
             )
 
             # If redirected, note the original file in the result
@@ -2595,9 +3199,10 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                 result["redirected_to"] = os.path.relpath(effective_path, ctx.root)
             if redirect_failure is not None:
                 result["redirect"] = redirect_failure
-            ended_early = deep_index_ended_early(ctx) if redirect_read else None
-            if ended_early is not None:
-                result["deep_index_ended_early"] = ended_early
+            if redirect_read:
+                ended_early = ended_early or deep_index_ended_early(ctx)
+                if ended_early is not None:
+                    result["deep_index_ended_early"] = ended_early
 
             _tt[0] = result
             return _tt[0]

@@ -1,11 +1,11 @@
 """Which plugin commit a session snapshot is, read from the snapshot itself.
 
 A session launched through the plugin's ``ivy-claude`` launcher runs an export of one
-commit of the plugin repository, at ``<PANTHER root>/.plugin-snapshots/<sha>/``, and this
-server is started from it, so ``CLAUDE_PLUGIN_ROOT`` names the export. The export is not
-a checkout: ``git`` run in it walks up and answers for the repository around it. Whoever
-names the plugin's commit asks here first, and runs ``git`` only for a root that is not a
-snapshot.
+commit of the plugin repository, at ``<PANTHER root>/.plugin-snapshots/<sha>/``, and
+this server is started from it, so ``CLAUDE_PLUGIN_ROOT`` names the export. The export
+is not a checkout: ``git`` run in it walks up and answers for the repository around it.
+Whoever names the plugin's commit asks here first, and runs ``git`` only for a root that
+is not a snapshot.
 
 A root is a snapshot when its parent directory is ``.plugin-snapshots``. Its commit is
 the ``sha`` the export wrote into ``.session-snapshot.json``; with no manifest, the

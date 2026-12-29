@@ -1,4 +1,4 @@
-"""The profile switch: a profiled run's tool, started in a server and its spawn children.
+"""The profile switch: a profiled run's tool, in a server and its spawn children.
 
 ``IVY_LSP_PROFILE`` names one tool (ivy-lsp-performance ticket 05, rulings R1,
 R2 and R7; ticket 13's plan-time ruling P1):
@@ -18,10 +18,11 @@ every spawn child reads it.
 - **A spawn child** (an index pool worker, a compile worker) that finds both
   starts the same tool with :func:`start_child_profile`, and never refuses.
 
-A profile is written beside its process's log and named after it (R9):
-``<stem>.yappi-wall.pstat``, ``<stem>.yappi-cpu.pstat`` or ``<stem>.memray.bin``,
-where the stem is the log's path without ``.log``; a child writes
-``<stem>.child-<pid>.<suffix>``.
+A profile is written beside its process's log, or in the temporary folder when the
+server has none, and named after it (R9): ``<stem>.yappi-wall.pstat``,
+``<stem>.yappi-cpu.pstat`` or ``<stem>.memray.bin``, where the stem is the log's
+path without ``.log``; a child writes ``<stem>.child-<pid>.<suffix>``. A profile is
+its owner's alone to read, as a log is.
 
 :func:`save_active` writes the profile once: a server calls it just before
 ``os._exit`` and through ``atexit`` at a normal end; a child through ``atexit``,
@@ -44,6 +45,8 @@ import os
 import threading
 from dataclasses import dataclass
 from typing import Any, Protocol
+
+from ivy_lsp.infra.utils.private_files import close_to_owner
 
 logger = logging.getLogger(__name__)
 
@@ -163,6 +166,7 @@ class _MemrayProfile:
 
     def start(self) -> None:
         self._tracker.__enter__()
+        close_to_owner(self.path)
 
     def write(self) -> None:
         """Nothing to do: the capture file is written as the process runs."""
@@ -186,6 +190,7 @@ def _save_stats_atomically(yappi: Any, path: str) -> None:
     """
     temporary = f"{path}.tmp-{os.getpid()}"
     yappi.get_func_stats().save(temporary, type="pstat")
+    close_to_owner(temporary)
     os.replace(temporary, path)
 
 
@@ -201,7 +206,10 @@ class _ActiveProfile:
         self._tool = tool
         self.path = tool.path
         self._finished = False
-        self._save_lock = threading.Lock()
+        # Reentrant: a signal can land while this thread saves, and its handler asks
+        # for the save too. That second save does nothing, and the process then ends;
+        # its profile can be missing or cut short. With a plain lock it would never end.
+        self._save_lock = threading.RLock()
         self._stop = threading.Event()
 
     def save_every(self, interval_s: float) -> None:
@@ -233,11 +241,11 @@ class _ActiveProfile:
         self._stop.set()
 
     def finish(self) -> None:
-        self._stop.set()
         with self._save_lock:
             if self._finished:
                 return
             self._finished = True
+            self._stop.set()
             self._tool.finish()
 
 
@@ -254,7 +262,9 @@ def start_server_profile(value: str | None, log_path: str) -> str | None:
 
     Args:
         value: ``IVY_LSP_PROFILE``'s value; None or blank is off.
-        log_path: The path of this process's log, which names the profile.
+        log_path: The path of this process's log, which names the profile. A
+            server with no log gives the path its log would have had in the
+            temporary folder.
 
     Returns:
         The path the profile is written to, or None when profiling is off.

@@ -4,12 +4,7 @@ import threading
 
 from ivy_lsp.core.semantic.edges import SemanticEdgeType
 from ivy_lsp.core.semantic.model import SemanticModel
-from ivy_lsp.core.semantic.nodes import (
-    RfcAnnotation,
-    RfcRequirement,
-    SymbolNode,
-    TypeNode,
-)
+from ivy_lsp.core.semantic.nodes import SymbolNode, TypeNode
 
 
 class TestSemanticModelCRUD:
@@ -73,25 +68,24 @@ class TestSemanticModelEdges:
                 id="s2", name="b", qualified_name="b", kind="relation", file="f", line=2
             )
         )
-        model.add_edge("s1", SemanticEdgeType.READS, "s2")
+        model.add_edge("s1", SemanticEdgeType.CALLS, "s2")
 
         outgoing = model.get_outgoing("s1")
         assert len(outgoing) == 1
-        assert outgoing[0] == (SemanticEdgeType.READS, "s2")
+        assert outgoing[0] == (SemanticEdgeType.CALLS, "s2")
 
         incoming = model.get_incoming("s2")
         assert len(incoming) == 1
-        assert incoming[0] == (SemanticEdgeType.READS, "s1")
+        assert incoming[0] == (SemanticEdgeType.CALLS, "s1")
 
     def test_filter_edges_by_type(self):
         model = SemanticModel()
-        model.add_edge("a", SemanticEdgeType.READS, "b")
-        model.add_edge("a", SemanticEdgeType.WRITES, "c")
+        model.add_edge("a", SemanticEdgeType.CALLS, "b")
+        model.add_edge("a", SemanticEdgeType.CALLS, "c")
 
-        reads = model.get_outgoing("a", SemanticEdgeType.READS)
-        assert len(reads) == 1
-        writes = model.get_outgoing("a", SemanticEdgeType.WRITES)
-        assert len(writes) == 1
+        calls = model.get_outgoing("a", SemanticEdgeType.CALLS)
+        assert len(calls) == 2
+        assert calls == model.get_outgoing("a")
 
 
 class TestSemanticModelFileOps:
@@ -105,7 +99,7 @@ class TestSemanticModelFileOps:
         )
         model.add_node(s1)
         model.add_node(s2)
-        model.add_edge("s1", SemanticEdgeType.READS, "s2")
+        model.add_edge("s1", SemanticEdgeType.CALLS, "s2")
 
         model.remove_file("a.ivy")
         assert model.get_node("s1") is None
@@ -172,10 +166,10 @@ class TestSemanticModelFileOps:
         s1 = SymbolNode(
             id="s1", name="a", qualified_name="a", kind="action", file="a.ivy", line=1
         )
-        edges = [("s1", SemanticEdgeType.READS, "ext")]
+        edges = [("s1", SemanticEdgeType.CALLS, "ext")]
         model.update_file("a.ivy", [s1], edges, "tier1")
         assert model.edge_count() == 1
-        assert model.get_outgoing("s1")[0] == (SemanticEdgeType.READS, "ext")
+        assert model.get_outgoing("s1")[0] == (SemanticEdgeType.CALLS, "ext")
 
 
 class TestSemanticModelCounts:
@@ -189,7 +183,7 @@ class TestSemanticModelCounts:
             )
         )
         assert model.node_count() == 1
-        model.add_edge("s1", SemanticEdgeType.READS, "ext")
+        model.add_edge("s1", SemanticEdgeType.CALLS, "ext")
         assert model.edge_count() == 1
 
 
@@ -202,24 +196,24 @@ class TestSemanticModelUpdateFileEdgeCleanup:
         s2 = SymbolNode(
             id="s2", name="b", qualified_name="b", kind="relation", file="a.ivy", line=2
         )
-        edges = [("s1", SemanticEdgeType.READS, "s2")]
+        edges = [("s1", SemanticEdgeType.CALLS, "s2")]
         model.update_file("a.ivy", [s1, s2], edges, "tier1")
         assert model.edge_count() == 1
-        assert model.get_outgoing("s1") == [(SemanticEdgeType.READS, "s2")]
+        assert model.get_outgoing("s1") == [(SemanticEdgeType.CALLS, "s2")]
 
         # Update with different nodes/edges - old edges should be removed
         s3 = SymbolNode(
             id="s3", name="c", qualified_name="c", kind="action", file="a.ivy", line=3
         )
-        new_edges = [("s3", SemanticEdgeType.WRITES, "ext")]
+        new_edges = [("s3", SemanticEdgeType.CALLS, "ext")]
         model.update_file("a.ivy", [s3], new_edges, "tier2")
 
-        # Old s1->s2 READS edge should be gone
+        # Old s1->s2 edge should be gone
         assert model.get_outgoing("s1") == []
-        # New s3->ext WRITES edge should be present
+        # New s3->ext edge should be present
         outgoing = model.get_outgoing("s3")
         assert len(outgoing) == 1
-        assert outgoing[0] == (SemanticEdgeType.WRITES, "ext")
+        assert outgoing[0] == (SemanticEdgeType.CALLS, "ext")
 
 
 class TestIncrementalAdjacency:
@@ -239,8 +233,8 @@ class TestIncrementalAdjacency:
         model.add_node(s1)
         model.add_node(s2)
         model.add_node(s3)
-        model.add_edge("s1", SemanticEdgeType.READS, "s2")
-        model.add_edge("s2", SemanticEdgeType.WRITES, "s3")
+        model.add_edge("s1", SemanticEdgeType.CALLS, "s2")
+        model.add_edge("s2", SemanticEdgeType.CALLS, "s3")
 
         model.remove_file("a.ivy")
 
@@ -269,7 +263,7 @@ class TestIncrementalAdjacency:
             tier="tier1",
         )
         model.update_file(
-            "f.ivy", [n1, n2], [("n1", SemanticEdgeType.READS, "n2")], "tier1"
+            "f.ivy", [n1, n2], [("n1", SemanticEdgeType.CALLS, "n2")], "tier1"
         )
 
         assert model.edge_count() == 1
@@ -294,11 +288,10 @@ class TestIncrementalAdjacency:
             tier="tier2",
         )
         model.update_file(
-            "f.ivy", [n1b, n3], [("n1", SemanticEdgeType.WRITES, "n3")], "tier2"
+            "f.ivy", [n1b, n3], [("n1", SemanticEdgeType.CALLS, "n3")], "tier2"
         )
 
-        assert len(model.get_outgoing("n1", SemanticEdgeType.READS)) == 0
-        assert len(model.get_outgoing("n1", SemanticEdgeType.WRITES)) == 1
+        assert model.get_outgoing("n1") == [(SemanticEdgeType.CALLS, "n3")]
 
     def test_cross_file_edges_preserved_on_single_file_update(self):
         model = SemanticModel()
@@ -320,9 +313,19 @@ class TestIncrementalAdjacency:
             line=1,
             tier="tier1",
         )
+        c = SymbolNode(
+            id="c",
+            name="c",
+            qualified_name="c",
+            kind="action",
+            file="c.ivy",
+            line=1,
+            tier="tier1",
+        )
         model.update_file("a.ivy", [a], [], "tier1")
         model.update_file("b.ivy", [b], [], "tier1")
-        model.add_edge("a", SemanticEdgeType.HAS_PARAM, "b")
+        model.update_file("c.ivy", [c], [], "tier1")
+        model.add_edge("a", SemanticEdgeType.CALLS, "b")
 
         a2 = SymbolNode(
             id="a",
@@ -333,10 +336,9 @@ class TestIncrementalAdjacency:
             line=1,
             tier="tier2",
         )
-        model.update_file("a.ivy", [a2], [("a", SemanticEdgeType.READS, "b")], "tier2")
+        model.update_file("a.ivy", [a2], [("a", SemanticEdgeType.CALLS, "c")], "tier2")
 
-        assert len(model.get_outgoing("a", SemanticEdgeType.HAS_PARAM)) == 0
-        assert len(model.get_outgoing("a", SemanticEdgeType.READS)) == 1
+        assert model.get_outgoing("a") == [(SemanticEdgeType.CALLS, "c")]
 
 
 class TestSemanticModelThreadSafety:
@@ -408,7 +410,7 @@ class TestSemanticModelThreadSafety:
                         )
                     ]
                     edges = [
-                        (f"n{file_suffix}_{i}", SemanticEdgeType.READS, f"ext_{i}")
+                        (f"n{file_suffix}_{i}", SemanticEdgeType.CALLS, f"ext_{i}")
                     ]
                     model.update_file(filepath, nodes, edges, "tier1")
             except Exception as e:
@@ -425,17 +427,6 @@ class TestSemanticModelThreadSafety:
         for j in range(4):
             nodes = model.get_nodes_in_file(f"file_{j}.ivy")
             assert len(nodes) == 1
-
-
-class TestSemanticModelDomainQueries:
-    """Tests for SemanticModel's domain query methods."""
-
-    def test_get_coverage_stats_empty(self):
-        model = SemanticModel()
-        stats = model.get_coverage_stats()
-        assert stats["total_requirements"] == 0
-        assert stats["covered"] == 0
-        assert stats["uncovered"] == 0
 
 
 class NodeWhoseFileReadBlocks:
@@ -639,7 +630,7 @@ class TestVersionCounter:
 
 
 class TestSemanticModelReferenceEdges:
-    """Test CALLS, USES, MONITORS, and CONTAINS edge wiring."""
+    """Test CALLS edge wiring."""
 
     def test_calls_edge_from_references(self):
         model = SemanticModel()
@@ -664,51 +655,3 @@ class TestSemanticModelReferenceEdges:
         model.add_edge("s1", SemanticEdgeType.CALLS, "s2")
         outgoing = model.get_outgoing("s1")
         assert (SemanticEdgeType.CALLS, "s2") in outgoing
-
-    def test_uses_edge_from_references(self):
-        model = SemanticModel()
-        s1 = SymbolNode(
-            id="s1",
-            name="net",
-            qualified_name="net",
-            kind="instance",
-            file="f",
-            line=1,
-        )
-        s2 = SymbolNode(
-            id="s2",
-            name="endpoint",
-            qualified_name="endpoint",
-            kind="module",
-            file="f",
-            line=5,
-        )
-        model.add_node(s1)
-        model.add_node(s2)
-        model.add_edge("s1", SemanticEdgeType.USES, "s2")
-        outgoing = model.get_outgoing("s1")
-        assert (SemanticEdgeType.USES, "s2") in outgoing
-
-    def test_contains_edge_from_qualified_names(self):
-        model = SemanticModel()
-        parent = SymbolNode(
-            id="p1",
-            name="frame",
-            qualified_name="frame",
-            kind="module",
-            file="f",
-            line=1,
-        )
-        child = SymbolNode(
-            id="c1",
-            name="ack",
-            qualified_name="frame.ack",
-            kind="action",
-            file="f",
-            line=5,
-        )
-        model.add_node(parent)
-        model.add_node(child)
-        model.add_edge("p1", SemanticEdgeType.CONTAINS, "c1")
-        outgoing = model.get_outgoing("p1")
-        assert (SemanticEdgeType.CONTAINS, "c1") in outgoing

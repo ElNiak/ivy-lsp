@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import logging
 import os
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -14,11 +13,16 @@ from lsprotocol import types as lsp
 from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel
 from ivy_lsp.core.ivy_run import RunResult
 from ivy_lsp.core.patterns import EXPORT_RE
-from ivy_lsp.infra.observability import LogCategory, LogEvent, StructuredLogAdapter
+from ivy_lsp.infra.observability import (
+    LogCategory,
+    LogEvent,
+    StructuredLogAdapter,
+    get_logger,
+)
 from ivy_lsp.infra.utils import uri_to_path
 from ivy_lsp.lsp.ui.status import IndexingState
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 slog = StructuredLogAdapter(logger, {})
 
 
@@ -42,6 +46,64 @@ def _refusal_unless_ready(server: Any, run: str) -> Optional[Dict[str, Any]]:
         "output": [],
         "duration": 0.0,
     }
+
+
+async def _follow_workspace_folders(server: Any, own: Optional[str] = None) -> bool:
+    """Bring the server to the disk if a workspace folder changed since the last look.
+
+    Run before a verify, a compile, a model display, a recompile of all tests or a
+    refresh of the open documents, as every MCP tool call does before its body, and
+    at a document event. The folders that Ivy runs in are linked anew, so that Ivy
+    finds a file added since. No later look finds a change again. So what it owes is
+    scheduled here (``follow_disk_refresh``), and nothing waits for it. The look is a
+    stat per folder, off the event loop; a failed one is logged, and the caller goes
+    on with the folders it has.
+
+    Args:
+        server: The language server.
+        own: The file that the caller indexes itself, by its absolute path.
+
+    Returns:
+        Whether the look found *own* added.
+    """
+    resolver = getattr(getattr(server, "indexer", None), "resolver", None)
+    refresh_if_moved = getattr(resolver, "refresh_if_moved", None)
+    if resolver is None or refresh_if_moved is None:
+        return False
+    from ivy_lsp.lsp.ui.monitoring import follow_disk_refresh
+
+    loop = asyncio.get_running_loop()
+
+    def look() -> bool:
+        # In one step: a caller that is cancelled meanwhile loses no file.
+        refresh = refresh_if_moved()
+        if refresh is None:
+            return False
+        follow_disk_refresh(server, refresh, own, loop)
+        return own in refresh.added
+
+    try:
+        return await asyncio.to_thread(look)
+    except Exception:
+        logger.warning("The look at the workspace's folders failed", exc_info=True)
+        return False
+
+
+def _last_walk(server: Any) -> Any:
+    """Return the record of the server's last walk of the workspace's files.
+
+    An Ivy run started now finds the files as that walk found them. A look at the
+    folders that finds one changed puts a new record in its place, so the same object
+    before and after a run says that no look found a change meanwhile.
+
+    Args:
+        server: The language server.
+
+    Returns:
+        The resolver's ``last_walk``; None before there is a resolver.
+    """
+    resolver = getattr(getattr(server, "indexer", None), "resolver", None)
+    return getattr(resolver, "last_walk", None)
 
 
 def _detect_isolate_at_position(
@@ -257,7 +319,7 @@ async def _work_done_progress(
     """
     if token is not None:
         # Skip progress if the client doesn't support work-done progress
-        client_supports = server._client_supports_work_done_progress
+        client_supports = server.client_supports_work_done_progress
         if not client_supports:
             token = None
         else:
@@ -467,50 +529,19 @@ def _track_error(srv: Any, op_id: Optional[str], exc: Exception) -> None:
 async def _refresh_open_diagnostics_async(srv: Any) -> None:
     """Re-publish diagnostics for all open documents in parallel.
 
-    Uses ``asyncio.gather`` to compute diagnostics for each open
-    document concurrently via the thread-pool executor.
+    The workspace's folders are looked at first, so that a list finds no file whose
+    going a later look would miss. Each document's list is made on a worker thread.
+    The semantic model is read, never brought up to date, so a list holds what the
+    model finds, as an event's list does.
     """
-    from ivy_lsp.lsp.diagnostics.compute import compute_diagnostics
-    from ivy_lsp.lsp.diagnostics.publisher import store_and_ask_for_pull
+    from ivy_lsp.lsp.diagnostics.publisher import make_list_again
 
+    await _follow_workspace_folders(srv)
     try:
-        items = list(srv.workspace.text_documents.items())
+        documents = list(srv.workspace.text_documents.values())
     except (AttributeError, TypeError):
         return
-
-    loop = asyncio.get_running_loop()
-
-    async def _process_one(uri: str, doc: Any) -> None:
-        if not uri.startswith("file://"):
-            return
-        filepath = uri_to_path(uri)
-        try:
-            source = doc.source or ""
-            version = doc.version
-            # The semantic model is read, never brought up to date, so the
-            # list holds what the model finds, as an event's list does.
-            diags = await loop.run_in_executor(
-                None,
-                compute_diagnostics,
-                srv.parser,
-                source,
-                filepath,
-                srv.indexer,
-                getattr(srv, "semantic_model", None),
-            )
-            # An edit made meanwhile has its own event: this older text's list
-            # must not replace what that event stored, nor reach the client.
-            if doc.version != version:
-                return
-            # The fast list is stored, and a deep list stored for this text
-            # stays: a pull is answered with both, this push sends the fast one.
-            store_and_ask_for_pull(srv, uri, source, fast=diags)
-            srv.text_document_publish_diagnostics(
-                lsp.PublishDiagnosticsParams(
-                    uri=uri, version=version, diagnostics=diags
-                )
-            )
-        except Exception:
-            logger.warning("Failed to refresh diagnostics for %s", uri, exc_info=True)
-
-    await asyncio.gather(*(_process_one(uri, doc) for uri, doc in items))
+    # The address is read from the document: the workspace's own key for it is
+    # unquoted, which names another file when the path holds a "#" or a "%".
+    files = [doc for doc in documents if doc.uri.startswith("file://")]
+    await asyncio.gather(*(make_list_again(srv, doc) for doc in files))

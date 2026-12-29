@@ -24,7 +24,7 @@ from unittest.mock import patch
 
 import pytest
 
-from ivy_lsp.infra.config import get_config
+from ivy_lsp.infra.config import get_config, reset_config
 from ivy_lsp.infra.observability.session import (
     CLAUDE_ABSENT,
     CLAUDE_CONFIRMED,
@@ -35,6 +35,7 @@ from ivy_lsp.mcp import client as sidecar_client
 from ivy_lsp.mcp import server as server_mod
 from ivy_lsp.mcp.client import ROUTE_OWN, ROUTE_SLOT
 from ivy_lsp.mcp.server import _next_poll_interval, _sidecar_monitor
+from tests.helpers.sidecar_health import serve_health
 
 pytestmark = pytest.mark.unit
 
@@ -79,11 +80,9 @@ def world(tmp_path, monkeypatch):
     sidecar_client.set_sidecar_route(None)
     the_world = _World(tmp_path)
 
-    async def _fetch_health(port):
-        return the_world.health.get(port)
-
-    monkeypatch.setattr(sidecar_client, "_runtime_dir", lambda: str(tmp_path))
-    monkeypatch.setattr(sidecar_client, "_fetch_health", _fetch_health)
+    monkeypatch.setenv("IVY_LSP_RUNTIME_DIR", str(tmp_path))
+    reset_config()
+    serve_health(monkeypatch, the_world.health.get)
     monkeypatch.setattr(server_mod.os, "getppid", lambda: _PARENT)
     monkeypatch.setattr(
         server_mod, "claude_process_state", lambda _pid: the_world.parent_state

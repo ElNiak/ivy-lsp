@@ -14,8 +14,8 @@ import logging
 import os
 import sys
 
+import ivy.ivy_parser  # noqa: F401
 import pytest
-from _silent_handlers import find_silent_broad_handlers
 
 from ivy_lsp.core.indexer.include_resolver import IncludeResolver
 from ivy_lsp.core.parsing import tiered_extractor
@@ -39,6 +39,7 @@ from ivy_lsp.core.semantic.summaries import (
     render_build_summary,
 )
 from ivy_lsp.mcp import model_builder as mb
+from tests.helpers.module_table import packages_dropped
 
 pytestmark = pytest.mark.unit
 
@@ -127,11 +128,6 @@ def test_classifier_from_a_tier_error_name_maps_builtin_types():
 def test_not_attempted_is_constructible_from_the_closed_set():
     rec = FileRecord("a.ivy", 0, "not_attempted", "resolver_unavailable")
     assert rec.cause in DEGRADATION_CAUSES
-
-
-def test_missing_module_pattern_moved_out_of_the_mcp_builder():
-    assert not hasattr(mb, "_MISSING_MODULE_RE")
-    assert summaries._MISSING_MODULE_RE.search("module x.ivy not found")
 
 
 # -- the renderer -------------------------------------------------------------
@@ -397,11 +393,11 @@ def test_graph_degraded_file_records_the_light_extraction_tier(
 def test_graph_degraded_file_on_the_regex_route_records_tier_3(
     tmp_path, monkeypatch, parser_on
 ):
-    from ivy_lsp.core.analysis import light_mode_extractor
-
-    monkeypatch.setattr(light_mode_extractor, "_LEXER_AVAILABLE", False)
     monkeypatch.setattr(IvyParserWrapper, "parse", _failed_parse)
-    graph, records = _build_graph(tmp_path, _write(tmp_path, ["a.ivy"]))
+    files = _write(tmp_path, ["a.ivy"])
+    # Ivy's lexer refuses a backquote, so the light extraction reads by regex.
+    (tmp_path / "a.ivy").write_text(_SOURCE + "`\n")
+    graph, records = _build_graph(tmp_path, files)
 
     assert {r.extraction_tier for r in graph.requirements.values()} == {"regex"}
     assert [(r.tier, r.cause) for r in records] == [(3, "parse_error")]
@@ -480,6 +476,20 @@ def _build_semantic(root, files, monkeypatch, results=None, **kw):
     )
 
 
+def _built_cause(tmp_path, monkeypatch, result) -> str | None:
+    """The cause a model build records for a file whose extraction gave *result*."""
+    root = _sem_root(tmp_path, ["a.ivy"])
+    resolver = IncludeResolver(workspace_root=root)
+    _, (record,) = _build_semantic(
+        root,
+        ["a.ivy"],
+        monkeypatch,
+        {"a.ivy": result},
+        include_resolver=resolver.resolve,
+    )
+    return record.cause
+
+
 def test_semantic_tier0_file_is_recorded(tmp_path, monkeypatch, caplog):
     root = _sem_root(tmp_path, ["a.ivy"])
     with caplog.at_level(logging.INFO, logger=smb.__name__):
@@ -525,8 +535,8 @@ def test_semantic_precomputed_degraded_file_says_cause_not_recorded(
 ):
     root = _sem_root(tmp_path, ["a.ivy", "b.ivy"])
     pre = {
-        os.path.join(root, "a.ivy"): PrecomputedFileData([], [], 2),
-        os.path.join(root, "b.ivy"): PrecomputedFileData([], [], 1),
+        os.path.join(root, "a.ivy"): PrecomputedFileData([], 2),
+        os.path.join(root, "b.ivy"): PrecomputedFileData([], 1),
     }
     _, records = _build_semantic(
         root, ["a.ivy", "b.ivy"], monkeypatch, precomputed_extractions=pre
@@ -643,10 +653,6 @@ class _BreakZ3(importlib.abc.MetaPathFinder):
         return None
 
 
-def _ivy_or_z3(name: str) -> bool:
-    return name in ("ivy", "z3") or name.startswith(("ivy.", "z3."))
-
-
 @contextlib.contextmanager
 def _z3_served_by(finder):
     """Serve ``z3`` through *finder*, then restore ``sys.modules`` as it was.
@@ -655,17 +661,12 @@ def _z3_served_by(finder):
     and mask the finder, so those leave ``sys.modules`` for the test; every
     module imported during it leaves afterwards.
     """
-    saved = dict(sys.modules)
-    for name in [n for n in sys.modules if _ivy_or_z3(n)]:
-        del sys.modules[name]
-    sys.meta_path.insert(0, finder)
-    try:
-        yield
-    finally:
-        sys.meta_path.remove(finder)
-        for name in [n for n in sys.modules if n not in saved]:
-            del sys.modules[name]
-        sys.modules.update(saved)
+    with packages_dropped("ivy", "z3"):
+        sys.meta_path.insert(0, finder)
+        try:
+            yield
+        finally:
+            sys.meta_path.remove(finder)
 
 
 @pytest.fixture
@@ -697,7 +698,9 @@ def test_without_z3_both_builders_record_every_file_parser_unavailable(
     assert [(r.file, r.cause, r.detail) for r in graph] == expected
 
 
-def test_without_z3_the_extractor_alone_reports_the_parser_unavailable(z3_blocked):
+def test_without_z3_the_extractor_alone_reports_the_parser_unavailable(
+    tmp_path, monkeypatch, z3_blocked
+):
     ext = TieredExtractor()
     first = ext.extract(_SOURCE, "a.ivy")
     second = ext.extract(_SOURCE, "b.ivy")
@@ -707,12 +710,7 @@ def test_without_z3_the_extractor_alone_reports_the_parser_unavailable(z3_blocke
     (err,) = [e for e in first.errors if e.tier == 1]
     assert err.error_type == "RuntimeError" and "Z3" in err.message
     assert not [e for e in second.errors if e.tier == 1]
-    assert (
-        smb._extraction_record(
-            "a.ivy", first, tier1_probe=False, has_resolver=True
-        ).cause
-        == "not_attempted"
-    )
+    assert _built_cause(tmp_path, monkeypatch, first) == "not_attempted"
 
 
 def _raise_chained(chain: str, inner: BaseException):
@@ -740,7 +738,9 @@ def test_extractor_treats_a_runtime_error_over_an_import_error_as_unavailable(
     assert not [e for e in second.errors if e.tier == 1]
 
 
-def test_extractor_runtime_error_over_another_error_stays_a_parse_error(monkeypatch):
+def test_extractor_runtime_error_over_another_error_stays_a_parse_error(
+    tmp_path, monkeypatch
+):
     def _wrapped(self, source, filepath):
         _raise_chained("cause", ValueError("bad token"))
 
@@ -752,12 +752,7 @@ def test_extractor_runtime_error_over_another_error_stays_a_parse_error(monkeypa
 
     assert not first.parser_unavailable and not second.parser_unavailable
     assert [e.error_type for e in second.errors if e.tier == 1] == ["RuntimeError"]
-    assert (
-        smb._extraction_record(
-            "a.ivy", first, tier1_probe=True, has_resolver=True
-        ).cause
-        == "parse_error"
-    )
+    assert _built_cause(tmp_path, monkeypatch, first) == "parse_error"
 
 
 @pytest.mark.parametrize(
@@ -790,7 +785,6 @@ def test_semantic_builder_probes_the_parser_before_building(
 def test_semantic_builder_parse_failure_after_the_import_stays_parse_error(
     tmp_path, monkeypatch
 ):
-    pytest.importorskip("ivy.ivy_parser")
     (tmp_path / "bad.ivy").write_text("#lang ivy1.7\n\naction broken(x:t) = {\n")
 
     resolver = IncludeResolver(workspace_root=str(tmp_path))
@@ -801,6 +795,104 @@ def test_semantic_builder_parse_failure_after_the_import_stays_parse_error(
     ((rec),) = records
     assert rec.cause == "parse_error"
     assert rec.detail.startswith("RuntimeError: Parse failed")
+
+
+# -- a tier forced by the setting ---------------------------------------------
+
+
+@pytest.fixture
+def forced_tier_setting(monkeypatch):
+    """Return a function that sets the ``force_tier`` setting for one test."""
+    from ivy_lsp.infra.config import reset_config
+
+    def set_tier(tier: int) -> None:
+        monkeypatch.setenv("IVY_LSP_FORCE_TIER", str(tier))
+        reset_config()
+
+    return set_tier
+
+
+@pytest.mark.parametrize("tier", [2, 3])
+def test_a_forced_tier_records_that_the_parser_was_not_tried(
+    tmp_path, monkeypatch, caplog, forced_tier_setting, tier
+):
+    root = _sem_root(tmp_path, ["a.ivy"])
+    resolver = IncludeResolver(workspace_root=root)
+    forced_tier_setting(tier)
+
+    with caplog.at_level(logging.INFO, logger=smb.__name__):
+        _, records = _build_semantic(
+            root, ["a.ivy"], monkeypatch, include_resolver=resolver.resolve
+        )
+
+    assert [(r.tier, r.cause, r.detail) for r in records] == [
+        (tier, "not_attempted", f"force_tier is {tier}; the parser was not tried")
+    ]
+    ((_, _, data),) = _summary_events(caplog, "model_build")
+    assert data["by_cause"] == {"not_attempted": 1}
+
+
+@pytest.mark.parametrize("tier,cause", [(0, None), (2, "not_attempted")])
+def test_an_index_builds_own_model_build_records_it_too(
+    tmp_path, caplog, forced_tier_setting, tier, cause
+):
+    """The index build hands the model build its rows, each with its tier alone."""
+    from ivy_lsp.core.workspace.detection import WorkspaceConfig
+    from ivy_lsp.lsp.index_builder import IndexBuilder
+
+    proto = tmp_path / "protocol-testing" / "demo"
+    proto.mkdir(parents=True)
+    _write(proto, ["a.ivy"])
+    config = WorkspaceConfig(workspace_root=str(tmp_path), detected_by="test")
+    forced_tier_setting(tier)
+
+    with caplog.at_level(logging.INFO, logger=smb.__name__):
+        summary = IndexBuilder(str(tmp_path), config).build_protocol(str(proto))
+
+    assert summary["status"] == "ok"
+    ((_, _, data),) = _summary_events(caplog, "model_build")
+    assert data["by_cause"] == ({} if cause is None else {cause: 1})
+
+
+def test_a_file_the_parser_refused_under_setting_1_stays_a_parse_error(
+    tmp_path, caplog, forced_tier_setting
+):
+    """Setting 1 starts at the parser: a row at a lower tier is a refused parse."""
+    from ivy_lsp.core.workspace.detection import WorkspaceConfig
+    from ivy_lsp.lsp.index_builder import IndexBuilder
+
+    proto = tmp_path / "protocol-testing" / "demo"
+    proto.mkdir(parents=True)
+    (proto / "a.ivy").write_text("#lang ivy1.7\n\ntype t\naction (\n")
+    config = WorkspaceConfig(workspace_root=str(tmp_path), detected_by="test")
+    forced_tier_setting(1)
+
+    with caplog.at_level(logging.INFO, logger=smb.__name__):
+        summary = IndexBuilder(str(tmp_path), config).build_protocol(str(proto))
+
+    assert summary["parse_tiers"] == {"lexer": 1}
+    ((_, _, data),) = _summary_events(caplog, "model_build")
+    assert data["by_cause"] == {"parse_error": 1}
+
+
+def test_a_forced_tier_leaves_a_missing_parser_named_as_the_cause(
+    tmp_path, monkeypatch, forced_tier_setting
+):
+    """A build without the parser skips it whatever the setting says."""
+    monkeypatch.setattr(
+        "ivy_lsp.core.parsing.tiered_extractor.tier1_available", lambda: False
+    )
+    root = _sem_root(tmp_path, ["a.ivy"])
+    resolver = IncludeResolver(workspace_root=root)
+    forced_tier_setting(2)
+
+    _, records = _build_semantic(
+        root, ["a.ivy"], monkeypatch, include_resolver=resolver.resolve
+    )
+
+    assert [(r.cause, r.detail) for r in records] == [
+        ("not_attempted", "parser_unavailable")
+    ]
 
 
 # -- a process whose Z3 install is broken -------------------------------------
@@ -848,7 +940,7 @@ def test_the_probe_is_false_and_warns_once_with_the_type(
 
 
 def test_with_a_broken_z3_the_extractor_alone_reports_the_parser_unavailable(
-    monkeypatch, z3_broken
+    tmp_path, monkeypatch, z3_broken
 ):
     calls = []
     probe = tiered_extractor.tier1_available
@@ -868,15 +960,12 @@ def test_with_a_broken_z3_the_extractor_alone_reports_the_parser_unavailable(
     # One probe, on the first failure; the second file does not retry tier 1.
     assert not [e for e in second.errors if e.tier == 1]
     assert len(calls) == 1
-    assert (
-        smb._extraction_record(
-            "a.ivy", first, tier1_probe=False, has_resolver=True
-        ).cause
-        == "not_attempted"
-    )
+    assert _built_cause(tmp_path, monkeypatch, first) == "not_attempted"
 
 
-def test_extractor_z3_exception_after_the_import_stays_a_parse_error(monkeypatch):
+def test_extractor_z3_exception_after_the_import_stays_a_parse_error(
+    tmp_path, monkeypatch
+):
     def _solver_error(self, source, filepath):
         raise Z3Exception("sort mismatch")
 
@@ -889,12 +978,7 @@ def test_extractor_z3_exception_after_the_import_stays_a_parse_error(monkeypatch
 
     assert not first.parser_unavailable and not second.parser_unavailable
     assert [e.error_type for e in second.errors if e.tier == 1] == ["Z3Exception"]
-    assert (
-        smb._extraction_record(
-            "a.ivy", first, tier1_probe=True, has_resolver=True
-        ).cause
-        == "parse_error"
-    )
+    assert _built_cause(tmp_path, monkeypatch, first) == "parse_error"
 
 
 def test_parser_lock_timeout_is_the_builtin_the_classifier_maps():
@@ -905,13 +989,9 @@ def test_parser_lock_timeout_is_the_builtin_the_classifier_maps():
     """
     from ivy_lsp.core.parsing import parser_session
 
-    lock = parser_session._ivy_state_lock
-    assert lock.acquire(timeout=5)
-    try:
+    with parser_session.ParserSession(timeout=5, holder="another"):
         with pytest.raises(TimeoutError) as info:
             parser_session.ParserSession(timeout=0.05).__enter__()
-    finally:
-        lock.release()
     assert type(info.value) is TimeoutError
     rec = classify_degradation("a.ivy", 2, exc=info.value)
     assert rec.cause == "lock_timeout"
@@ -921,42 +1001,15 @@ def test_parser_lock_timeout_is_the_builtin_the_classifier_maps():
     assert via_name.cause == "lock_timeout"
 
 
-def test_real_extractor_lock_timeout_is_classified_lock_timeout(tmp_path):
-    pytest.importorskip("ivy")
+def test_real_extractor_lock_timeout_is_classified_lock_timeout(tmp_path, monkeypatch):
     from ivy_lsp.core.parsing import parser_session
 
-    lock = parser_session._ivy_state_lock
-    assert lock.acquire(timeout=5)
-    try:
+    with parser_session.ParserSession(timeout=5, holder="another"):
         result = TieredExtractor(parser_timeout=0.05).extract(_SOURCE, "a.ivy")
-    finally:
-        lock.release()
     assert result.errors[0].error_type == "TimeoutError"
-    assert (
-        smb._extraction_record(
-            "a.ivy", result, tier1_probe=True, has_resolver=True
-        ).cause
-        == "lock_timeout"
-    )
+    assert _built_cause(tmp_path, monkeypatch, result) == "lock_timeout"
 
 
 def test_file_record_rejects_a_cause_outside_the_closed_set():
     with pytest.raises(ValueError, match="bogus"):
         FileRecord("a.ivy", 0, "bogus", "")
-
-
-# -- the standing rule ---------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    "rel",
-    [
-        "ivy_lsp/core/semantic/summaries.py",
-        "ivy_lsp/core/semantic/model_builder.py",
-        "ivy_lsp/core/parsing/tiered_extractor.py",
-        "ivy_lsp/mcp/model_builder.py",
-    ],
-)
-def test_no_silent_broad_handlers_in_touched_files(rel):
-    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    assert find_silent_broad_handlers(os.path.join(root, rel)) == []

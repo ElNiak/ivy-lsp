@@ -7,8 +7,9 @@ member carries no line at all, and the keyword scan then took the first same-nam
 declaration in the file, piling sibling objects' actions onto one line. Tier 1 now
 reads the line from the lexer's tokens: the nearest ``action``/``method`` token at or
 above the declaration's own line whose name ends in the action's leaf. Mixer rows
-and instance expansions keep their lines, and Tiers 2 and 3 already used the
-declaration line.
+keep their lines, an instance expansion's row sits on its ``instance`` line, where
+Ivy places it (engine-landing 416), and Tiers 2 and 3 already used the declaration
+line.
 """
 
 import re
@@ -157,7 +158,7 @@ class TestTier1DeclarationLine:
 
 
 class TestTier1UnchangedRows:
-    """Mixer rows and instance expansions keep the lines they had."""
+    """Mixer rows, and a declaration no keyword matches, keep the lines they had."""
 
     def test_a_mixer_row_stays_on_its_after_line(self):
         source = _source("action a(x:t)\nafter a {\n    y := x\n}")
@@ -170,15 +171,6 @@ class TestTier1UnchangedRows:
         ]
         assert mixers == [after_line]
         assert _lines_of(rows, "a", SymbolKind.Method)[0] == _action_line(source)
-
-    def test_an_instance_expansion_keeps_its_line_when_two_modules_declare_the_leaf(
-        self,
-    ):
-        source = _source(TWO_MODULES)
-        rows = _tier1(source)
-        # The keyword scan's line: the first ``action a`` in the file, m1's (line 4,
-        # 0-based). The nearest-above rule alone would move it to m2's (line 9).
-        assert _lines_of(rows, "o.a", SymbolKind.Method) == [4]
 
     def test_a_declaration_with_no_matching_token_keeps_its_line(self, monkeypatch):
         source = _source(
@@ -200,6 +192,26 @@ class TestTier1UnchangedRows:
         assert _lines_of(rows, "a", SymbolKind.Method) == [line_of_a + 1]
         # ``b`` has two statements, so Ivy already stamps its keyword line, 3.
         assert _lines_of(rows, "b", SymbolKind.Method) == [3]
+
+
+class TestTier1InstanceExpansionRows:
+    """An instance expansion's row sits on Ivy's ``instance`` line.
+
+    Ivy places a module copy's declaration on its ``instance`` line, and its row
+    sits there (engine-landing 416), never on a module's ``action`` line.
+    """
+
+    def test_a_copys_row_sits_on_its_instance_line_when_two_modules_declare_the_leaf(
+        self,
+    ):
+        source = _source(TWO_MODULES)
+        rows = _tier1(source)
+        # The ``instance o : m2`` line, where Ivy places the copy: neither module's
+        # ``action a`` line, the first in the file (m1's, which the keyword scan
+        # gave before 416) nor the nearest above (m2's).
+        assert _lines_of(rows, "o.a", SymbolKind.Method) == [
+            source.split("\n").index("instance o : m2")
+        ]
 
 
 class TestTiers2And3DeclarationLine:

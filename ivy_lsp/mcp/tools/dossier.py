@@ -35,11 +35,12 @@ from typing import Any
 
 import yaml
 
-from ivy_lsp.mcp.tools import error_response
+from ivy_lsp.mcp.tools import error_response, invalid_argument
 from ivy_lsp.mcp.tools import pointer_resolver as pr
 from ivy_lsp.mcp.tools import record_reader as rr
 from ivy_lsp.mcp.tools.plugin_snapshot import snapshot_identity
 from ivy_lsp.mcp.tools.preserved import preserve, write_once
+from ivy_lsp.mcp.tools.workflow_state import _write_destination, _write_fault
 
 #: The largest preserved output inlined in the dossier; a larger one is
 #: carried beside it, named by its digest.
@@ -66,11 +67,13 @@ class Dossier:
         text: The Markdown, header included.
         counts: Subjects, determinations, open tickets, gaps and blocks.
         carried: Every preserved output the dossier references, by digest.
+        warnings: Why the store's size is not in the text, when it is not.
     """
 
     text: str
     counts: dict[str, Any]
     carried: dict[str, bytes] = field(default_factory=dict)
+    warnings: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -81,6 +84,7 @@ class _Run:
     gaps: Counter = field(default_factory=Counter)
     sources: list[bytes | None] = field(default_factory=list)
     carried: dict[str, bytes] = field(default_factory=dict)
+    warnings: list[str] = field(default_factory=list)
 
     def block(self, caption: str, content: str, source: bytes | None) -> str:
         """A fenced block, its source kept for the byte-exact check."""
@@ -171,20 +175,34 @@ def handle_dossier(
         naming why nothing was written.
     """
     if not protocol:
-        return error_response(
+        return invalid_argument(
+            "ivy_workflow_state",
             "A dossier is written into one home: pass 'protocol' (a protocol name "
-            "or 'plugin'). A run that names no home writes nothing."
+            "or 'plugin'). A run that names no home writes nothing.",
         )
     try:
         record = rr.read_home(ctx, protocol)
     except rr.NoHome as exc:
-        return error_response(str(exc))
-    if effort_id is not None and effort_id not in record.efforts:
-        return error_response(f"no effort {effort_id!r} in home {protocol!r}.")
+        return exc.refusal
+    _, refusal = _write_destination(ctx, protocol)
+    if refusal is not None:
+        return refusal
+    fault = _write_fault(os.path.join(record.state_dir, EXPORT_DIR))
+    if fault is not None:
+        why, remedy = fault
+        return error_response(
+            f"{why}, so no dossier can be exported in the home of protocol "
+            f"'{protocol}'. {remedy} Nothing was written."
+        )
+    if effort_id is not None:
+        refusal = rr.effort_refusal(record, effort_id)
+        if refusal is not None:
+            return refusal
     rendered = render(ctx, record, effort_id=effort_id, subject_prefix=subject_prefix)
     content = rendered.text.encode("utf-8")
     digest = hashlib.sha256(content).hexdigest()
     warnings = [f"record left out, {line}" for line in record.unreadable]
+    warnings += rendered.warnings
 
     kept = preserve(ctx, protocol, "dossier", content)
     if isinstance(kept, str):
@@ -245,7 +263,8 @@ def render(
 
     sections = []
     table = [
-        "| Subject | Current answer | Decider | Contribution | Chain | b1 | b2 | b3 | b4 | b5 |",
+        "| Subject | Current answer | Decider | Contribution | Chain "
+        "| b1 | b2 | b3 | b4 | b5 |",
         "|---|---|---|---|---|---|---|---|---|---|",
     ]
     rendered_ids: list[str] = []
@@ -304,7 +323,12 @@ def render(
             "not_compared": not_compared,
         },
     }
-    return Dossier(text=header + "\n\n" + body, counts=counts, carried=run.carried)
+    return Dossier(
+        text=header + "\n\n" + body,
+        counts=counts,
+        carried=run.carried,
+        warnings=run.warnings,
+    )
 
 
 def _lineages(
@@ -364,7 +388,10 @@ def _header(
     else:
         scope = "the whole home"
     when = (now or datetime.now(timezone.utc)).isoformat()
-    check = f"Byte-exact check: {compared} block{'s' if compared != 1 else ''}, {exact} byte-exact"
+    check = (
+        f"Byte-exact check: {compared} block{'s' if compared != 1 else ''}, "
+        f"{exact} byte-exact"
+    )
     if differ:
         numbers = ", ".join(str(n) for n in differ)
         check += (
@@ -394,9 +421,13 @@ def _limitations(run: _Run, record: rr.HomeRecord, effort_id: str | None) -> str
     else:
         lines.append("Gaps: none")
     if record.unreadable:
-        lines.append(f"Records left out as unreadable: {len(record.unreadable)}")
+        left_out = rr.unreadable_folders(record)
+        files = len(record.unreadable) - len(left_out)
+        if files:
+            left_out.insert(0, str(files))
+        lines.append(f"Records left out as unreadable: {' · '.join(left_out)}")
     lines.append("Cannot see: " + " · ".join(rr.CANNOT_SEE))
-    lines.append(f"Store: {rr.store_size(record):,} bytes in this home")
+    lines.append(rr.store_line(record, run.warnings))
     if effort_id is not None:
         effort = record.efforts[effort_id]
         lines.append(f"Effort: {effort_id} — {str(effort.get('goal') or '').strip()}")
@@ -640,7 +671,10 @@ def _caption(run: _Run, kind: str, pointer: dict, citation: dict) -> str:
             return (
                 f"Source: question record {pointer.get('log')}/{pointer.get('row_id')}"
             )
-        return f"Source: {pointer.get('home')} Question history, row {pointer.get('row_id')}"
+        return (
+            f"Source: {pointer.get('home')} Question history, "
+            f"row {pointer.get('row_id')}"
+        )
     if kind == "determination":
         return f"Source: determination {pointer.get('home')}/{pointer.get('id')}"
     return f"Source: {kind} {pointer}"
@@ -841,7 +875,10 @@ def _ai_stamp_line(stamp: Any) -> str:
     plugin = f"{stamp.get('plugin_version')} @ {stamp.get('plugin_commit')}"
     if stamp.get("plugin_dirty"):
         plugin += " (dirty)"
-    return f"models {models} · Claude Code {stamp.get('claude_code_version')} · plugin {plugin}"
+    return (
+        f"models {models} · Claude Code {stamp.get('claude_code_version')} "
+        f"· plugin {plugin}"
+    )
 
 
 def _text_or_none(data: bytes) -> str | None:

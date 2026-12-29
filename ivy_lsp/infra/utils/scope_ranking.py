@@ -15,17 +15,17 @@ def get_layer_scope(resolver, filepath: str) -> Optional[Set[str]]:
     """
     if (
         not resolver
-        or not hasattr(resolver, "_file_to_layer")
-        or not resolver._file_to_layer
+        or not hasattr(resolver, "file_to_layer")
+        or not resolver.file_to_layer
     ):
         return None
 
     norm = os.path.normpath(os.path.abspath(filepath))
-    current_layer = resolver._file_to_layer.get(norm)
+    current_layer = resolver.file_to_layer.get(norm)
     if current_layer is None:
         return None
 
-    layer_by_id = getattr(resolver, "_layer_by_id", {})
+    layer_by_id = getattr(resolver, "layer_by_id", {})
     if not layer_by_id:
         return None
 
@@ -65,9 +65,9 @@ def related_layers(resolver, filepath: str) -> Optional[Set[str]]:
     upward = get_layer_scope(resolver, filepath)
     if upward is None:
         return None
-    own = resolver._file_to_layer.get(os.path.normpath(os.path.abspath(filepath)))
+    own = resolver.file_to_layer.get(os.path.normpath(os.path.abspath(filepath)))
     dependents: Dict[str, Set[str]] = {}
-    for lid, layer in resolver._layer_by_id.items():
+    for lid, layer in resolver.layer_by_id.items():
         for dep in getattr(layer, "depends_on", None) or ():
             dependents.setdefault(dep, set()).add(lid)
     related = set(upward)
@@ -147,7 +147,7 @@ class FileScope:
         resolver = self.resolver
         if self._related is None or resolver is None:
             return True
-        layer = resolver._file_to_layer.get(self.normalize(path))
+        layer = resolver.file_to_layer.get(self.normalize(path))
         return layer is None or layer in self._related
 
     def admits(self, path: str) -> bool:
@@ -178,8 +178,8 @@ def _row_path(r) -> str:
 
 def _current_layer(resolver, current_norm: str) -> Optional[str]:
     """Return the requesting file's layer, if layer staging is active."""
-    if resolver and hasattr(resolver, "_file_to_layer"):
-        layer: Optional[str] = resolver._file_to_layer.get(current_norm)
+    if resolver and hasattr(resolver, "file_to_layer"):
+        layer: Optional[str] = resolver.file_to_layer.get(current_norm)
         return layer
     return None
 
@@ -207,8 +207,8 @@ def _scope_score(
     if os.path.dirname(rpath) == current_dir:
         return 3
     # Layer-aware: same layer ranks higher than different layer
-    if current_layer and resolver and hasattr(resolver, "_file_to_layer"):
-        r_layer = resolver._file_to_layer.get(rpath)
+    if current_layer and resolver and hasattr(resolver, "file_to_layer"):
+        r_layer = resolver.file_to_layer.get(rpath)
         if r_layer == current_layer:
             return 4  # same layer, out of scope
         if r_layer is not None:
@@ -265,7 +265,7 @@ def _layer_partition(
     layer_visible = []
     layer_external = []
     for r in results:
-        r_layer = resolver._file_to_layer.get(path_of(r))
+        r_layer = resolver.file_to_layer.get(path_of(r))
         # Unmapped files (stdlib, etc.) and files in visible layers stay visible
         if r_layer is None or r_layer in visible_layers:
             layer_visible.append(r)

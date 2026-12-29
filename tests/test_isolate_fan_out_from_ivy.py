@@ -11,12 +11,17 @@ analysis writes none. An isolate Ivy's whole-file check skips (``trusted``, an
 When the probe gives no list, no check runs and the reply says so, as the
 per-action fan-out's probe outcomes do. When it lists no isolate to fan out
 over, the whole file runs, as before, and its run is cached.
+
+When Ivy is found missing before the probe, or by every isolate, the answer is
+the whole-file check's. Once an isolate has run, the results stay and the detail
+names what is missing.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import itertools
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -27,57 +32,58 @@ from ivy_lsp.core.adapters.null_adapter import (
     NullCompilerAdapter,
 )
 from ivy_lsp.core.indexer.include_resolver import IncludeResolver
+from ivy_lsp.core.ivy_run import IvyRunner, ServerInterpreter
 from ivy_lsp.core.semantic.analysis_pipeline import AnalysisPipeline
 from ivy_lsp.core.semantic.model import SemanticModel
+from ivy_lsp.infra.progress import progress
 from ivy_lsp.mcp import outcome as _outcome
 from ivy_lsp.mcp.context import ToolContext
 from ivy_lsp.mcp.tools import verification
 from ivy_lsp.mcp.tools import verification_cache as vc
 from ivy_lsp.mcp.tools import verify_journal
-from tests.helpers.null_parser import NullParserAdapter
-from tests.test_action_fan_out import _probe_status
-from tests.test_per_action_verify import (
-    _check_run,
-    _checkable,
-    _failed,
-    _FakeMcp,
-    _payload,
-    _probe,
-    _register,
-    _seed_probe,
-    _skipped,
+from tests.helpers.clocks import SubRunClock
+from tests.helpers.leaving_ivy import (
+    CHECK_REFUSAL,
+    leaving_ivy,
+    payload,
+    verify_losing_ivy_before_any_run,
+    verify_on,
+    whole_file_refusal,
 )
-from tests.test_public_action_probe import _child_env, requires_ivy  # noqa: F401
+from tests.helpers.mcp_helpers import CapturingMcp
+from tests.helpers.null_parser import NullParserAdapter
+from tests.helpers.verify_runs import (
+    check_run,
+    checkable_isolate,
+    crashed_isolate,
+    failed_isolate,
+    ok_probe,
+    probe_status,
+    skipped_isolate,
+)
+from tests.helpers.verify_tool import registered_verify, seed_probe
 
 pytestmark = pytest.mark.unit
 
-_PROBE_PATCH = "ivy_lsp.mcp.tools.verification_cache.probe_public_actions"
+_PROBE_PATCH = "ivy_lsp.core.ivy_run.IvyRunner.probe"
 _NO_CHECK_RAN = "verify_result not journalled: no check ran"
 _NONE_TO_CHECK = (
     "ivy_check would check no isolate of this file or its includes but the "
     "top-level scope"
 )
-_TRUSTED = _skipped("trusted", "it is a trusted isolate, which ivy_check never checks")
-_EXTRACT = _skipped("extract", "it is an extract, so nothing in it is verified")
-
-
-class _Clock:
-    """A monotonic clock the stubs advance by hand."""
-
-    def __init__(self) -> None:
-        self.t = 0.0
-
-    def monotonic(self) -> float:
-        return self.t
+_TRUSTED = skipped_isolate(
+    "trusted", "it is a trusted isolate, which ivy_check never checks"
+)
+_EXTRACT = skipped_isolate("extract", "it is an extract, so nothing in it is verified")
 
 
 def _by_isolate(clock=None, spend=0.0):
-    """A ``shared_ivy_check`` stub answering a passing run for any isolate."""
+    """An ``IvyRunner.check`` stub answering a passing run for any isolate."""
 
     async def _run(**kwargs):
         if clock is not None:
             clock.t += spend
-        return _check_run(kwargs.get("isolate") or "this")
+        return check_run(kwargs.get("isolate") or "this")
 
     return AsyncMock(side_effect=_run)
 
@@ -93,8 +99,8 @@ async def _fan_out(ivy_verify, stub, probe_stub=None, clock=None, **kwargs):
         else contextlib.nullcontext()
     )
     with (
-        patch.object(verification, "shared_ivy_check", stub),
-        patch.object(verification, "ivy_entry_importable", return_value=True),
+        patch.object(IvyRunner, "check", stub),
+        patch.object(ServerInterpreter, "importable", return_value=True),
         probe_patch,
     ):
         if clock is None:
@@ -104,7 +110,7 @@ async def _fan_out(ivy_verify, stub, probe_stub=None, clock=None, **kwargs):
                 result = await ivy_verify(
                     relative_path="entry.ivy", fan_out=True, **kwargs
                 )
-    return _payload(result)
+    return payload(result)
 
 
 def _run_isolates(stub):
@@ -180,16 +186,16 @@ object thing = {
 """
 
 
-@requires_ivy
-async def test_two_instances_of_one_module_fan_out_under_ivys_names(
-    tmp_path, _child_env
-):
+@pytest.mark.usefixtures("clean_child_env")
+async def test_two_instances_of_one_module_fan_out_under_ivys_names(tmp_path):
     """Ivy's names, never the bare ``iso`` every stored model row carries.
 
     The context's model holds the stored rows' shape, two rows named ``iso``,
     which the fan-out used to run as one ``isolate=iso`` that Ivy rejects.
     """
-    ivy_verify, _ = _register(tmp_path, isolates=("iso", "iso"), source=_TWO_INSTANCES)
+    ivy_verify, _ = registered_verify(
+        tmp_path, isolates=("iso", "iso"), source=_TWO_INSTANCES
+    )
     stub = _by_isolate()
 
     data = await _fan_out(ivy_verify, stub, timeout=120.0)
@@ -199,10 +205,10 @@ async def test_two_instances_of_one_module_fan_out_under_ivys_names(
     assert data["isolates"] == ["a.iso", "b.iso"]
 
 
-@requires_ivy
-async def test_a_trusted_isolate_and_an_extract_are_not_run(tmp_path, _child_env):
+@pytest.mark.usefixtures("clean_child_env")
+async def test_a_trusted_isolate_and_an_extract_are_not_run(tmp_path):
     """Ivy's whole-file check skips both, so the fan-out does too."""
-    ivy_verify, _ = _register(tmp_path, source=_TRUSTED_AND_EXTRACT)
+    ivy_verify, _ = registered_verify(tmp_path, source=_TRUSTED_AND_EXTRACT)
     stub = _by_isolate()
 
     data = await _fan_out(ivy_verify, stub, timeout=120.0)
@@ -211,13 +217,11 @@ async def test_a_trusted_isolate_and_an_extract_are_not_run(tmp_path, _child_env
     assert data["isolates"] == ["counter"]
 
 
-@requires_ivy
-async def test_an_isolate_expanded_in_a_file_without_its_include_is_run(
-    tmp_path, _child_env
-):
+@pytest.mark.usefixtures("clean_child_env")
+async def test_an_isolate_expanded_in_a_file_without_its_include_is_run(tmp_path):
     """No model row could hold it; Ivy's load of the entry names it."""
     (tmp_path / "stack.ivy").write_text(_STACK_WITHOUT_INCLUDES)
-    ivy_verify, _ = _register(tmp_path, source=_ENTRY_OF_A_STACK)
+    ivy_verify, _ = registered_verify(tmp_path, source=_ENTRY_OF_A_STACK)
     stub = _by_isolate()
 
     data = await _fan_out(ivy_verify, stub, timeout=120.0)
@@ -245,9 +249,9 @@ def _language_server(tmp_path):
     """ivy_verify registered over a Language Server's sidecar context."""
     (tmp_path / "entry.ivy").write_text("#lang ivy1.7\n")
     server = MagicMock()
-    server._indexer = SimpleNamespace(
+    server.indexer = SimpleNamespace(
         resolver=IncludeResolver(str(tmp_path)),
-        _workspace_root=str(tmp_path),
+        workspace_root=str(tmp_path),
         get_deep_index_progress=lambda: {
             "running": False,
             "total_test_files": 1,
@@ -258,8 +262,8 @@ def _language_server(tmp_path):
             "file_statuses": {},
         },
     )
-    server._semantic_model = _ModelWithNoIsolateRow()
-    server._workspace_context = None
+    server.semantic_model = _ModelWithNoIsolateRow()
+    server.workspace_context = None
     server.analysis_pipeline = AnalysisPipeline(
         model=SemanticModel(),
         parser_adapter=NullParserAdapter(),
@@ -267,7 +271,7 @@ def _language_server(tmp_path):
         compiler_adapter=NullCompilerAdapter(),
     )
     ctx = ToolContext.from_lsp_server(server)
-    mcp = _FakeMcp()
+    mcp = CapturingMcp()
     verification.register_verification_tools(mcp, ctx)
     return mcp.tools["ivy_verify"]
 
@@ -277,11 +281,11 @@ async def test_a_language_server_fans_out_over_the_probes_list(tmp_path):
     ivy_verify = _language_server(tmp_path)
     stub = _by_isolate()
     probe = AsyncMock(
-        return_value=_probe(
+        return_value=ok_probe(
             {
-                "a.iso": _checkable("a.mark"),
-                "b.iso": _checkable("b.mark"),
-                "this": _checkable("a.mark", "b.mark"),
+                "a.iso": checkable_isolate("a.mark"),
+                "b.iso": checkable_isolate("b.mark"),
+                "this": checkable_isolate("a.mark", "b.mark"),
             }
         )
     )
@@ -304,7 +308,7 @@ async def _no_list(tmp_path, probe, clock=None, timeout=None):
     The second call proves nothing was cached and that the in-flight slot was
     released: a leaked slot would hold it in the 60-second dedup poll.
     """
-    ivy_verify, _ = _register(tmp_path)
+    ivy_verify, _ = registered_verify(tmp_path)
     probe_stub = (
         probe if isinstance(probe, AsyncMock) else AsyncMock(return_value=probe)
     )
@@ -337,7 +341,7 @@ async def _no_list(tmp_path, probe, clock=None, timeout=None):
 async def test_a_probe_timeout_is_incomplete_timeout_with_no_check_run(tmp_path):
     data = await _no_list(
         tmp_path,
-        _probe_status("timeout", "the public-action probe did not finish: Timed out"),
+        probe_status("timeout", "the public-action probe did not finish: Timed out"),
     )
 
     out = data["outcome"]
@@ -362,7 +366,7 @@ async def test_a_file_ivy_cannot_load_fails_with_its_error_and_no_check_run(
             "message": "unknown symbol: nosuch",
         }
     ]
-    data = await _no_list(tmp_path, _probe_status("load_failed", message, diagnostics))
+    data = await _no_list(tmp_path, probe_status("load_failed", message, diagnostics))
 
     out = data["outcome"]
     assert (out["status"], out["reason"]) == (_outcome.FAIL, "diagnostic_error")
@@ -372,7 +376,7 @@ async def test_a_file_ivy_cannot_load_fails_with_its_error_and_no_check_run(
 
 async def test_an_unreadable_probe_is_an_internal_error_with_no_check_run(tmp_path):
     message = "the public-action probe printed no result line"
-    data = await _no_list(tmp_path, _probe_status("unparseable", message))
+    data = await _no_list(tmp_path, probe_status("unparseable", message))
 
     out = data["outcome"]
     assert (out["status"], out["reason"]) == (_outcome.ERROR, "internal_error")
@@ -385,16 +389,16 @@ async def test_a_probe_that_used_the_budget_runs_no_isolate(tmp_path):
     The probe itself was ``ok``, so it is cached: the next call reads it for
     nothing and runs the isolates, which shows the verdict was not kept.
     """
-    ivy_verify, _ = _register(tmp_path)
-    clock = _Clock()
+    ivy_verify, _ = registered_verify(tmp_path)
+    clock = SubRunClock()
 
     async def _probe_run(*_args, **_kwargs):
         clock.t += 100.0
-        return _probe(
+        return ok_probe(
             {
-                "a.iso": _checkable("a.mark"),
-                "b.iso": _checkable("b.mark"),
-                "this": _checkable("a.mark", "b.mark"),
+                "a.iso": checkable_isolate("a.mark"),
+                "b.iso": checkable_isolate("b.mark"),
+                "this": checkable_isolate("a.mark", "b.mark"),
             }
         )
 
@@ -446,16 +450,16 @@ async def test_a_file_whose_isolates_ivy_never_checks_runs_whole_and_is_cached(
 
     The whole-file run gets what the probe left of the caller's timeout.
     """
-    ivy_verify, _ = _register(tmp_path)
-    clock = _Clock()
+    ivy_verify, _ = registered_verify(tmp_path)
+    clock = SubRunClock()
 
     async def _probe_run(*_args, **_kwargs):
         clock.t += 10.0
-        return _probe(
+        return ok_probe(
             {
                 "helper": _TRUSTED,
                 "counter_impl": _EXTRACT,
-                "this": _checkable("helper.poke"),
+                "this": checkable_isolate("helper.poke"),
             }
         )
 
@@ -465,6 +469,10 @@ async def test_a_file_whose_isolates_ivy_never_checks_runs_whole_and_is_cached(
     first = await _fan_out(
         ivy_verify, stub, probe_stub, clock=clock, timeout=100.0, use_cache=True
     )
+    # The first run's record ages out (progress_retention), so the repeat
+    # reaches the verify cache, which this test pins, and is not answered
+    # from the record.
+    progress.clear()
     second = await _fan_out(
         ivy_verify, stub, probe_stub, clock=clock, timeout=100.0, use_cache=True
     )
@@ -484,15 +492,23 @@ async def test_a_file_whose_isolates_ivy_never_checks_runs_whole_and_is_cached(
 # ---------------------------------------------------------------------------
 
 
-async def test_an_isolate_ivy_could_not_create_is_run_like_any_other(tmp_path):
+@pytest.mark.parametrize(
+    "entry",
+    [
+        failed_isolate("error: Call out to c.poke may have visible effect"),
+        crashed_isolate("KeyError: 'x'"),
+    ],
+    ids=["failed", "crashed"],
+)
+async def test_an_isolate_ivy_could_not_create_is_run_like_any_other(tmp_path, entry):
     """``ivy_check isolate=b`` reports Ivy's own error for it, as a whole run would."""
-    ivy_verify, _ = _register(tmp_path)
+    ivy_verify, _ = registered_verify(tmp_path)
     probe = AsyncMock(
-        return_value=_probe(
+        return_value=ok_probe(
             {
-                "a": _checkable("a.go"),
-                "b": _failed("error: Call out to c.poke may have visible effect"),
-                "this": _checkable("a.go"),
+                "a": checkable_isolate("a.go"),
+                "b": entry,
+                "this": checkable_isolate("a.go"),
             }
         )
     )
@@ -506,9 +522,11 @@ async def test_an_isolate_ivy_could_not_create_is_run_like_any_other(tmp_path):
 
 async def test_a_fresh_cached_probe_runs_no_probe_and_costs_nothing(tmp_path):
     cache = vc.create_probe_cache()
-    ivy_verify, abs_path = _register(tmp_path, probe_cache=cache)
-    await _seed_probe(
-        cache, abs_path, _probe({"a": _checkable("a.go"), "this": _checkable("a.go")})
+    ivy_verify, abs_path = registered_verify(tmp_path, probe_cache=cache)
+    await seed_probe(
+        cache,
+        abs_path,
+        ok_probe({"a": checkable_isolate("a.go"), "this": checkable_isolate("a.go")}),
     )
     stub = _by_isolate()
 
@@ -522,9 +540,11 @@ async def test_a_fresh_cached_probe_runs_no_probe_and_costs_nothing(tmp_path):
 
 async def test_the_isolate_fan_outs_probe_serves_a_later_action_fan_out(tmp_path):
     """One probe per file, whichever fan-out asked first."""
-    ivy_verify, _ = _register(tmp_path)
+    ivy_verify, _ = registered_verify(tmp_path)
     probe = AsyncMock(
-        return_value=_probe({"a": _checkable("a.go"), "this": _checkable("a.go")})
+        return_value=ok_probe(
+            {"a": checkable_isolate("a.go"), "this": checkable_isolate("a.go")}
+        )
     )
     stub = _by_isolate()
 
@@ -540,16 +560,16 @@ async def test_this_is_never_a_subject_and_the_reply_carries_the_probes_time(
     tmp_path,
 ):
     """The isolates run in the probe's sorted order, under what it left."""
-    ivy_verify, _ = _register(tmp_path)
-    clock = _Clock()
+    ivy_verify, _ = registered_verify(tmp_path)
+    clock = SubRunClock()
 
     async def _probe_run(*_args, **_kwargs):
         clock.t += 20.0
-        return _probe(
+        return ok_probe(
             {
-                "b": _checkable("b.go"),
-                "a": _checkable("a.go"),
-                "this": _checkable("a.go", "b.go"),
+                "b": checkable_isolate("b.go"),
+                "a": checkable_isolate("a.go"),
+                "this": checkable_isolate("a.go", "b.go"),
             }
         )
 
@@ -564,3 +584,116 @@ async def test_this_is_never_a_subject_and_the_reply_carries_the_probes_time(
     assert "this" in data["outcome"]["evidence"]["unevaluated"]
     assert data["probe_seconds"] == 20.0
     assert data["isolate_budgets"]["a"] == pytest.approx(40.0)
+
+
+# ---------------------------------------------------------------------------
+# Ivy going missing during the call
+# ---------------------------------------------------------------------------
+
+_TWO_ISOLATES = {
+    "a": checkable_isolate("a.go"),
+    "b": checkable_isolate("b.go"),
+    "this": checkable_isolate("a.go", "b.go"),
+}
+
+
+async def test_ivy_gone_before_the_probe_answers_as_the_whole_file_check(tmp_path):
+    """Every Ivy module is gone; a later call runs at once, Ivy back."""
+    interpreter = leaving_ivy(_TWO_ISOLATES)
+    ivy_verify = verify_on(interpreter, tmp_path / "parts")
+
+    data = await verify_losing_ivy_before_any_run(ivy_verify, interpreter, fan_out=True)
+
+    assert interpreter.calls == [], "the probe started without Ivy"
+    assert (data["outcome"]["status"], data["outcome"]["reason"]) == (
+        _outcome.ERROR,
+        "environment_missing",
+    )
+    assert data["message"] == CHECK_REFUSAL
+    assert data == await whole_file_refusal(tmp_path / "whole")
+
+    interpreter.missing.clear()
+    again = payload(
+        await asyncio.wait_for(ivy_verify(relative_path="entry.ivy", fan_out=True), 5)
+    )
+    assert again["outcome"]["status"] == _outcome.PASS
+
+
+async def test_ivy_gone_before_every_isolate_answers_as_the_whole_file_check(
+    tmp_path,
+):
+    """Nothing is stored, dated or journalled; a later call runs, Ivy back."""
+    interpreter = leaving_ivy(_TWO_ISOLATES, after=1)
+    ivy_verify = verify_on(interpreter, tmp_path / "parts")
+    call = {"relative_path": "entry.ivy", "fan_out": True, "use_cache": True}
+
+    with (
+        patch.object(
+            verify_journal, "journal_verify_result", return_value=[]
+        ) as journal,
+        patch.object(verification, "_record_fingerprint") as dated,
+    ):
+        data = payload(await ivy_verify(**call))
+
+    assert [run.name for run in interpreter.calls] == ["public_action_probe"]
+    assert data == await whole_file_refusal(tmp_path / "whole")
+    assert (journal.call_count, dated.call_count) == (0, 0)
+
+    interpreter.missing.clear()
+    again = payload(await asyncio.wait_for(ivy_verify(**call), 5))
+    assert not again.get("cached")
+    assert again["outcome"]["status"] == _outcome.PASS
+
+
+async def test_ivy_gone_before_the_whole_file_a_fan_out_falls_back_to(tmp_path):
+    """The probe lists no isolate to fan out over, and Ivy leaves after it."""
+    interpreter = leaving_ivy({"this": checkable_isolate("a.go")}, after=1)
+    ivy_verify = verify_on(interpreter, tmp_path / "parts")
+
+    data = payload(await ivy_verify(relative_path="entry.ivy", fan_out=True))
+
+    assert [run.name for run in interpreter.calls] == ["public_action_probe"]
+    assert data == await whole_file_refusal(tmp_path / "whole")
+
+
+async def test_ivy_gone_for_every_isolate_the_budget_reached(tmp_path):
+    """An isolate the budget skips started no run, so it changes no answer."""
+    replies = {}
+    for name, after in (("staying", None), ("leaving", 1)):
+        ivy_verify = verify_on(leaving_ivy(_TWO_ISOLATES, after=after), tmp_path / name)
+        # Each reading is a second after the last: the probe spends one, and
+        # the budget is out when the second isolate's turn comes.
+        seconds = SimpleNamespace(monotonic=itertools.count().__next__)
+        with patch.object(verification, "time", seconds):
+            replies[name] = payload(
+                await ivy_verify(relative_path="entry.ivy", fan_out=True, timeout=3)
+            )
+
+    assert replies["staying"]["isolates_skipped"] == ["b"]
+    assert replies["leaving"] == await whole_file_refusal(tmp_path / "whole")
+
+
+async def test_ivy_gone_after_an_isolate_keeps_its_result_and_says_so(tmp_path):
+    ivy_verify = verify_on(leaving_ivy(_TWO_ISOLATES, after=2), tmp_path / "parts")
+
+    data = payload(await ivy_verify(relative_path="entry.ivy", fan_out=True))
+
+    out = data["outcome"]
+    assert (out["status"], out["reason"]) == (_outcome.INCOMPLETE, "aborted")
+    assert out["detail"] == f"b: aborted; {CHECK_REFUSAL}"
+    assert out["evidence"]["subjects"] == ["a"]
+    assert out["evidence"]["unevaluated"] == ["b", "this"]
+    assert data["check_results"]["passed"] == 1
+    assert [row["status"] for row in data["runs"]] == ["PASS", "INCOMPLETE"]
+
+
+async def test_a_refuted_isolate_still_wins_once_ivy_is_gone(tmp_path):
+    ivy_verify = verify_on(
+        leaving_ivy(_TWO_ISOLATES, after=2, failing={"a"}), tmp_path / "parts"
+    )
+
+    data = payload(await ivy_verify(relative_path="entry.ivy", fan_out=True))
+
+    out = data["outcome"]
+    assert (out["status"], out["reason"]) == (_outcome.FAIL, "check_failed")
+    assert out["detail"].endswith(CHECK_REFUSAL)

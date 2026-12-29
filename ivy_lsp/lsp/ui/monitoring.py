@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-import logging
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -15,8 +15,13 @@ from ivy_lsp import __version__
 from ivy_lsp.core.indexer.include_resolver import DiskRefresh
 from ivy_lsp.core.ivy_run import readiness
 from ivy_lsp.core.protocols import IvyServerProtocol
+from ivy_lsp.infra.observability import get_logger
+from ivy_lsp.lsp.client_address import client_path
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
+
+#: Held while the finding of a look at the folders is handed on: one at a time.
+_hand_on_lock = threading.Lock()
 
 # The status's name for each Ivy run, as the VS Code extension reads it.
 _STATUS_TOOLS = {"check": "ivyCheck", "compile": "ivyc", "show": "ivyShow"}
@@ -190,7 +195,8 @@ def _forget_removed_files(server: IvyServerProtocol, removed: List[str]) -> List
         if graph is not None:
             graph.drop_compile_found(path)
         if diagnostics is not None:
-            diagnostics.invalidate(Path(path).as_uri())
+            for uri in _addresses(server, path):
+                diagnostics.invalidate(uri)
     if server.analysis_pipeline is not None:
         server.analysis_pipeline.invalidate_files(set(removed))
     return includers
@@ -204,13 +210,18 @@ def follow_disk_refresh(
 ) -> None:
     """Bring the server's view to a refresh of its workspace files from disk.
 
-    The one follow-up of the look at the workspace's folders, at a tool call
-    or a document event, and of ``ivy_index``'s refresh. Each removed file is
-    forgotten as a Re-index forgets it and cleared in the editor. The files
-    that included one, and each added file but *own*, are re-indexed on the
+    The one follow-up of the look at the workspace's folders, at a tool call, a
+    verify, a compile, a refresh of the open documents or a document event, and
+    of ``ivy_index``'s refresh. Each removed file is forgotten as a Re-index
+    forgets it and cleared in the editor. One that is there again is not: it is an
+    arrival of a later look, which can have been handed on before this one. The files
+    that included a removed one, and each added file but *own*, are re-indexed on the
     server's event loop by the entry the diagnostics publisher registers
-    (``reindex_after_disk_refresh``): an added file gets the Live re-index an
-    open gives it, without being opened. Nothing here waits for that.
+    (``reindex_after_disk_refresh``): an added file gets the Live re-index an open
+    gives it, without being opened. Nothing here waits for that.
+
+    A caller hands on a refresh that found no file added or removed too: a file that
+    went and returned between two looks can have left an open document a wrong list.
 
     Args:
         server: The language server.
@@ -220,17 +231,21 @@ def follow_disk_refresh(
         loop: The server's event loop; ``server.event_loop`` when not given.
     """
     loop = loop if loop is not None else getattr(server, "event_loop", None)
-    removed = sorted(refresh.removed)
-    includers = _forget_removed_files(server, removed)
-    if removed:
-        if loop is None or _running_loop() is loop:
-            _publish_empty(server, removed)
-        else:
-            loop.call_soon_threadsafe(_publish_empty, server, removed)
-    added = sorted(path for path in refresh.added if path != own)
-    entry = getattr(server, "reindex_after_disk_refresh", None)
-    if entry is not None and (added or includers):
-        entry(added, removed, includers, loop)
+    with _hand_on_lock:
+        gone = refresh.removed
+        if gone and server.indexer is not None:
+            gone = gone.difference(server.indexer.resolver.find_all_ivy_files())
+        removed = sorted(gone)
+        includers = _forget_removed_files(server, removed)
+        if removed:
+            if loop is None or _running_loop() is loop:
+                _publish_empty(server, removed)
+            else:
+                loop.call_soon_threadsafe(_publish_empty, server, removed)
+        added = sorted(path for path in refresh.added if path != own)
+        entry = getattr(server, "reindex_after_disk_refresh", None)
+        if entry is not None:
+            entry(added, removed, includers, loop)
 
 
 def _running_loop() -> Optional[asyncio.AbstractEventLoop]:
@@ -241,10 +256,15 @@ def _running_loop() -> Optional[asyncio.AbstractEventLoop]:
         return None
 
 
+def _addresses(server: Any, path: str) -> List[str]:
+    """The URIs a file's diagnostics may stand at: its real one and the client's."""
+    spelled = client_path(server, path)
+    return [Path(each).as_uri() for each in dict.fromkeys((path, spelled))]
+
+
 def _publish_empty(server: Any, paths: List[str]) -> None:
     """Publish an empty diagnostics list for each file, as a closed document gets."""
-    for path in paths:
-        uri = Path(path).as_uri()
+    for uri in [uri for path in paths for uri in _addresses(server, path)]:
         try:
             server.text_document_publish_diagnostics(
                 lsp.PublishDiagnosticsParams(uri=uri, diagnostics=[])
@@ -614,7 +634,7 @@ def handle_compilation_progress(server: IvyServerProtocol) -> Dict[str, Any]:
 def handle_analysis_pipeline_detail(
     server: IvyServerProtocol, params: dict | None = None
 ) -> Dict[str, Any]:
-    """Combined analysis pipeline detail: tiers, T3 per-file, compilation, bulk, semantic."""
+    """The analysis pipeline: tiers, T3 per file, compilation, bulk, semantic."""
     has_pipeline = server.analysis_pipeline is not None
 
     # Tier counts
@@ -750,6 +770,24 @@ def handle_batch_status(server: IvyServerProtocol) -> Dict[str, Any]:
 # --- LSP wiring ---
 
 
+async def _read_again(
+    server: Any, handle: Callable[..., Dict[str, Any]]
+) -> Dict[str, Any]:
+    """Re-index by *handle*, then publish the open documents again.
+
+    Their lists may hold errors of included files that the disk has no more.
+    """
+    from ivy_lsp.lsp.commands_helpers import _refresh_open_diagnostics_async
+
+    loop = asyncio.get_running_loop()
+    result = await loop.run_in_executor(
+        None, handle, server, _clear_in_editor(server, loop)
+    )
+    if result["success"]:
+        await _refresh_open_diagnostics_async(server)
+    return result
+
+
 def register(server: Any) -> None:
     """Register monitoring request handlers on the server."""
 
@@ -767,17 +805,11 @@ def register(server: Any) -> None:
 
     @server.feature("ivy/reindex")
     async def on_reindex(params: Any = None) -> Dict[str, Any]:
-        loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(
-            None, handle_reindex, server, _clear_in_editor(server, loop)
-        )
+        return await _read_again(server, handle_reindex)
 
     @server.feature("ivy/clearCache")
     async def on_clear_cache(params: Any = None) -> Dict[str, Any]:
-        loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(
-            None, handle_clear_cache, server, _clear_in_editor(server, loop)
-        )
+        return await _read_again(server, handle_clear_cache)
 
     @server.feature("ivy/featureStatus")
     async def on_feature_status(params: Any = None) -> Dict[str, Any]:

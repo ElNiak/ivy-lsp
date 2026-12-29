@@ -16,9 +16,14 @@ import json
 import logging
 import os
 import threading
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
+from urllib.parse import unquote
 
+# Without the Ivy parser no open takes the parser lock, so a zero count of its uses
+# proves nothing.
+import ivy.ivy_parser  # noqa: F401
 import pytest
 from lsprotocol import types as lsp
 
@@ -27,13 +32,12 @@ from ivy_lsp.core.adapters.null_adapter import (
     NullCompilerAdapter,
 )
 from ivy_lsp.core.adapters.protocols import CompileResult
-from ivy_lsp.core.indexer.include_resolver import IncludeResolver
+from ivy_lsp.core.indexer.include_resolver import DiskRefresh, IncludeResolver
 from ivy_lsp.core.indexer.scope_manager import OpenCheck, ReindexPass
 from ivy_lsp.core.indexer.workspace_indexer import WorkspaceIndexer
 from ivy_lsp.core.ivy_run import IvyRunner, ProcessRun, RunWorkspace
 from ivy_lsp.core.parsing import parser_session
 from ivy_lsp.core.parsing.parser_session import IvyParserWrapper
-from ivy_lsp.core.parsing.tiered_extractor import tier1_available
 from ivy_lsp.core.semantic.analysis_pipeline import AnalysisPipeline
 from ivy_lsp.core.semantic.model import SemanticModel
 from ivy_lsp.core.workspace.unsaved_overlay import UnsavedOverlay
@@ -48,13 +52,14 @@ from ivy_lsp.lsp.diagnostics import publisher as pub_module
 from ivy_lsp.mcp.context import ToolContext
 from tests.helpers import save_targets
 from tests.helpers.mcp_helpers import extract_text
-from tests.helpers.scripted_interpreter import ScriptedInterpreter
-from tests.test_index_build_lock import _CountingLock
-from tests.test_pull_diagnostics import (
-    _make_diag,
-    _make_server_mock,
-    _register_handlers,
+from tests.helpers.parser_sessions import count_parser_sessions
+from tests.helpers.pull_diagnostics import (
+    diagnostics_handlers,
+    diagnostics_server,
+    make_diagnostic,
 )
+from tests.helpers.scripted_interpreter import ScriptedInterpreter
+from tests.helpers.spoiled_files import EACH_WAY_TO_SPOIL_A_FILE
 
 URI = "file:///ws/saved.ivy"
 PATH = "/ws/saved.ivy"
@@ -165,10 +170,18 @@ def _make_indexer(includers: tuple[str, ...] = ()) -> tuple[MagicMock, _IndexerS
 
 def _server_with(indexer: MagicMock):
     """Return a server mock holding *indexer*, with its handlers registered."""
-    server = _make_server_mock()
+    server = diagnostics_server()
     server.indexer = indexer
-    handlers, _ = _register_handlers(server)
+    handlers, _ = diagnostics_handlers(server)
     return server, handlers
+
+
+def _open_as(doc, *uris: str) -> dict:
+    """An open document at each of *uris*, with the text and version of *doc*."""
+    return {
+        uri: SimpleNamespace(uri=uri, source=doc.source, version=doc.version)
+        for uri in uris
+    }
 
 
 class _GatedInterpreter(ScriptedInterpreter):
@@ -223,9 +236,12 @@ def _records(caplog, phase: str) -> list[tuple[str, dict]]:
 
 
 async def _background_work() -> None:
-    """Wait for every task the events started, whatever became of it."""
-    background = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
-    await asyncio.gather(*background, return_exceptions=True)
+    """Wait for every task the events started, whatever became of it.
+
+    A task one of these started is waited for too.
+    """
+    while background := asyncio.all_tasks() - {asyncio.current_task()}:
+        await asyncio.gather(*background, return_exceptions=True)
 
 
 def _tags(model: SemanticModel, path: str) -> list[str]:
@@ -460,17 +476,38 @@ class TestReindexRetriesAfterALockTimeout:
 
     @pytest.mark.asyncio
     async def test_a_newer_save_supersedes_the_pending_retry(self, monkeypatch):
-        monkeypatch.setattr(pub_module, "_REINDEX_RETRY_DELAYS_S", (0.2,))
+        # Longer than the test runs: only a cancel ends the retry's wait.
+        monkeypatch.setattr(pub_module, "_REINDEX_RETRY_DELAYS_S", (30.0,))
         indexer, script = _make_indexer()
         script.effects("own", TimeoutError("busy"), None)
         _server, handlers = _server_with(indexer)
 
         await _save(handlers)
         await _save(handlers)
-        await asyncio.sleep(0.4)
+        await _background_work()
 
         assert script.steps("own") == [1, 2]
         assert script.steps("whole") == [], "the pending retry ran after a newer save"
+
+    @pytest.mark.asyncio
+    async def test_a_close_leaves_the_retry_of_a_reindex(self, monkeypatch, caplog):
+        """The retry brings the file's index rows, which a close does not end."""
+        monkeypatch.setattr(pub_module, "_REINDEX_RETRY_DELAYS_S", (0.0, 0.0))
+        indexer, script = _make_indexer()
+        script.effects("own", TimeoutError("busy"))
+        script.effects("whole", TimeoutError("busy"), None)
+        entered, release = script.gate("whole")
+        _server, handlers = _server_with(indexer)
+
+        await _save(handlers)
+        assert await asyncio.to_thread(entered.wait, 5)
+        _event(handlers, lsp.TEXT_DOCUMENT_DID_CLOSE)
+        release.set()
+        with caplog.at_level(logging.INFO):
+            await _background_work()
+
+        assert script.steps("whole") == [1, 1]
+        assert "landed on retry 2/2" in caplog.text
 
     @pytest.mark.asyncio
     async def test_a_failure_that_is_not_a_lock_timeout_is_not_retried(
@@ -511,7 +548,7 @@ class TestABackgroundPassRepublishes:
     @staticmethod
     def _open_documents(server, *uris: str) -> None:
         doc = server.workspace.get_text_document.return_value
-        server.workspace.text_documents = {uri: doc for uri in uris}
+        server.workspace.text_documents = _open_as(doc, *uris)
 
     @staticmethod
     def _published_uris(server) -> list[str]:
@@ -522,7 +559,7 @@ class TestABackgroundPassRepublishes:
     async def test_a_retry_that_lands_republishes(self, monkeypatch):
         monkeypatch.setattr(pub_module, "_REINDEX_RETRY_DELAYS_S", (0.0,))
         monkeypatch.setattr(
-            pub_module, "compute_diagnostics", lambda *a, **k: [_make_diag("late")]
+            pub_module, "compute_diagnostics", lambda *a, **k: [make_diagnostic("late")]
         )
         indexer, script = _make_indexer()
         script.effects("own", TimeoutError("busy"))
@@ -697,7 +734,7 @@ class TestAnUnchangedOpenCostsNoParse:
 
         def compute(parser, _source, _filepath, _indexer, _model, parse_result):
             seen.update(parser=parser, parse_result=parse_result)
-            return [_make_diag("from the cached parse")]
+            return [make_diagnostic("from the cached parse")]
 
         monkeypatch.setattr(pub_module, "compute_diagnostics", compute)
         indexer, script = _make_indexer(includers=("/ws/includer.ivy",))
@@ -832,20 +869,12 @@ class TestAnUnchangedOpenCostsNoParse:
         server.analysis_pipeline.is_file_analyzed.assert_called_with(PATH)
 
 
-_needs_the_ivy_parser = pytest.mark.skipif(
-    not tier1_available(),
-    reason="without the Ivy parser no open takes the parser lock, so a zero count "
-    "proves nothing",
-)
-
-
-@_needs_the_ivy_parser
 class TestAnUnchangedOpenTakesNoParserLock:
-    """With the real parser and a real index: how often an open takes the parser lock."""
+    """How often an open takes the parser lock, with a real parser and index."""
 
     @pytest.fixture
     def opened(self, tmp_path, monkeypatch):
-        """A server over two real files, ``top`` including ``base``, with the lock counted."""
+        """A server over ``top``, which includes ``base``, with the lock counted."""
         root = os.path.realpath(tmp_path)
         base = os.path.join(root, "base.ivy")
         top = os.path.join(root, "top.ivy")
@@ -856,17 +885,15 @@ class TestAnUnchangedOpenTakesNoParserLock:
         parser = IvyParserWrapper()
         indexer = WorkspaceIndexer(root, parser, IncludeResolver(root))
         indexer._fast_index_all_files()
-        server = _make_server_mock()
+        server = diagnostics_server()
         server.parser = parser
         server.indexer = indexer
-        handlers, _ = _register_handlers(server)
-        lock = _CountingLock(parser_session._ivy_state_lock)
-        monkeypatch.setattr(parser_session, "_ivy_state_lock", lock)
+        handlers, _ = diagnostics_handlers(server)
         return SimpleNamespace(
             server=server,
             handlers=handlers,
             indexer=indexer,
-            lock=lock,
+            sessions=count_parser_sessions(monkeypatch),
             base=base,
             top=top,
         )
@@ -882,11 +909,11 @@ class TestAnUnchangedOpenTakesNoParserLock:
             with open(path) as f:
                 text = f.read()
         opened.server.workspace.get_text_document.return_value.source = text
-        before = len(opened.lock.acquires)
+        before = len(opened.sessions)
         await _open(opened.handlers, "file://" + path)
         background = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
         await asyncio.gather(*background)
-        return len(opened.lock.acquires) - before
+        return len(opened.sessions) - before
 
     @pytest.mark.asyncio
     async def test_the_first_open_takes_the_parser_lock(self, opened):
@@ -960,7 +987,7 @@ class TestDeepDiagnosticsAndARepublishCompose:
         """
 
         def compute(_parser, _source, _filepath, _indexer, _model, parse_result):
-            return [_make_diag("fresh" if parse_result is not None else "first")]
+            return [make_diagnostic("fresh" if parse_result is not None else "first")]
 
         monkeypatch.setattr(pub_module, "compute_diagnostics", compute)
         monkeypatch.setattr(
@@ -977,7 +1004,7 @@ class TestDeepDiagnosticsAndARepublishCompose:
         _give_runner(server, interpreter)
         doc = server.workspace.get_text_document.return_value
         doc.source = "#lang ivy1.7\nexport action send\n"
-        server.workspace.text_documents = {URI: doc}
+        server.workspace.text_documents = _open_as(doc, URI)
         return server, handlers, interpreter.may_finish, gate
 
     @staticmethod
@@ -1137,7 +1164,6 @@ class TestASaveCancelsThePendingChangeJob:
         assert _records(caplog, "superseded") == []
 
 
-@_needs_the_ivy_parser
 class TestAnEventParsesItsOwnTextOnce:
     """With the real parser, index and pipeline: how often an event parses its file."""
 
@@ -1153,10 +1179,10 @@ class TestAnEventParsesItsOwnTextOnce:
         parser = IvyParserWrapper()
         indexer = WorkspaceIndexer(root, parser, IncludeResolver(root))
         indexer._fast_index_all_files()
-        server = _make_server_mock()
+        server = diagnostics_server()
         server.parser = parser
         server.indexer = indexer
-        server._workspace_context = SimpleNamespace(unsaved_overlay=UnsavedOverlay())
+        server.workspace_context = SimpleNamespace(unsaved_overlay=UnsavedOverlay())
         model = SemanticModel()
         server.analysis_pipeline = AnalysisPipeline(
             model=model,
@@ -1164,7 +1190,7 @@ class TestAnEventParsesItsOwnTextOnce:
             enrichment_adapter=NullAstEnrichmentAdapter(),
             compiler_adapter=NullCompilerAdapter(),
         )
-        handlers, _ = _register_handlers(server)
+        handlers, _ = diagnostics_handlers(server)
         parses: list[str] = []
         real_parse = parser.parse
 
@@ -1180,7 +1206,7 @@ class TestAnEventParsesItsOwnTextOnce:
 
     @staticmethod
     async def _fire(opened, fire, text: str) -> None:
-        """Fire *fire* on the file with *text* as its buffer, background work included."""
+        """Fire *fire* on the file with *text* as its buffer, background included."""
         opened.server.workspace.get_text_document.return_value.source = text
         await fire(opened.handlers, "file://" + opened.path)
         background = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
@@ -1313,9 +1339,9 @@ class TestUnchangedContentStartsNoIncluderPass:
         indexer.indexed_parse.return_value = MagicMock(success=True)
         server, handlers = _server_with(indexer)
         doc = server.workspace.get_text_document.return_value
-        server.workspace.text_documents = {
-            uri: doc for uri in (URI, includer_uri, "file:///ws/unrelated.ivy")
-        }
+        server.workspace.text_documents = _open_as(
+            doc, URI, includer_uri, "file:///ws/unrelated.ivy"
+        )
 
         await _save(handlers)
         await _until(lambda: len(self._published_uris(server)) == 2)
@@ -1357,13 +1383,12 @@ class TestUnchangedContentStartsNoIncluderPass:
         assert data["generation"] == 2
 
 
-@_needs_the_ivy_parser
 class TestAnIncluderPassFollowsTheDisk:
     """With the real parser and a real index: which events start the includer pass."""
 
     @pytest.fixture
     def indexed(self, tmp_path):
-        """A server over two real files, ``top`` including ``base``, after the fast index."""
+        """A server over ``top``, which includes ``base``, after the fast index."""
         root = os.path.realpath(tmp_path)
         base = os.path.join(root, "base.ivy")
         top = os.path.join(root, "top.ivy")
@@ -1374,17 +1399,17 @@ class TestAnIncluderPassFollowsTheDisk:
         parser = IvyParserWrapper()
         indexer = WorkspaceIndexer(root, parser, IncludeResolver(root))
         indexer._fast_index_all_files()
-        server = _make_server_mock()
+        server = diagnostics_server()
         server.parser = parser
         server.indexer = indexer
-        handlers, _ = _register_handlers(server)
+        handlers, _ = diagnostics_handlers(server)
         return SimpleNamespace(
             server=server, handlers=handlers, root=root, base=base, top=top
         )
 
     @staticmethod
     async def _fire(indexed, fire, path: str) -> None:
-        """Fire *fire* on *path* with its disk content as the buffer, background included."""
+        """Fire *fire* on *path*, its disk content as buffer, background included."""
         with open(path) as f:
             indexed.server.workspace.get_text_document.return_value.source = f.read()
         await fire(indexed.handlers, "file://" + path)
@@ -1450,6 +1475,960 @@ class TestAnIncluderPassFollowsTheDisk:
 
         assert self._passes(caplog)[0] == "Includer pass started"
 
+    @staticmethod
+    def _show(indexed, *paths: str) -> None:
+        """Make *paths* the open documents, each with its disk content as its buffer."""
+        docs = {}
+        for path in paths:
+            with open(path) as f:
+                uri = "file://" + path
+                docs[uri] = SimpleNamespace(source=f.read(), version=1, uri=uri)
+        workspace = indexed.server.workspace
+        workspace.get_text_document.side_effect = docs.__getitem__
+        workspace.text_documents = docs
+
+    @staticmethod
+    def _hold_the_includer_step(indexed, monkeypatch):
+        """Make the next includer step wait; returns (entered, release)."""
+        entered, release = threading.Event(), threading.Event()
+        step = indexed.server.indexer.reindex_includers
+
+        def held(path: str, generation: int) -> ReindexPass:
+            if not entered.is_set():
+                entered.set()
+                assert release.wait(5), "the includer step was never released"
+            return step(path, generation)
+
+        monkeypatch.setattr(indexed.server.indexer, "reindex_includers", held)
+        return entered, release
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("retried", [False, True], ids=["pass", "retry"])
+    async def test_a_second_unchanged_save_still_refreshes_the_open_includer(
+        self, indexed, caplog, monkeypatch, retried
+    ):
+        """The first save's includer step is overtaken before it reads ``top``.
+
+        That step runs in the save's includer pass or, when the save's own
+        re-index lost the parser lock, in the retry.
+        """
+        base, top = "file://" + indexed.base, "file://" + indexed.top
+        indexer = indexed.server.indexer
+        self._show(indexed, indexed.base, indexed.top)
+        for uri in (base, top):
+            await _open(indexed.handlers, uri)
+            await _background_work()
+        with open(indexed.base, "a") as f:
+            f.write("type frame\n")
+        self._show(indexed, indexed.base, indexed.top)
+        entered, release = self._hold_the_includer_step(indexed, monkeypatch)
+        if retried:
+            monkeypatch.setattr(pub_module, "_REINDEX_RETRY_DELAYS_S", (0.0,))
+            own, lost = indexer.reindex_own_file, []
+
+            def own_step(path: str, generation: int) -> ReindexPass:
+                if not lost:
+                    lost.append(path)
+                    raise TimeoutError("busy")
+                return own(path, generation)
+
+            monkeypatch.setattr(indexer, "reindex_own_file", own_step)
+        published = indexed.server.text_document_publish_diagnostics
+        newest = indexer.next_reindex_generation
+        started: list[int] = []
+        monkeypatch.setattr(
+            indexer,
+            "next_reindex_generation",
+            lambda path: started.append(newest(path)) or started[-1],
+        )
+
+        await _save(indexed.handlers, base)
+        await _until(entered.is_set)
+        published.reset_mock()
+        second = asyncio.ensure_future(_save(indexed.handlers, base))
+        await _until(lambda: len(started) == 2)
+        release.set()
+        await second
+        await _background_work()
+
+        assert top in [call.args[0].uri for call in published.call_args_list]
+        published.reset_mock()
+        caplog.clear()
+        with caplog.at_level(logging.INFO):
+            await _save(indexed.handlers, base)
+            await _background_work()
+        assert self._passes(caplog) == ["Includer pass skipped"]
+        assert top in [call.args[0].uri for call in published.call_args_list]
+
+
+class TestAnOwedIncluderPassOutlivesItsEvent:
+    """A change's includer pass runs, or a later event of the file runs it.
+
+    The later event does so even when it finds the file unchanged: until the
+    pass has run, the includers have not been read since the change.
+    """
+
+    @pytest.mark.asyncio
+    async def test_a_save_overtaken_before_its_pass_starts_leaves_it_to_the_next(
+        self, monkeypatch
+    ):
+        entered, release = threading.Event(), threading.Event()
+
+        def compute(*_args, **_kwargs):
+            if not entered.is_set():
+                entered.set()
+                assert release.wait(5), "the gate was never released"
+            return []
+
+        monkeypatch.setattr(pub_module, "compute_diagnostics", compute)
+        indexer, script = _make_indexer(includers=("/ws/includer.ivy",))
+        _server, handlers = _server_with(indexer)
+
+        older = asyncio.ensure_future(_save(handlers))
+        await _until(entered.is_set)
+        script.unchanged = True
+        await _save(handlers)
+        release.set()
+        await older
+        await _background_work()
+
+        assert script.steps("includers") == [2]
+        await _save(handlers)
+        await _background_work()
+        assert script.steps("includers") == [2], "the pass has run: none is owed"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("step", ["own", "includers"])
+    async def test_a_step_that_fails_leaves_the_pass_to_the_next_event(self, step):
+        """The own-file step may fail after it has written the changed content."""
+        indexer, script = _make_indexer(includers=("/ws/includer.ivy",))
+        script.effects(step, RuntimeError("exploded"), None)
+        _server, handlers = _server_with(indexer)
+        await _save(handlers)
+        await _background_work()
+        script.unchanged = True
+
+        await _save(handlers)
+        await _background_work()
+
+        assert script.steps("includers")[-1] == 2
+
+    @pytest.fixture
+    def new_file(self, tmp_path) -> str:
+        """The path of a new file that is on disk."""
+        path = tmp_path / "new.ivy"
+        path.write_text(SOURCE)
+        return str(path)
+
+    @pytest.mark.asyncio
+    async def test_a_retry_that_lands_leaves_no_pass_owed(self, new_file, monkeypatch):
+        """It re-indexes the includers too."""
+        monkeypatch.setattr(pub_module, "_REINDEX_RETRY_DELAYS_S", (0.0,))
+        indexer, script = _make_indexer(includers=("/ws/includer.ivy",))
+        script.effects("own", TimeoutError("busy"), None)
+        _server, handlers = _server_with(indexer)
+        await _save(handlers, "file://" + new_file)
+        await _background_work()
+        assert script.steps("whole") == [1]
+        script.unchanged = True
+
+        await _save(handlers, "file://" + new_file)
+        await _background_work()
+
+        assert script.steps("includers") == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("by_name", [(), ("/ws/includer.ivy",)])
+    async def test_a_files_arrival_leaves_no_pass_owed(self, by_name):
+        """Its includers are found by name and read; or there is none to read."""
+        indexer, script = _make_indexer(includers=by_name)
+        indexer.resolver.folders_moved.side_effect = [True, False]
+        indexer.resolver.refresh_if_moved.return_value = DiskRefresh(
+            added=frozenset({PATH}), removed=frozenset()
+        )
+        indexer.includers_by_name.return_value = list(by_name)
+        indexer.reindex_named.return_value = ReindexPass(False, written=by_name)
+        _server, handlers = _server_with(indexer)
+        await _open(handlers)
+        await _background_work()
+        indexer.includers_by_name.assert_called_once_with(PATH)
+        script.unchanged = True
+
+        await _save(handlers)
+        await _background_work()
+
+        assert script.steps("own") == [1, 2]
+        assert script.steps("includers") == []
+        indexer.includers_by_name.assert_called_once_with(PATH)
+
+    @staticmethod
+    def _just_appeared(
+        named: list[str], path: str = PATH
+    ) -> tuple[MagicMock, _IndexerScript]:
+        """Return an indexer whose next look at the disk finds *path* added.
+
+        *named* are the files that include it by name; the include graph knows
+        of none.
+        """
+        indexer, script = _make_indexer()
+        indexer.resolver.folders_moved.side_effect = itertools.chain(
+            [True], itertools.repeat(False)
+        )
+        indexer.resolver.refresh_if_moved.return_value = DiskRefresh(
+            added=frozenset({path}), removed=frozenset()
+        )
+        indexer.includers_by_name.return_value = named
+        indexer.reindex_named.side_effect = lambda path, _named, generation: (
+            script.whole(path, generation)
+        )
+        return indexer, script
+
+    @staticmethod
+    def _begun(indexer: MagicMock, script: _IndexerScript) -> list[asyncio.Event]:
+        """Return three events: the n-th is set once the n-th save has begun."""
+        begun = [asyncio.Event() for _ in range(3)]
+
+        def next_generation(path: str) -> int:
+            generation = script.next_generation(path)
+            begun[generation - 1].set()
+            return generation
+
+        indexer.next_reindex_generation.side_effect = next_generation
+        return begun
+
+    @staticmethod
+    def _passes_by_name(indexer: MagicMock) -> list[tuple[list[str], int]]:
+        """Return the files and the generation of each pass by name, in order."""
+        return [call.args[1:] for call in indexer.reindex_named.call_args_list]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("step", ["own", "whole"])
+    async def test_a_save_that_overtakes_an_arrival_finds_the_includers_by_name(
+        self, step
+    ):
+        """The first save is overtaken in its own re-index, or in its pass."""
+        named = ["/ws/includer.ivy"]
+        indexer, script = self._just_appeared(named)
+        entered, release = script.gate(step)
+        begun = self._begun(indexer, script)
+        _server, handlers = _server_with(indexer)
+
+        first = asyncio.ensure_future(_save(handlers))
+        assert await asyncio.to_thread(entered.wait, 5)
+        second = asyncio.ensure_future(_save(handlers))
+        await asyncio.wait_for(begun[1].wait(), 5)
+        release.set()
+        await asyncio.gather(first, second)
+        await _background_work()
+
+        assert self._passes_by_name(indexer)[-1] == (named, 2)
+        script.unchanged = True
+        indexer.reindex_named.reset_mock()
+        await _save(handlers)
+        await _background_work()
+        assert self._passes_by_name(indexer) == [], "the pass has run: none is owed"
+        assert script.steps("includers") == []
+
+    @pytest.mark.asyncio
+    async def test_an_arrival_dropped_before_its_reindex_leaves_its_pass_owed(self):
+        """An older save holds the lock while the arrival and a newer save wait."""
+        named = ["/ws/includer.ivy"]
+        indexer, script = self._just_appeared(named)
+        indexer.resolver.folders_moved.side_effect = [False, True, False]
+        entered, release = script.gate("own")
+        begun = self._begun(indexer, script)
+        _server, handlers = _server_with(indexer)
+
+        older = asyncio.ensure_future(_save(handlers))
+        assert await asyncio.to_thread(entered.wait, 5)
+        arrival = asyncio.ensure_future(_save(handlers))
+        await asyncio.wait_for(begun[1].wait(), 5)
+        newer = asyncio.ensure_future(_save(handlers))
+        await asyncio.wait_for(begun[2].wait(), 5)
+        release.set()
+        await asyncio.gather(older, arrival, newer)
+        await _background_work()
+
+        assert script.steps("own") == [1, 3]
+        assert self._passes_by_name(indexer) == [(named, 3)]
+
+    @pytest.mark.asyncio
+    async def test_a_save_that_overtakes_an_unopened_arrival_searches_by_name(
+        self, new_file
+    ):
+        """No document shows the new file while its arrival is re-indexed."""
+        named = ["/ws/includer.ivy"]
+        indexer, script = self._just_appeared(named, new_file)
+        indexer.resolver.folders_moved.side_effect = itertools.repeat(False)
+        entered, release = script.gate("own")
+        begun = self._begun(indexer, script)
+        server, handlers = _server_with(indexer)
+
+        loop = asyncio.get_running_loop()
+        server.reindex_after_disk_refresh([new_file], [], [], loop)
+        assert await asyncio.to_thread(entered.wait, 5)
+        save = asyncio.ensure_future(_save(handlers, "file://" + new_file))
+        await asyncio.wait_for(begun[1].wait(), 5)
+        release.set()
+        await save
+        await _background_work()
+
+        assert script.steps("own") == [1, 2]
+        assert self._passes_by_name(indexer) == [(named, 2)]
+
+    @pytest.mark.asyncio
+    async def test_a_file_gone_at_its_arrival_still_owes_its_pass_by_name(
+        self, new_file
+    ):
+        """It is back before a look at the folders finds that it went."""
+        named = ["/ws/includer.ivy"]
+        indexer, script = self._just_appeared(named, new_file)
+        indexer.resolver.folders_moved.side_effect = itertools.repeat(False)
+        server, handlers = _server_with(indexer)
+        os.unlink(new_file)
+        loop = asyncio.get_running_loop()
+        server.reindex_after_disk_refresh([new_file], [], [], loop)
+        await _background_work()
+        with open(new_file, "w") as f:
+            f.write(SOURCE)
+
+        await _open(handlers, "file://" + new_file)
+        await _background_work()
+
+        assert self._passes_by_name(indexer)[-1][0] == named
+        assert script.steps("includers") == []
+
+    @pytest.mark.asyncio
+    async def test_a_pass_by_name_that_loses_the_parser_lock_is_retried(
+        self, new_file, monkeypatch
+    ):
+        """No event is needed, and once a retry has landed no pass is owed."""
+        monkeypatch.setattr(pub_module, "_REINDEX_RETRY_DELAYS_S", (0.0, 0.0, 0.0))
+        named = ["/ws/includer.ivy"]
+        indexer, script = self._just_appeared(named, new_file)
+        script.effects("whole", TimeoutError("busy"), TimeoutError("busy"), None)
+        _server, handlers = _server_with(indexer)
+
+        await _save(handlers, "file://" + new_file)
+        await _background_work()
+
+        assert self._passes_by_name(indexer) == [(named, 1)] * 3
+        indexer.reindex_file_with_dependents.assert_not_called()
+        script.unchanged = True
+        await _save(handlers, "file://" + new_file)
+        await _background_work()
+        assert self._passes_by_name(indexer) == [(named, 1)] * 3
+
+    @pytest.mark.asyncio
+    async def test_a_pass_by_name_whose_retries_all_lose_the_lock_stays_owed(
+        self, new_file, monkeypatch, caplog
+    ):
+        """The next save runs it again, though it finds the file unchanged."""
+        monkeypatch.setattr(pub_module, "_REINDEX_RETRY_DELAYS_S", (0.0, 0.0, 0.0))
+        named = ["/ws/includer.ivy"]
+        indexer, script = self._just_appeared(named, new_file)
+        script.effects("whole", *[TimeoutError("busy")] * 4, None)
+        _server, handlers = _server_with(indexer)
+        with caplog.at_level(logging.WARNING):
+            await _save(handlers, "file://" + new_file)
+            await _background_work()
+        assert self._passes_by_name(indexer) == [(named, 1)] * 4
+        assert f"includer pass of {new_file} abandoned after 3 retries" in caplog.text
+        script.unchanged = True
+
+        await _save(handlers, "file://" + new_file)
+        await _background_work()
+
+        assert self._passes_by_name(indexer) == [(named, 1)] * 4 + [(named, 2)]
+        assert script.steps("includers") == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("lost", [0, 1], ids=["first-pass", "retry"])
+    async def test_a_pass_by_name_that_fails_otherwise_is_not_retried(
+        self, new_file, monkeypatch, lost
+    ):
+        monkeypatch.setattr(pub_module, "_REINDEX_RETRY_DELAYS_S", (0.0, 0.0, 0.0))
+        named = ["/ws/includer.ivy"]
+        indexer, script = self._just_appeared(named, new_file)
+        busy = [TimeoutError("busy")] * lost
+        script.effects("whole", *busy, RuntimeError("exploded"))
+        _server, handlers = _server_with(indexer)
+
+        await _save(handlers, "file://" + new_file)
+        await _background_work()
+
+        assert self._passes_by_name(indexer) == [(named, 1)] * (lost + 1)
+
+    @pytest.mark.asyncio
+    async def test_a_retry_that_lands_starts_the_pass_by_name_owed(
+        self, new_file, monkeypatch
+    ):
+        """The retry finds includers in the include graph, which has none of these."""
+        monkeypatch.setattr(pub_module, "_REINDEX_RETRY_DELAYS_S", (0.0,))
+        named = ["/ws/includer.ivy"]
+        indexer, script = self._just_appeared(named, new_file)
+        script.effects("own", TimeoutError("busy"), None)
+        _server, handlers = _server_with(indexer)
+
+        await _save(handlers, "file://" + new_file)
+        await _background_work()
+
+        indexer.reindex_file_with_dependents.assert_called_once_with(new_file, 1)
+        assert self._passes_by_name(indexer) == [(named, 1)]
+        script.unchanged = True
+        await _save(handlers, "file://" + new_file)
+        await _background_work()
+        assert self._passes_by_name(indexer) == [(named, 1)]
+
+    @pytest.mark.asyncio
+    async def test_a_pass_by_name_a_landed_retry_starts_is_retried_too(
+        self, new_file, monkeypatch
+    ):
+        """The file's own re-index loses the lock, then so does the pass it owes."""
+        monkeypatch.setattr(pub_module, "_REINDEX_RETRY_DELAYS_S", (0.0,))
+        named = ["/ws/includer.ivy"]
+        indexer, script = self._just_appeared(named, new_file)
+        script.effects("own", TimeoutError("busy"), None)
+        # The first is the retry of the own re-index, the others are the passes.
+        script.effects("whole", None, TimeoutError("busy"), None)
+        _server, handlers = _server_with(indexer)
+
+        await _save(handlers, "file://" + new_file)
+        await _background_work()
+
+        indexer.reindex_file_with_dependents.assert_called_once_with(new_file, 1)
+        assert self._passes_by_name(indexer) == [(named, 1)] * 2
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("step", ["own", "named"])
+    async def test_a_file_deleted_while_a_retry_waits_gets_no_pass_by_name(
+        self, new_file, monkeypatch, step
+    ):
+        """No event says so: nothing the index knows of included the file."""
+        monkeypatch.setattr(pub_module, "_REINDEX_RETRY_DELAYS_S", (0.0, 0.0))
+        indexer, _script = self._just_appeared(["/ws/includer.ivy"], new_file)
+
+        def lose_the_lock(*_args) -> ReindexPass:
+            os.unlink(new_file)
+            raise TimeoutError("busy")
+
+        routine = {"own": "reindex_own_file", "named": "reindex_named"}[step]
+        getattr(indexer, routine).side_effect = lose_the_lock
+        _server, handlers = _server_with(indexer)
+
+        await _save(handlers, "file://" + new_file)
+        await _background_work()
+
+        before_the_wait = 0 if step == "own" else 1
+        assert indexer.includers_by_name.call_count == before_the_wait
+        assert indexer.reindex_named.call_count == before_the_wait
+
+    @pytest.mark.asyncio
+    async def test_a_newer_save_takes_over_from_a_retry_that_waits(
+        self, new_file, monkeypatch, caplog
+    ):
+        monkeypatch.setattr(pub_module, "_REINDEX_RETRY_DELAYS_S", (30.0,))
+        named = ["/ws/includer.ivy"]
+        indexer, script = self._just_appeared(named, new_file)
+        script.effects("whole", TimeoutError("busy"), None)
+        _server, handlers = _server_with(indexer)
+        with caplog.at_level(logging.WARNING):
+            await _save(handlers, "file://" + new_file)
+            await _until(lambda: "retrying in the background" in caplog.text)
+
+        await _save(handlers, "file://" + new_file)
+        await _until(lambda: len(asyncio.all_tasks()) == 1)
+
+        assert self._passes_by_name(indexer) == [(named, 1), (named, 2)]
+
+    @pytest.mark.asyncio
+    async def test_an_overtaken_pass_by_name_that_loses_the_lock_starts_no_retry(
+        self, new_file, monkeypatch
+    ):
+        monkeypatch.setattr(pub_module, "_REINDEX_RETRY_DELAYS_S", (30.0,))
+        named = ["/ws/includer.ivy"]
+        indexer, script = self._just_appeared(named, new_file)
+        script.effects("whole", TimeoutError("busy"), None)
+        entered, release = script.gate("whole")
+        begun = self._begun(indexer, script)
+        _server, handlers = _server_with(indexer)
+
+        await _save(handlers, "file://" + new_file)
+        assert await asyncio.to_thread(entered.wait, 5)
+        newer = asyncio.ensure_future(_save(handlers, "file://" + new_file))
+        await asyncio.wait_for(begun[1].wait(), 5)
+        release.set()
+        await newer
+        await _until(lambda: len(asyncio.all_tasks()) == 1)
+
+        assert self._passes_by_name(indexer) == [(named, 1), (named, 2)]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "effects, passes, abandoned",
+        [
+            ([TimeoutError("busy"), TimeoutError("busy"), None], 3, False),
+            ([TimeoutError("busy")], 3, True),
+            ([TimeoutError("busy"), RuntimeError("exploded")], 2, False),
+        ],
+        ids=["lands", "gives-up", "fails"],
+    )
+    async def test_a_removals_pass_that_loses_the_lock_is_retried(
+        self, monkeypatch, caplog, effects, passes, abandoned
+    ):
+        """Each attempt reads the files that included the gone one: no search."""
+        monkeypatch.setattr(pub_module, "_REINDEX_RETRY_DELAYS_S", (0.0, 0.0))
+        had = ["/ws/old_includer.ivy"]
+        indexer, script = self._just_appeared([])
+        script.effects("whole", *effects)
+        server, _handlers = _server_with(indexer)
+
+        loop = asyncio.get_running_loop()
+        with caplog.at_level(logging.WARNING):
+            server.reindex_after_disk_refresh([], [PATH], had, loop)
+            await _background_work()
+
+        assert self._passes_by_name(indexer) == [(had, 1)] * passes
+        indexer.includers_by_name.assert_not_called()
+        gave_up = f"includer pass of {PATH} abandoned after 2 retries"
+        assert (gave_up in caplog.text) == abandoned
+
+    @pytest.mark.asyncio
+    async def test_the_retry_of_a_removals_pass_ends_when_the_file_is_back(
+        self, new_file, monkeypatch, caplog
+    ):
+        monkeypatch.setattr(pub_module, "_REINDEX_RETRY_DELAYS_S", (30.0,))
+        named, had = ["/ws/includer.ivy"], ["/ws/old_includer.ivy"]
+        indexer, script = self._just_appeared(named, new_file)
+        script.effects("whole", TimeoutError("busy"), None)
+        server, _handlers = _server_with(indexer)
+        loop = asyncio.get_running_loop()
+        with caplog.at_level(logging.WARNING):
+            server.reindex_after_disk_refresh([], [new_file], had, loop)
+            await _until(lambda: "retrying in the background" in caplog.text)
+
+        server.reindex_after_disk_refresh([new_file], [], [], loop)
+        await _until(lambda: len(asyncio.all_tasks()) == 1)
+
+        assert self._passes_by_name(indexer) == [(had, 1), (named, 2)]
+
+    @pytest.mark.asyncio
+    async def test_the_retry_for_two_files_that_went_ends_when_both_are_back(
+        self, new_file, tmp_path, monkeypatch, caplog
+    ):
+        """It goes on for the second when only the first is back."""
+        monkeypatch.setattr(pub_module, "_REINDEX_RETRY_DELAYS_S", (30.0,))
+        second = tmp_path / "second.ivy"
+        second.write_text(SOURCE)
+        named, had = ["/ws/includer.ivy"], ["/ws/old_includer.ivy"]
+        indexer, script = self._just_appeared(named, new_file)
+        script.effects("whole", TimeoutError("busy"), None)
+        server, _handlers = _server_with(indexer)
+        loop = asyncio.get_running_loop()
+        gone = [new_file, str(second)]
+        with caplog.at_level(logging.WARNING):
+            server.reindex_after_disk_refresh([], gone, had, loop)
+            await _until(lambda: "retrying in the background" in caplog.text)
+            await _until(lambda: len(asyncio.all_tasks()) == 2)
+
+        server.reindex_after_disk_refresh([new_file], [], [], loop)
+        await _until(lambda: len(self._passes_by_name(indexer)) == 2)
+        await _until(lambda: len(asyncio.all_tasks()) == 2)
+        server.reindex_after_disk_refresh([str(second)], [], [], loop)
+        await _until(lambda: len(asyncio.all_tasks()) == 1)
+
+        assert self._passes_by_name(indexer) == [(had, 1), (named, 2), (named, 2)]
+
+    @pytest.mark.asyncio
+    async def test_a_removals_pass_does_not_stop_another_gone_files_running_save(
+        self, new_file
+    ):
+        indexer, script = self._just_appeared([])
+        indexer.resolver.folders_moved.side_effect = itertools.repeat(False)
+        entered, release = script.gate("own")
+        server, handlers = _server_with(indexer)
+        save = asyncio.ensure_future(_save(handlers))
+        assert await asyncio.to_thread(entered.wait, 5)
+
+        had, loop = ["/ws/old_includer.ivy"], asyncio.get_running_loop()
+        server.reindex_after_disk_refresh([], [new_file, PATH], had, loop)
+        await _until(lambda: len(script.steps("whole")) == 1)
+        release.set()
+        await save
+        await _background_work()
+
+        assert script.steps("own") == [1]
+        assert server.text_document_publish_diagnostics.call_count >= 1
+
+    @pytest.mark.asyncio
+    async def test_a_removals_pass_ends_the_retries_of_an_older_pass_by_name(
+        self, new_file, monkeypatch
+    ):
+        """The retry has run once and waits again when the removal's pass starts."""
+        monkeypatch.setattr(pub_module, "_REINDEX_RETRY_DELAYS_S", (0.0, 0.0))
+        named, had = ["/ws/includer.ivy"], ["/ws/old_includer.ivy"]
+        indexer, script = self._just_appeared(named, new_file)
+        busy = TimeoutError("busy")
+        script.effects("whole", busy, busy, None)
+        _entered, go_on = script.gate("whole")
+        retrying, release = script.gate("whole")
+        go_on.set()
+        begun = self._begun(indexer, script)
+        server, handlers = _server_with(indexer)
+
+        await _save(handlers, "file://" + new_file)
+        assert await asyncio.to_thread(retrying.wait, 5)
+        loop = asyncio.get_running_loop()
+        server.reindex_after_disk_refresh([], [new_file], had, loop)
+        await asyncio.wait_for(begun[1].wait(), 5)
+        release.set()
+        await _background_work()
+
+        assert self._passes_by_name(indexer) == [(named, 1), (named, 1), (had, 2)]
+        assert indexer.includers_by_name.call_count == 2, "it searched for nothing"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "own, whole",
+        [
+            ([None], [RuntimeError("exploded"), None]),
+            ([None], [TimeoutError("busy"), TimeoutError("busy"), None]),
+            ([TimeoutError("busy"), None], [TimeoutError("busy"), None]),
+        ],
+        ids=["pass-fails", "pass-gives-up", "own-reindex-gives-up"],
+    )
+    async def test_an_open_of_the_unchanged_file_runs_the_pass_by_name_owed(
+        self, new_file, monkeypatch, caplog, own, whole
+    ):
+        """It takes the full path for it once: the next open finds none owed."""
+        monkeypatch.setattr(pub_module, "_REINDEX_RETRY_DELAYS_S", (0.0,))
+        named = ["/ws/includer.ivy"]
+        indexer, script = self._just_appeared(named, new_file)
+        script.effects("own", *own)
+        script.effects("whole", *whole)
+        indexer.check_unchanged_open.return_value = OpenCheck(MagicMock(success=True))
+        _server, handlers = _server_with(indexer)
+        await _save(handlers, "file://" + new_file)
+        await _background_work()
+        indexer.reindex_named.reset_mock()
+        script.unchanged = True
+
+        with caplog.at_level(logging.DEBUG):
+            for _ in range(2):
+                await _open(handlers, "file://" + new_file)
+                await _background_work()
+
+        assert script.steps("own") == [1, 2]
+        assert self._passes_by_name(indexer) == [(named, 2)]
+        ((_message, data),) = _records(caplog, "open_full")
+        assert data["failed"] == "its includer pass by name is owed"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("started_by", ["save", "arrival", "retry"])
+    async def test_an_open_does_not_overtake_a_running_pass_by_name(
+        self, new_file, monkeypatch, caplog, started_by
+    ):
+        """It publishes while the pass runs, and the pass goes on to its end."""
+        monkeypatch.setattr(pub_module, "_REINDEX_RETRY_DELAYS_S", (0.0,))
+        named = ["/ws/includer.ivy"]
+        indexer, script = self._just_appeared(named, new_file)
+        lost = [TimeoutError("busy")] if started_by == "retry" else []
+        script.effects("whole", *lost, None)
+        for _ in lost:
+            script.gate("whole")[1].set()
+        entered, release = script.gate("whole")
+        indexer.check_unchanged_open.return_value = OpenCheck(MagicMock(success=True))
+        server, handlers = _server_with(indexer)
+        if started_by == "arrival":
+            indexer.resolver.folders_moved.side_effect = itertools.repeat(False)
+            loop = asyncio.get_running_loop()
+            server.reindex_after_disk_refresh([new_file], [], [], loop)
+        else:
+            await _save(handlers, "file://" + new_file)
+        assert await asyncio.to_thread(entered.wait, 5)
+        published = server.text_document_publish_diagnostics
+        published.reset_mock()
+
+        with caplog.at_level(logging.INFO):
+            await asyncio.wait_for(_open(handlers, "file://" + new_file), 2)
+            published.assert_called_once()
+            release.set()
+            await _background_work()
+
+        assert script.steps("own") == [1]
+        assert self._passes_by_name(indexer) == [(named, 1)] * (len(lost) + 1)
+        assert _records(caplog, "superseded") == []
+
+    @pytest.mark.asyncio
+    async def test_an_open_does_not_overtake_a_pass_by_name_not_yet_begun(self):
+        named = ["/ws/includer.ivy"]
+        indexer, script = self._just_appeared(named)
+        indexer.check_unchanged_open.return_value = OpenCheck(MagicMock(success=True))
+        _server, handlers = _server_with(indexer)
+
+        await _save(handlers)
+        indexer.includers_by_name.assert_not_called()
+        await _open(handlers)
+        await _background_work()
+
+        assert script.steps("own") == [1]
+        assert self._passes_by_name(indexer) == [(named, 1)]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("step", ["own", "whole"])
+    async def test_an_open_does_not_cancel_a_retry_that_waits(
+        self, new_file, monkeypatch, caplog, step
+    ):
+        """The file's own re-index waits for its retry, or its pass by name does."""
+        monkeypatch.setattr(pub_module, "_REINDEX_RETRY_DELAYS_S", (0.2,))
+        named = ["/ws/includer.ivy"]
+        indexer, script = self._just_appeared(named, new_file)
+        script.effects(step, TimeoutError("busy"), None)
+        indexer.check_unchanged_open.return_value = OpenCheck(MagicMock(success=True))
+        server, handlers = _server_with(indexer)
+        with caplog.at_level(logging.WARNING):
+            await _save(handlers, "file://" + new_file)
+            await _until(lambda: "retrying in the background" in caplog.text)
+        published = server.text_document_publish_diagnostics
+        published.reset_mock()
+
+        await _open(handlers, "file://" + new_file)
+        published.assert_called_once()
+        await _background_work()
+
+        assert script.steps("own") == [1]
+        assert script.steps("whole") == [1, 1]
+        assert self._passes_by_name(indexer)[-1] == (named, 1)
+
+    @pytest.mark.asyncio
+    async def test_a_pass_by_name_that_fails_after_an_open_is_left_to_the_next(self):
+        """The open saw it run and started none; the pass stays owed."""
+        named = ["/ws/includer.ivy"]
+        indexer, script = self._just_appeared(named)
+        script.effects("whole", RuntimeError("exploded"), None)
+        entered, release = script.gate("whole")
+        indexer.check_unchanged_open.return_value = OpenCheck(MagicMock(success=True))
+        _server, handlers = _server_with(indexer)
+        await _save(handlers)
+        assert await asyncio.to_thread(entered.wait, 5)
+        await asyncio.wait_for(_open(handlers), 2)
+        release.set()
+        await _background_work()
+        assert self._passes_by_name(indexer) == [(named, 1)]
+
+        await _open(handlers)
+        await _background_work()
+
+        assert self._passes_by_name(indexer) == [(named, 1), (named, 2)]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("begun", [False, True], ids=["queued", "running"])
+    async def test_a_pass_by_name_that_was_cancelled_is_left_to_the_next_open(
+        self, begun
+    ):
+        named = ["/ws/includer.ivy"]
+        indexer, script = self._just_appeared(named)
+        entered, release = script.gate("whole")
+        indexer.check_unchanged_open.return_value = OpenCheck(MagicMock(success=True))
+        _server, handlers = _server_with(indexer)
+        await _save(handlers)
+        if begun:
+            assert await asyncio.to_thread(entered.wait, 5)
+        for task in asyncio.all_tasks() - {asyncio.current_task()}:
+            task.cancel()
+        release.set()
+        await _background_work()
+        indexer.reindex_named.reset_mock()
+
+        await _open(handlers)
+        await _background_work()
+
+        assert self._passes_by_name(indexer) == [(named, 2)]
+
+    @pytest.mark.asyncio
+    async def test_another_files_pass_by_name_does_not_stand_in_for_the_one_owed(
+        self, new_file
+    ):
+        indexer, script = self._just_appeared(["/ws/includer.ivy"])
+        script.effects("whole", RuntimeError("exploded"), None)
+        indexer.check_unchanged_open.return_value = OpenCheck(MagicMock(success=True))
+        server, handlers = _server_with(indexer)
+        await _save(handlers)
+        await _background_work()
+        entered, release = script.gate("whole")
+        loop = asyncio.get_running_loop()
+        server.reindex_after_disk_refresh([new_file], [], [], loop)
+        assert await asyncio.to_thread(entered.wait, 5)
+
+        await _open(handlers)
+        release.set()
+        await _background_work()
+
+        paths = [call.args[0] for call in indexer.reindex_named.call_args_list]
+        assert sorted(paths) == sorted([PATH, PATH, new_file])
+
+    @pytest.mark.asyncio
+    async def test_another_files_waiting_retry_does_not_stand_in_either(
+        self, new_file, monkeypatch
+    ):
+        monkeypatch.setattr(pub_module, "_REINDEX_RETRY_DELAYS_S", (30.0,))
+        indexer, script = self._just_appeared(["/ws/includer.ivy"])
+        script.effects("whole", RuntimeError("exploded"), TimeoutError("busy"), None)
+        indexer.check_unchanged_open.return_value = OpenCheck(MagicMock(success=True))
+        server, handlers = _server_with(indexer)
+        await _save(handlers)
+        await _background_work()
+        loop = asyncio.get_running_loop()
+        server.reindex_after_disk_refresh([new_file], [], [], loop)
+        await _until(lambda: len(script.steps("whole")) == 2)
+
+        await _open(handlers)
+        await _until(lambda: len(script.steps("whole")) == 3)
+        for task in asyncio.all_tasks() - {asyncio.current_task()}:
+            task.cancel()
+
+        paths = [call.args[0] for call in indexer.reindex_named.call_args_list]
+        assert paths == [PATH, new_file, PATH]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("held", ["own", "diagnostics"])
+    async def test_an_open_during_a_save_leaves_the_pass_owed_to_the_save(
+        self, monkeypatch, held
+    ):
+        """The save goes on to its deep check and starts the pass itself."""
+        named = ["/ws/includer.ivy"]
+        indexer, script = self._just_appeared(named)
+        script.effects("whole", RuntimeError("exploded"), None)
+        indexer.check_unchanged_open.return_value = OpenCheck(MagicMock(success=True))
+        server, handlers = _server_with(indexer)
+        monkeypatch.setattr(
+            "ivy_lsp.lsp.commands_helpers.resolve_check_target", lambda *_args: PATH
+        )
+        await _save(handlers)
+        await _background_work()
+        server.ivy.check.reset_mock()
+        if held == "own":
+            entered, release = script.gate("own")
+        else:
+            entered, release = threading.Event(), threading.Event()
+            computed = pub_module.compute_diagnostics
+
+            def _held(*args):
+                if not entered.is_set():
+                    entered.set()
+                    assert release.wait(5), "the diagnostics were never released"
+                return computed(*args)
+
+            monkeypatch.setattr(pub_module, "compute_diagnostics", _held)
+
+        save = asyncio.ensure_future(_save(handlers))
+        assert await asyncio.to_thread(entered.wait, 5)
+        await asyncio.wait_for(_open(handlers), 2)
+        release.set()
+        await save
+        await _background_work()
+
+        assert script.steps("own") == [1, 2]
+        assert self._passes_by_name(indexer) == [(named, 1), (named, 2)]
+        server.ivy.check.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_two_new_files_are_followed_up_one_after_the_other(
+        self, new_file, tmp_path
+    ):
+        second = tmp_path / "second.ivy"
+        second.write_text("#lang ivy1.7\n")
+        named = ["/ws/includer.ivy"]
+        indexer, script = self._just_appeared(named)
+        entered, release = script.gate("whole")
+        server, _handlers = _server_with(indexer)
+        loop = asyncio.get_running_loop()
+        server.reindex_after_disk_refresh([new_file, str(second)], [], [], loop)
+        assert await asyncio.to_thread(entered.wait, 5)
+        assert len(script.steps("own")) == 1
+        release.set()
+        await _background_work()
+        assert len(script.steps("own")) == len(script.steps("whole")) == 2
+
+    @pytest.mark.asyncio
+    async def test_an_arrival_ends_the_retry_of_an_older_pass_by_name(
+        self, new_file, monkeypatch
+    ):
+        """The file is gone and back before the retry wakes; it stands for nothing."""
+        monkeypatch.setattr(pub_module, "_REINDEX_RETRY_DELAYS_S", (30.0,))
+        named = ["/ws/includer.ivy"]
+        indexer, script = self._just_appeared(named, new_file)
+        script.effects("whole", TimeoutError("busy"), RuntimeError("exploded"), None)
+        indexer.check_unchanged_open.return_value = OpenCheck(MagicMock(success=True))
+        server, handlers = _server_with(indexer)
+        await _save(handlers, "file://" + new_file)
+        await _until(lambda: len(script.steps("whole")) == 1)
+        indexer.resolver.folders_moved.side_effect = itertools.repeat(False)
+        loop = asyncio.get_running_loop()
+        server.reindex_after_disk_refresh([new_file], [], [], loop)
+        await _until(lambda: len(asyncio.all_tasks()) == 1)
+
+        await _open(handlers, "file://" + new_file)
+        await _background_work()
+
+        assert self._passes_by_name(indexer) == [(named, n) for n in (1, 2, 3)]
+
+    @pytest.mark.asyncio
+    async def test_a_removals_pass_leaves_the_pass_by_name_owed(self):
+        """It re-indexes the includers the gone file had, found without a search."""
+        named, had = ["/ws/includer.ivy"], ["/ws/old_includer.ivy"]
+        indexer, script = self._just_appeared(named)
+        script.effects("own", RuntimeError("exploded"), None)
+        server, handlers = _server_with(indexer)
+        await _save(handlers)
+        await _background_work()
+        loop = asyncio.get_running_loop()
+        server.reindex_after_disk_refresh([], [PATH], had, loop)
+        await _background_work()
+        assert self._passes_by_name(indexer) == [(had, 2)]
+        script.unchanged = True
+
+        await _save(handlers)
+        await _background_work()
+
+        assert self._passes_by_name(indexer) == [(had, 2), (named, 3)]
+
+    @pytest.mark.asyncio
+    async def test_a_search_that_ends_late_leaves_the_newer_saves_pass_owed(self):
+        """The first save's search ends after the second save's search has failed."""
+        entered, release = threading.Event(), threading.Event()
+        failed = threading.Event()
+        named = ["/ws/includer.ivy"]
+        searches = itertools.count(1)
+
+        def search(_path: str) -> list[str]:
+            nth = next(searches)
+            if nth == 1:
+                entered.set()
+                assert release.wait(5), "the search was never released"
+                return []
+            if nth == 2:
+                failed.set()
+                raise RuntimeError("exploded")
+            return named
+
+        indexer, script = self._just_appeared(named)
+        indexer.includers_by_name.side_effect = search
+        _server, handlers = _server_with(indexer)
+        await _save(handlers)
+        assert await asyncio.to_thread(entered.wait, 5)
+        await _save(handlers)
+        assert await asyncio.to_thread(failed.wait, 5), "the pass was not by name"
+        release.set()
+        await _background_work()
+        assert self._passes_by_name(indexer) == []
+        script.unchanged = True
+
+        await _save(handlers)
+        await _background_work()
+
+        assert self._passes_by_name(indexer) == [(named, 3)]
+
 
 # ===========================================================================
 # 10. A document published while set-up ran is published again when it ends
@@ -1462,7 +2441,7 @@ def _server_in_set_up(indexer: MagicMock | None = None):
     The document at ``URI`` is open. The entry is what ``register`` returns:
     the server calls it from its set-up thread once set-up has ended.
     """
-    server = _make_server_mock()
+    server = diagnostics_server()
     server.indexer = indexer
     server.initializing = True
     handlers: dict = {}
@@ -1477,7 +2456,7 @@ def _server_in_set_up(indexer: MagicMock | None = None):
     server.feature = fake_feature
     replay = pub_module.register(server)
     doc = server.workspace.get_text_document.return_value
-    server.workspace.text_documents = {URI: doc}
+    server.workspace.text_documents = _open_as(doc, URI)
     return server, handlers, replay
 
 
@@ -1496,7 +2475,7 @@ async def _replay_from_set_up_thread(replay) -> None:
 
 
 class TestOpensFromSetUpArePublishedAgain:
-    """A document whose diagnostics were made while set-up ran gets the open's full path."""
+    """A document diagnosed while set-up ran gets the open's full path."""
 
     @staticmethod
     def _pipeline(result: object) -> MagicMock:
@@ -1624,7 +2603,7 @@ class TestOpensFromSetUpArePublishedAgain:
             future = await asyncio.to_thread(replay)
             await _until(entered.is_set)
             save = asyncio.ensure_future(_save(handlers))
-            await asyncio.sleep(0.05)
+            await _until(lambda: indexer.next_reindex_generation.call_count == 3)
             release.set()
             await asyncio.wrap_future(future)
             await save
@@ -1651,6 +2630,8 @@ class TestOpensFromSetUpArePublishedAgain:
         indexer, script = _make_indexer(includers=("/ws/includer.ivy",))
         server, handlers, replay = _server_in_set_up(indexer=indexer)
         await _open(handlers)
+        # A replay that overtakes the open's own includer pass runs it again.
+        await _background_work()
         _end_set_up(server, indexer, self._pipeline(None))
         script.unchanged = unchanged
 
@@ -1705,6 +2686,8 @@ class TestOpensFromSetUpArePublishedAgain:
 
         indexer, _script = _make_indexer()
         server, handlers, replay = _server_in_set_up(indexer=indexer)
+        doc = server.workspace.get_text_document.return_value
+        server.workspace.text_documents = _open_as(doc, URI, other_uri)
         await _open(handlers)
         await _open(handlers, other_uri)
         monkeypatch.setattr(pub_module, "compute_diagnostics", compute)
@@ -1720,6 +2703,37 @@ class TestOpensFromSetUpArePublishedAgain:
             r.getMessage() == f"Publishing {URI} again after set-up failed"
             for r in caplog.records
         )
+
+    @pytest.mark.asyncio
+    async def test_a_document_closed_while_another_is_replayed_stays_closed(
+        self, monkeypatch
+    ):
+        """Its close cleared it, and nothing would clear it again."""
+        other_uri = "file:///ws/other.ivy"
+        indexer, _script = _make_indexer()
+        server, handlers, replay = _server_in_set_up(indexer=indexer)
+        doc = server.workspace.get_text_document.return_value
+        server.workspace.text_documents = _open_as(doc, URI, other_uri)
+        await _open(handlers)
+        await _open(handlers, other_uri)
+        loop = asyncio.get_running_loop()
+
+        async def close():
+            if server.workspace.text_documents.pop(other_uri, None):
+                _event(handlers, lsp.TEXT_DOCUMENT_DID_CLOSE, other_uri)
+
+        def compute(*_args, **_kwargs):
+            asyncio.run_coroutine_threadsafe(close(), loop).result()
+            return [make_diagnostic("late")]
+
+        monkeypatch.setattr(pub_module, "compute_diagnostics", compute)
+        _end_set_up(server, indexer, self._pipeline(None))
+        await _replay_from_set_up_thread(replay)
+
+        calls = server.text_document_publish_diagnostics.call_args_list
+        last = {call.args[0].uri: call.args[0].diagnostics for call in calls}
+        assert last[other_uri] == []
+        assert [d.message for d in last[URI]] == ["late"]
 
     @pytest.mark.asyncio
     async def test_a_replay_that_fails_as_a_whole_is_logged(self, caplog):
@@ -1774,7 +2788,7 @@ class TestACloseOfUnsavedTextReReadsTheDisk:
             f.write(ON_DISK)
         indexer, _script = _make_indexer()
         server, handlers = _server_with(indexer)
-        server._workspace_context = SimpleNamespace(unsaved_overlay=UnsavedOverlay())
+        server.workspace_context = SimpleNamespace(unsaved_overlay=UnsavedOverlay())
         model = SemanticModel()
         parser = MagicMock()
         parser.parse.return_value = parser_session.ParseResult()
@@ -1911,9 +2925,10 @@ class TestACloseOfUnsavedTextReReadsTheDisk:
         assert _tags(closing.model, closing.path) == ["rfc9000:17.2"]
 
     @pytest.mark.asyncio
-    async def test_a_file_gone_from_disk_leaves_no_rows(self, closing):
+    @EACH_WAY_TO_SPOIL_A_FILE
+    async def test_a_file_that_cannot_be_read_leaves_no_rows(self, spoil, closing):
         await self._type(closing)
-        os.remove(closing.path)
+        spoil(closing.path)
 
         await self._close(closing)
 
@@ -2012,7 +3027,7 @@ class TestASavesDeepCheck:
             commands_helpers, "resolve_check_target", lambda *a: self.TEST
         )
         monkeypatch.setattr(
-            pub_module, "compute_diagnostics", lambda *a: [_make_diag("fast")]
+            pub_module, "compute_diagnostics", lambda *a: [make_diagnostic("fast")]
         )
         indexer, _script = _make_indexer()
         server, handlers = _server_with(indexer)
@@ -2124,7 +3139,7 @@ class TestTheDeepCheckRunsOnTheCheckTarget:
     @staticmethod
     def _saved(monkeypatch, case, interpreter):
         monkeypatch.setattr(
-            pub_module, "compute_diagnostics", lambda *a: [_make_diag("fast")]
+            pub_module, "compute_diagnostics", lambda *a: [make_diagnostic("fast")]
         )
         index = save_targets.save_index()
         indexer, _script = _make_indexer()
@@ -2176,7 +3191,7 @@ class TestEveryEventStoreAsksForANewPull:
     @pytest.mark.asyncio
     async def test_an_unchanged_open_asks_when_it_stores_a_new_entry(self, monkeypatch):
         monkeypatch.setattr(
-            pub_module, "compute_diagnostics", lambda *a: [_make_diag("cached")]
+            pub_module, "compute_diagnostics", lambda *a: [make_diagnostic("cached")]
         )
         indexer, _script = _make_indexer()
         indexer.check_unchanged_open.return_value = OpenCheck(MagicMock(success=True))
@@ -2196,14 +3211,14 @@ class TestEveryEventStoreAsksForANewPull:
         left = list(lists)
 
         def compute(*_args):
-            return [_make_diag(left.pop(0) if len(left) > 1 else left[0])]
+            return [make_diagnostic(left.pop(0) if len(left) > 1 else left[0])]
 
         monkeypatch.setattr(pub_module, "compute_diagnostics", compute)
         indexer, _script = _make_indexer(includers=("/ws/includer.ivy",))
         indexer.indexed_parse.return_value = MagicMock(success=True)
         server, handlers = _server_with(indexer)
         doc = server.workspace.get_text_document.return_value
-        server.workspace.text_documents = {URI: doc, "file:///ws/includer.ivy": doc}
+        server.workspace.text_documents = _open_as(doc, URI, "file:///ws/includer.ivy")
         return server, handlers
 
     @pytest.mark.asyncio
@@ -2233,7 +3248,7 @@ class TestEveryEventStoreAsksForANewPull:
             commands_helpers, "resolve_check_target", lambda *a: check_target
         )
         monkeypatch.setattr(
-            pub_module, "compute_diagnostics", lambda *a: [_make_diag("fast")]
+            pub_module, "compute_diagnostics", lambda *a: [make_diagnostic("fast")]
         )
         indexer, _script = _make_indexer()
         server, handlers = _server_with(indexer)
@@ -2270,7 +3285,8 @@ class TestEveryEventStoreAsksForANewPull:
         await _save(handlers)
         await _until(lambda: len(journal) == 8)
 
-        assert journal[5:] == [["fast"], ["fast", "here"], "ask"]
+        # The save's own publish keeps what Ivy said of the same text.
+        assert journal[5:] == [["fast", "here"], ["fast", "here"], "ask"]
 
     @pytest.mark.asyncio
     async def test_a_save_with_no_check_target_ends_with_an_ask(self, monkeypatch):
@@ -2309,7 +3325,7 @@ COUNTED_MANIFEST = (
 
 
 class TestTheCountedTextIsComparedWithTheDisk:
-    """The server names each file whose rows were made from text the disk no longer holds.
+    """The server names each file whose rows come from text the disk no longer holds.
 
     A differing file that is open is an unsaved document, with the client's
     version; any other changed on disk after the server read it. A file whose
@@ -2319,23 +3335,23 @@ class TestTheCountedTextIsComparedWithTheDisk:
     @pytest.fixture
     def counting(self, tmp_path):
         """A server over one file on disk, with a real overlay, pipeline and model."""
-        root = os.path.realpath(tmp_path)
+        # pygls keeps a document under its URI unquoted, which is no URI here.
+        root = os.path.join(os.path.realpath(tmp_path), "a #1 100%25")
+        os.mkdir(root)
         path = os.path.join(root, "doc.ivy")
         with open(path, "w") as f:
             f.write(ON_DISK)
         indexer, _script = _make_indexer()
-        indexer._workspace_root = root
+        indexer.workspace_root = root
         indexer.requirement_graph = None
         # The one workspace file: a coverage reading credits only the files it counts.
         indexer.resolver.find_all_ivy_files.return_value = [path]
         server, handlers = _server_with(indexer)
-        server._indexer = indexer
-        server._workspace_context = SimpleNamespace(unsaved_overlay=UnsavedOverlay())
+        server.workspace_context = SimpleNamespace(unsaved_overlay=UnsavedOverlay())
         model = SemanticModel()
         parser = MagicMock()
         parser.parse.return_value = parser_session.ParseResult()
         server.semantic_model = model
-        server._semantic_model = model
         server.analysis_pipeline = AnalysisPipeline(
             model=model,
             parser_adapter=parser,
@@ -2351,7 +3367,7 @@ class TestTheCountedTextIsComparedWithTheDisk:
             document=document,
             root=root,
             path=path,
-            uri="file://" + path,
+            uri=Path(path).as_uri(),
         )
 
     @staticmethod
@@ -2364,7 +3380,9 @@ class TestTheCountedTextIsComparedWithTheDisk:
         """Open the document with *text* as the client's text, at *version*."""
         counting.document.source = text
         counting.document.version = version
-        counting.server.workspace.text_documents = {counting.uri: counting.document}
+        counting.document.uri = counting.uri
+        documents = {unquote(counting.uri): counting.document}
+        counting.server.workspace.text_documents = documents
         await _open(counting.handlers, counting.uri)
         await _background_work()
 
@@ -2411,9 +3429,10 @@ class TestTheCountedTextIsComparedWithTheDisk:
 
         assert self._report(counting) == {}
 
-    def test_a_file_gone_from_disk_after_it_was_read_is_named(self, counting):
+    @EACH_WAY_TO_SPOIL_A_FILE
+    def test_a_file_that_cannot_be_read_any_more_is_named(self, spoil, counting):
         self._read_from_disk(counting)
-        os.remove(counting.path)
+        spoil(counting.path)
 
         assert self._report(counting) == {"changed_on_disk": [{"path": "doc.ivy"}]}
 
@@ -2453,7 +3472,7 @@ class TestTheCountedTextIsComparedWithTheDisk:
 
 
 class TestRowsFromAStoredIndexAreComparedWithTheDisk:
-    """Rows a stored index supplied are vouched for by its manifest's digest of the file.
+    """A stored index's rows are vouched for by its manifest's digest of the file.
 
     A stored model keeps no record of the text its rows were made from; the
     manifest written beside it does. A file the manifest has no digest for is
@@ -2462,7 +3481,7 @@ class TestRowsFromAStoredIndexAreComparedWithTheDisk:
 
     @staticmethod
     def _load(tmp_path, recorded: bool):
-        """Start from a stored index holding one file's rows; return its path and pipeline."""
+        """Start from a stored index of one file; return its path and pipeline."""
         import pickle
 
         from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel
@@ -2534,16 +3553,17 @@ class TestAnOpenDuringSetUpIsCheckedAgainstTheDisk:
 
     @pytest.fixture
     def setting_up(self, tmp_path):
-        """A server still setting up, with no workspace context, over one file on disk."""
+        """A server still setting up, without a workspace context, over one file."""
         root = os.path.realpath(tmp_path)
         path = os.path.join(root, "doc.ivy")
         with open(path, "w") as f:
             f.write(ON_DISK)
         indexer, _script = _make_indexer()
         server, handlers, replay = _server_in_set_up(indexer=indexer)
-        server._workspace_context = None
+        server.workspace_context = None
         document = server.workspace.get_text_document.return_value
         document.source = TYPED
+        server.workspace.text_documents = _open_as(document, "file://" + path)
         model = SemanticModel()
         parser = MagicMock()
         parser.parse.return_value = parser_session.ParseResult()
@@ -2570,7 +3590,7 @@ class TestAnOpenDuringSetUpIsCheckedAgainstTheDisk:
     async def _open_then_end_set_up(setting_up, pipeline) -> None:
         """Open during set-up, end set-up with *pipeline*, and run the replay."""
         await _open(setting_up.handlers, setting_up.uri)
-        setting_up.server._workspace_context = SimpleNamespace(
+        setting_up.server.workspace_context = SimpleNamespace(
             unsaved_overlay=setting_up.overlay
         )
         _end_set_up(setting_up.server, setting_up.indexer, pipeline)

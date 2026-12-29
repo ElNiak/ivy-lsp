@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-import logging
 import os
 from typing import Any, Dict, List, Set
 
 from ivy_lsp.core.analysis.requirement_graph import EdgeType
 from ivy_lsp.core.protocols import IvyServerProtocol
+from ivy_lsp.infra.observability import get_logger
 from ivy_lsp.lsp.visualization import (
     _belongs_to_file,
     _filter_by_protocol,
@@ -16,7 +16,7 @@ from ivy_lsp.lsp.visualization import (
     _resolve_scope,
 )
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 def handle_smart_suggestions(server: IvyServerProtocol, params: dict) -> dict:
@@ -205,7 +205,8 @@ def handle_smart_suggestions(server: IvyServerProtocol, params: dict) -> dict:
                             "type": "pattern_hint",
                             "message": (
                                 "This is a serialization file. Ensure enum states "
-                                'match variant tags 1:1 (use ivy_patterns(mode="validate") '
+                                "match variant tags 1:1 (use "
+                                'ivy_patterns(mode="validate") '
                                 "to validate)."
                             ),
                             "priority": "low",

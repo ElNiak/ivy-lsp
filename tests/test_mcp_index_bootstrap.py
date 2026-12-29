@@ -17,6 +17,9 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from ivy_lsp.core.semantic.model import SemanticModel
+from ivy_lsp.core.semantic.nodes import TypeNode
+
 pytestmark = pytest.mark.unit
 
 
@@ -39,7 +42,6 @@ def _make_server_state(root: str) -> MagicMock:
     state = MagicMock(spec=McpServerState)
     state.root = root
     state.workspace_context = None
-    state._effective_exclude_dirs = frozenset()
     # _model_builder is an instance attribute, so the spec'd mock lacks it; the write
     # path asks it whether the running build was superseded by invalidate().
     state._model_builder = MagicMock()
@@ -117,7 +119,16 @@ class TestWriteModelToIndexBootstrap:
         _make_ivy_file(str(proto_dir / "bgp_types.ivy"))
 
         state = _make_server_state(str(tmp_path))
-        model = {"test": "model_data"}  # Any picklable object
+        model = SemanticModel()
+        model.add_node(
+            TypeNode(
+                id=f"{proto_dir}/bgp_types.ivy:2:t:type",
+                name="t",
+                qualified_name="t",
+                file=f"{proto_dir}/bgp_types.ivy",
+                line=2,
+            )
+        )
 
         state._write_protocol_models({_proto_dir(tmp_path, "bgp"): model})
 
@@ -132,7 +143,7 @@ class TestWriteModelToIndexBootstrap:
 
         with gzip.open(str(pickle_path), "rb") as f:
             loaded = pickle.load(f)  # noqa: S301
-        assert loaded == model
+        assert loaded.get_node("bgp_types.ivy:2:t:type").name == "t"
 
     def test_gitignore_created_with_star(self, tmp_path):
         """.gitignore contains '*' to prevent pickle commits."""
@@ -183,7 +194,6 @@ def _make_server_state_realistic(root: str) -> MagicMock:
     state = MagicMock(spec=McpServerState)
     state.root = root
     state.workspace_context = None
-    state._effective_exclude_dirs = frozenset()
     state._model_builder = MagicMock()
     state._model_builder.is_current_build.return_value = True
     state.find_ivy_files_calls = []
@@ -195,7 +205,7 @@ def _make_server_state_realistic(root: str) -> MagicMock:
         sub = os.path.join(search_root, "protocol-testing")
         if not os.path.isdir(sub):
             return []
-        return [os.path.join("protocol-testing", r) for r in _raw(sub, frozenset())]
+        return [os.path.join("protocol-testing", r) for r in _raw(sub)]
 
     state.find_ivy_files = _find_ivy_files
     state._write_protocol_models = McpServerState._write_protocol_models.__get__(
@@ -290,7 +300,7 @@ class TestWriteModelToIndexDoesNotClobber:
         )
 
         state = _make_server_state_realistic(str(tmp_path))
-        state._write_protocol_models({_proto_dir(tmp_path, "quic"): {"model": "data"}})
+        state._write_protocol_models({_proto_dir(tmp_path, "quic"): SemanticModel()})
 
         assert (index_dir / "semantic_model.pickle.gz").is_file()
 

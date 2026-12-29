@@ -22,8 +22,10 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
-from ivy_lsp.mcp.tools import error_response
+from ivy_lsp.mcp.tools import invalid_argument
 from ivy_lsp.mcp.tools import record_reader as rr
+from ivy_lsp.mcp.tools import whole_result
+from ivy_lsp.mcp.tools.workflow_state import _unreadable_home
 
 _UNDECIDED = "Still undecided"
 _TO_DO = "Still to do"
@@ -41,11 +43,13 @@ class Report:
         text: The report, one line per ticket and per answer.
         counts: Each section's counts, before any limit.
         left_out: Lines a limit left out, by section key; empty when none.
+        warnings: Why the store's size is not in the report, when it is not.
     """
 
     text: str
     counts: dict[str, Any]
     left_out: dict[str, int] = field(default_factory=dict)
+    warnings: list[str] = field(default_factory=list)
 
 
 def handle_standing(
@@ -65,21 +69,28 @@ def handle_standing(
         no report was built.
     """
     if limit is not None and (isinstance(limit, bool) or limit < 1):
-        return error_response(
-            f"'limit' must be a whole number of lines, 1 or more; got {limit!r}."
+        return invalid_argument(
+            "ivy_workflow_state",
+            f"'limit' must be a whole number of lines, 1 or more; got {limit!r}.",
         )
     home = protocol or _workspace_group(ctx)
     if not home:
-        return error_response(
+        return invalid_argument(
+            "ivy_workflow_state",
             "The Standing report is for one home: pass 'protocol' (a protocol name "
-            "or 'plugin'), or set a workspace."
+            "or 'plugin'), or set a workspace.",
         )
     try:
         record = rr.read_home(ctx, home)
     except rr.NoHome as exc:
-        return error_response(str(exc))
-    if effort_id is not None and effort_id not in record.efforts:
-        return error_response(f"no effort {effort_id!r} in home {home!r}.")
+        return exc.refusal
+    refusal = _unreadable_home(os.path.dirname(record.state_dir), home)
+    if refusal is not None:
+        return refusal
+    if effort_id is not None:
+        refusal = rr.effort_refusal(record, effort_id)
+        if refusal is not None:
+            return refusal
     report = render(record, effort_id=effort_id, limit=limit)
     result: dict[str, Any] = {
         "success": True,
@@ -88,8 +99,14 @@ def handle_standing(
         "counts": report.counts,
         "left_out": report.left_out,
     }
-    if record.unreadable:
-        result["warnings"] = [f"record left out, {line}" for line in record.unreadable]
+    if report.left_out:
+        # The report every line shows, for the reply's whole result.
+        whole = render(record, effort_id=effort_id, limit=None).text
+        whole_result.remember_uncut(result, "report", whole)
+    warnings = [f"record left out, {line}" for line in record.unreadable]
+    warnings += report.warnings
+    if warnings:
+        result["warnings"] = warnings
     return result
 
 
@@ -183,8 +200,10 @@ def render(
 
     out += _decided(record, report, effort_id, limit)
     out.append("Cannot see: " + " · ".join(rr.CANNOT_SEE))
-    out.append(f"Store: {rr.store_size(record):,} bytes in this home")
-    report.counts["unreadable"] = len(record.unreadable)
+    out.append(rr.store_line(record, report.warnings))
+    folders = len(rr.unreadable_folders(record))
+    report.counts["unreadable"] = len(record.unreadable) - folders
+    report.counts["unreadable_folders"] = folders
     report.text = "\n".join(out)
     return report
 
@@ -199,7 +218,8 @@ def _effort_block(record: rr.HomeRecord, effort: dict) -> list[str]:
             if close.get("word") == "out of scope":
                 reason = close.get("detail") or "no reason given"
                 lines.append(
-                    f"Out of scope: {t['id']} {_first_line(str(t.get('text') or ''))} — {reason}"
+                    f"Out of scope: {t['id']} "
+                    f"{_first_line(str(t.get('text') or ''))} — {reason}"
                 )
     return lines
 
@@ -275,7 +295,10 @@ def _answer_line(record: rr.HomeRecord, d: dict) -> str:
 
 def _gate_line(record: rr.HomeRecord, g: rr.GateLine) -> str:
     d = g.latest
-    line = f"{g.gate} {_gist(d.get('answer'))}  {str(d.get('timestamp') or '')[:10]}  {d['id']}"
+    line = (
+        f"{g.gate} {_gist(d.get('answer'))}  "
+        f"{str(d.get('timestamp') or '')[:10]}  {d['id']}"
+    )
     if g.earlier:
         line += f"  ({g.earlier} earlier)"
     mark = rr.version_mark(record.ctx, d)

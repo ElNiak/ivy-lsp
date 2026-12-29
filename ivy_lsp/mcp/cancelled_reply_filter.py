@@ -33,7 +33,6 @@ exception in another ``BaseExceptionGroup`` level, which would change what
 
 from __future__ import annotations
 
-import logging
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, Union
@@ -44,9 +43,10 @@ from mcp.shared.message import SessionMessage
 from mcp.types import JSONRPCError, JSONRPCNotification, JSONRPCRequest, JSONRPCResponse
 
 from ivy_lsp.infra.config import get_config
+from ivy_lsp.infra.observability import get_logger
 from ivy_lsp.mcp.tools import _runner_deadline
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 RequestId = Union[int, str]
 

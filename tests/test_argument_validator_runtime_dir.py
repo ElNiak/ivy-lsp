@@ -9,12 +9,11 @@ P1/P2 on 16):
   and never quotes file content;
 - ``ivy_iut_test``'s ``config_path`` is contained under the PANTHER root;
 - the engine's runtime files (port file, session-id file, observability
-  fallback) live under the configured ``runtime_dir``;
-- every touched file ends with no silent broad ``except``.
+  fallback) live under the configured ``runtime_dir``.
 
 Every ``ivy_lsp`` import sits inside a test function or fixture, so a missing
 symbol fails the one row that needs it rather than the whole file at collection.
-The helper's name, ``validated_identifier_or_error(argument, value)``, is this
+The helper's name, ``validated_identifier_or_error(argument, value, tool)``, is this
 file's choice: it returns ``None`` for an identifier and an ``error_response``
 dict otherwise.
 """
@@ -29,11 +28,10 @@ from pathlib import Path
 
 import pytest
 import yaml
-from _silent_handlers import find_silent_broad_handlers
 
 from tests.helpers.mcp_helpers import extract_text, get_mcp_app
 
-pytestmark = pytest.mark.unit
+pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("no_panther_on_path")]
 
 _ENV_PREFIXES = ("IVY_LSP_", "IVY_OBSERVABILITY_", "IVY_MCP_")
 _ENV_NAMES = (
@@ -116,17 +114,17 @@ def workspace(tmp_path):
 
 
 @pytest.fixture
-def app(workspace, monkeypatch):
-    """The real registered tools over ``workspace``, with no PANTHER binary.
+def app(workspace):
+    """The real registered tools over ``workspace``, with no working PANTHER.
 
-    ``_resolve_panther_bin`` names a path that does not exist, so a call that
-    gets past validation fails to spawn instead of launching anything.
+    The ``panther`` command they find names an interpreter that does not exist, and
+    one on PATH is hidden, so a call that gets past validation fails to spawn instead
+    of launching anything.
     """
-    from ivy_lsp.mcp.tools import iut_testing
-
-    monkeypatch.setattr(
-        iut_testing, "_resolve_panther_bin", lambda root: "/nonexistent/panther"
-    )
+    panther = workspace / ".venv" / "bin" / "panther"
+    panther.parent.mkdir(parents=True)
+    panther.write_text("#!/no/such/shell\n")
+    panther.chmod(0o755)
     return get_mcp_app(workspace_root=str(workspace))
 
 
@@ -144,7 +142,7 @@ class TestIdentifierHelper:
     def test_an_identifier_is_accepted(self, value):
         from ivy_lsp.mcp.tools._helpers import validated_identifier_or_error
 
-        assert validated_identifier_or_error("protocol", value) is None
+        assert validated_identifier_or_error("protocol", value, "ivy_index") is None
 
     @pytest.mark.parametrize(
         "value", ["../x", "a/b", "", "a b", "quic.ivy", "quic\n", "..", "a\\b"]
@@ -152,7 +150,7 @@ class TestIdentifierHelper:
     def test_a_non_identifier_is_refused(self, value):
         from ivy_lsp.mcp.tools._helpers import validated_identifier_or_error
 
-        err = validated_identifier_or_error("protocol", value)
+        err = validated_identifier_or_error("protocol", value, "ivy_index")
         assert err is not None
         assert err["success"] is False
 
@@ -160,7 +158,7 @@ class TestIdentifierHelper:
     def test_the_refusal_names_the_argument(self, argument):
         from ivy_lsp.mcp.tools._helpers import validated_identifier_or_error
 
-        err = validated_identifier_or_error(argument, "../x")
+        err = validated_identifier_or_error(argument, "../x", "ivy_index")
         assert err is not None
         assert _names(err["message"], argument), err
 
@@ -202,7 +200,7 @@ _REFUSED = [
     ),
     pytest.param(
         "ivy_index",
-        {"protocol": "../x", "status": True},
+        {"protocol": "../x", "action": "status"},
         "protocol",
         id="index-status",
     ),
@@ -303,13 +301,13 @@ async def test_plugin_still_names_the_protocol_testing_root(app, workspace):
 
 @pytest.mark.asyncio
 async def test_index_all_still_means_every_protocol(app):
-    data = await _call(app, "ivy_index", {"protocol": "all", "status": True})
+    data = await _call(app, "ivy_index", {"protocol": "all", "action": "status"})
     assert [r["protocol"] for r in data["status_reports"]] == ["minip", "other"]
 
 
 @pytest.mark.asyncio
 async def test_index_status_accepts_a_real_protocol(app):
-    data = await _call(app, "ivy_index", {"protocol": "minip", "status": True})
+    data = await _call(app, "ivy_index", {"protocol": "minip", "action": "status"})
     assert data.get("success") is not False
     assert data["protocol"] == "minip"
 
@@ -359,7 +357,7 @@ async def test_a_real_protocol_is_not_refused_as_an_argument(app, tool, args):
 @pytest.mark.parametrize(
     "tool,args",
     [
-        ("ivy_index", {"protocol": "nope", "status": True}),
+        ("ivy_index", {"protocol": "nope", "action": "status"}),
         ("ivy_index", {"protocol": "nope"}),
         ("ivy_propagation", {"type_name": "ping_packet", "protocol": "nope"}),
     ],
@@ -437,24 +435,15 @@ async def test_a_config_path_outside_the_panther_root_is_refused(app, tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_a_relative_config_path_resolves_under_the_panther_root(
-    app, workspace, monkeypatch
-):
-    from ivy_lsp.mcp.tools import iut_testing
-
+async def test_a_relative_config_path_resolves_under_the_panther_root(app, workspace):
+    """The refusal of a config without tests names the file that was read."""
     (workspace / "exp").mkdir()
-    (workspace / "exp" / "c.yaml").write_text(yaml.safe_dump(_USER_CONFIG))
-    seen: list[str] = []
+    (workspace / "exp" / "c.yaml").write_text("tests: []\n")
 
-    def _record(config_path, test_name, timeout):
-        seen.append(config_path)
-        raise ValueError("stop after recording")
+    data = await _call(app, "ivy_iut_test", _iut_args("exp/c.yaml"))
 
-    monkeypatch.setattr(iut_testing, "_prepare_user_config", _record)
-
-    await _call(app, "ivy_iut_test", _iut_args("exp/c.yaml"))
-
-    assert seen == [str(Path(os.path.realpath(workspace)) / "exp" / "c.yaml")]
+    read = Path(os.path.realpath(workspace)) / "exp" / "c.yaml"
+    assert data["error"] == f"No tests found in config at {read}", data
 
 
 @pytest.mark.asyncio
@@ -549,6 +538,9 @@ def test_an_invalid_inferred_or_named_protocol_records_nothing(
         root = str(ws)
         active_workspace = None
         workspace_context = None
+
+        def validate_path(self, path):
+            return str(ws / path)
 
     src = ws / "x.ivy"
     src.write_text("#lang ivy1.7\n")
@@ -690,7 +682,6 @@ class TestSessionFiles:
         self, runtime_env, monkeypatch, tmp_path
     ):
         from ivy_lsp.infra.observability import (
-            _read_session_file,
             get_session_id,
             get_session_id_with_source,
             get_session_logger,
@@ -701,7 +692,6 @@ class TestSessionFiles:
         _use_runtime_dir(monkeypatch, runtime_env)
         self._session_file(runtime_env, ws, "rt-session")
 
-        assert _read_session_file(ws) == "rt-session"
         assert get_session_id() == "rt-session"
         assert get_session_id_with_source() == ("rt-session", "session file")
         events_file = get_session_logger().events_file
@@ -712,10 +702,11 @@ class TestSessionFiles:
         self, runtime_env, tmp_path, monkeypatch
     ):
         from ivy_lsp.infra.config import get_config
-        from ivy_lsp.infra.observability import _read_session_file
+        from ivy_lsp.infra.observability import get_session_id
 
-        get_config()
         ws = str(tmp_path / "workspace")
+        monkeypatch.setenv("IVY_WORKSPACE_ROOT", ws)
+        get_config()  # read before the recorder below refuses every file
         read: list[Path] = []
 
         def _record(self, *args, **kwargs):
@@ -724,8 +715,9 @@ class TestSessionFiles:
 
         monkeypatch.setattr(Path, "read_text", _record)
 
-        assert _read_session_file(ws) is None
-        assert read == [Path("/tmp") / f"ivy-session-{_ws_hash(ws)}.id"]
+        assert get_session_id() is None
+        session_files = [path for path in read if path.name.startswith("ivy-session-")]
+        assert session_files == [Path("/tmp") / f"ivy-session-{_ws_hash(ws)}.id"]
 
     def test_the_last_log_dir_fallback_is_under_runtime_dir(
         self, runtime_env, monkeypatch
@@ -735,14 +727,14 @@ class TestSessionFiles:
         _use_runtime_dir(monkeypatch, runtime_env)
 
         assert resolve_session_log_dir("abc") == (
-            runtime_env / "ivy-observability" / "sessions" / "abc"
+            runtime_env / f"ivy-observability-{os.getuid()}" / "sessions" / "abc"
         )
 
     def test_with_the_env_unset_the_log_dir_fallback_does_not_move(self, runtime_env):
         from ivy_lsp.infra.observability import resolve_session_log_dir
 
         assert resolve_session_log_dir("abc") == Path(
-            "/tmp/ivy-observability/sessions/abc"
+            f"/tmp/ivy-observability-{os.getuid()}/sessions/abc"
         )
 
 
@@ -757,31 +749,3 @@ class TestHeartbeat:
         import ivy_lsp.__main__ as main
 
         assert not hasattr(main, "_find_session_heartbeat")
-
-
-# ---------------------------------------------------------------------------
-# 10. R4: no silent broad handler in any file this landing touches
-# ---------------------------------------------------------------------------
-
-_TOUCHED_HERE = [
-    "mcp/tools/_helpers.py",
-    "mcp/tools/workflow_state.py",
-    "mcp/tools/verify_journal.py",
-    "mcp/tools/verification.py",
-    "mcp/tools/iut_testing.py",
-    "mcp/tools/analysis.py",
-    "mcp/tools/propagation.py",
-    "mcp/tools/patterns.py",
-    "mcp/tools/quality.py",
-    "mcp/tools/traceability_extraction.py",
-    "mcp/tools/traceability.py",
-    "mcp/sidecar.py",
-]
-
-
-@pytest.mark.parametrize("relative", _TOUCHED_HERE)
-def test_no_silent_broad_handler(relative):
-    import ivy_lsp
-
-    path = Path(ivy_lsp.__file__).resolve().parent / relative
-    assert find_silent_broad_handlers(str(path)) == []

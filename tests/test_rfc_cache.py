@@ -76,6 +76,21 @@ class TestLocalFiles:
         assert entry is not None
         assert entry["text"] == "Local BGP content"
 
+    def test_local_file_whose_name_holds_capitals(self):
+        path = os.path.join(self.local_dir, "MQTT-3.1.1.txt")
+        with open(path, "w") as f:
+            f.write("a kept text")
+
+        entry = self.cache.get_local("MQTT-3.1.1")
+
+        assert entry is not None
+        assert (entry["text"], entry["source"]) == ("a kept text", path)
+
+    def test_local_directory_that_is_not_there(self):
+        gone = os.path.join(self.local_dir, "gone")
+
+        assert RfcCache(local_dir=gone).get_local("rfc4271") is None
+
     def test_local_file_not_found(self):
         assert self.cache.get_local("rfc9999") is None
 

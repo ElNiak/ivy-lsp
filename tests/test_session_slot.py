@@ -24,6 +24,7 @@ import urllib.request
 
 import pytest
 
+from ivy_lsp.infra.config import reset_config
 from ivy_lsp.infra.observability.session import (
     CLAUDE_ABSENT,
     CLAUDE_CONFIRMED,
@@ -46,7 +47,8 @@ _SIDECAR_LOGGER = "ivy_lsp.mcp.sidecar"
 @pytest.fixture
 def runtime_dir(tmp_path, monkeypatch):
     """Both slots live in ``tmp_path`` for the test."""
-    monkeypatch.setattr(sidecar_client, "_runtime_dir", lambda: str(tmp_path))
+    monkeypatch.setenv("IVY_LSP_RUNTIME_DIR", str(tmp_path))
+    reset_config()
     return tmp_path
 
 
@@ -148,7 +150,8 @@ class TestWrite:
         self, tmp_path, monkeypatch, caplog
     ):
         gone = tmp_path / "gone"
-        monkeypatch.setattr(sidecar_client, "_runtime_dir", lambda: str(gone))
+        monkeypatch.setenv("IVY_LSP_RUNTIME_DIR", str(gone))
+        reset_config()
         caplog.set_level(logging.WARNING, logger=_SIDECAR_LOGGER)
 
         path = sidecar._write_session_slot(_ROOT, _PORT, _PID)

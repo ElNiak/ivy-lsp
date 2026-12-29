@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 import os
 import re
 from typing import TYPE_CHECKING, List, Optional
@@ -20,6 +19,7 @@ from ivy_lsp.core.parsing.symbols import IvySymbol
 from ivy_lsp.core.parsing.tiered_extractor import action_signature
 from ivy_lsp.core.patterns import ACTION_SIG_RE, EXPORT_RE, IMPORT_RE
 from ivy_lsp.core.semantic.node_filters import nodes_of_type
+from ivy_lsp.infra.observability import get_logger
 from ivy_lsp.infra.utils import uri_to_path
 from ivy_lsp.infra.utils.name_utils import get_last_component
 from ivy_lsp.infra.utils.position_utils import word_at_position
@@ -29,12 +29,14 @@ from ivy_lsp.infra.utils.symbol_resolver import (
     is_reserved,
     lookup_in_file_scope,
 )
+from ivy_lsp.lsp.navigation.method_call_rows import method_call_rows
 
 if TYPE_CHECKING:
+    from ivy_lsp.core.indexer.workspace_indexer import SymbolLocation
     from ivy_lsp.core.semantic.nodes import TypeNode
     from ivy_lsp.lsp.navigation.library_lookup import LibraryLookup
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 # Map SymbolKind back to Ivy keyword for display.
 _KIND_TO_KEYWORD = {
@@ -61,9 +63,15 @@ _RELATION_SORT_RE = re.compile(r"\s*:\s*bool$")
 #: The line a hover shows when its declaration lies outside the file scope.
 OUTSIDE_FILE_SCOPE = "*Outside this file's scope*"
 
+#: The line a hover shows when a sort's own declaration answers for a member of it
+#: that no row declares; ``member`` is the member's name.
+NO_DECLARATION_FOUND = (
+    "*Member `{member}` of this sort: no declaration of it was found*"
+)
+
 
 def _relative_path(filepath: str) -> str:
-    """Shorten an absolute path to a relative one from protocol-testing/ or ivy/include/."""
+    """Shorten an absolute path to one relative to protocol-testing/ or ivy/include/."""
     for marker in ("protocol-testing/", "ivy/include/"):
         idx = filepath.find(marker)
         if idx != -1:
@@ -131,8 +139,9 @@ def _hover_keyword(symbol: IvySymbol) -> str:
     """The keyword hover writes before a row's name.
 
     The keyword the row's declaration is written with, as its reading recorded
-    it; an action's row keeps ``action``, as the export or import of an action has
-    a row of its own; a row with no recorded keyword reads its kind's word.
+    it (a struct field's row, written with none, holds ``field``); an action's
+    row keeps ``action``, as the export or import of an action has a row of its
+    own; a row with no recorded keyword reads its kind's word.
     """
     if symbol.kind == SymbolKind.Method or not symbol.decl_keyword:
         return _KIND_TO_KEYWORD.get(symbol.kind, "")
@@ -194,7 +203,9 @@ def _signature(symbol: IvySymbol) -> str:
 
 
 def format_hover_content(
-    symbol: Optional[IvySymbol], outside_scope: bool = False
+    symbol: Optional[IvySymbol],
+    outside_scope: bool = False,
+    missing_member: Optional[str] = None,
 ) -> Optional[str]:
     """Format an IvySymbol as a Markdown hover string.
 
@@ -202,6 +213,11 @@ def format_hover_content(
         symbol: The declaration to show; None gives None.
         outside_scope: Whether to say, after where it is defined, that it lies
             outside the hovered file's scope.
+        missing_member: The name of a member of this declaration's sort that the
+            hover was asked for and no row declares; None says nothing of one.
+
+    Returns:
+        The Markdown text, or None for no symbol.
     """
     if symbol is None:
         return None
@@ -217,6 +233,8 @@ def format_hover_content(
             lines.append(f"\n*Defined in: {rel_path}*")
     if outside_scope:
         lines.append(OUTSIDE_FILE_SCOPE)
+    if missing_member is not None:
+        lines.append(NO_DECLARATION_FOUND.format(member=missing_member))
 
     # Show children count for container symbols (objects, modules)
     if symbol.children:
@@ -441,10 +459,25 @@ def _hover_from_library(
     found = library.find(word, filepath)
     if not found:
         return None
-    content = format_hover_content(found[0].symbol)
+    return _library_hover(found[0])
+
+
+def _library_hover(declaration: "SymbolLocation") -> Optional[lsp.Hover]:
+    """Build one library declaration's hover, with a line naming its library file.
+
+    Args:
+        declaration: A library declaration as ``LibraryLookup.find`` gives it, with
+            ``symbol`` and ``filepath``.
+
+    Returns:
+        The hover, or None when the declaration formats to nothing.
+    """
+    content = format_hover_content(declaration.symbol)
     if content is None:
         return None
-    content += f"\n\n*Library declaration* in `{os.path.basename(found[0].filepath)}`"
+    content += (
+        f"\n\n*Library declaration* in `{os.path.basename(declaration.filepath)}`"
+    )
     return lsp.Hover(
         contents=lsp.MarkupContent(kind=lsp.MarkupKind.Markdown, value=content)
     )
@@ -460,12 +493,33 @@ def get_hover_info(
 ) -> Optional[lsp.Hover]:
     """Look up the symbol at the cursor and return a formatted Hover.
 
-    It answers from the file scope first: the word's row when any row of the
-    word lies in the file scope; else a semantic-model node in the file scope;
-    else a library declaration the word names; else a row, then a node,
-    outside the file scope in a related layer, with a line saying so. A row or
-    node outside the file scope in an unrelated layer never answers, and a
-    reserved word takes none, but for a declaration on the cursor's line.
+    A method call through a value (``v.m``, the cursor on ``m`` or on ``v``) shows
+    the row of the member of ``v``'s sort, as the ``CALLS`` edges resolve it, the
+    sort's own member on a sort with variants (``method_call_rows``). When ``v`` is
+    a state variable written with its object path (``st.p.m``, no receiver), the
+    cursor on its last written part (``p``) shows the variable's own row instead,
+    on its first written part (``st``) the member's, and on a part in between
+    (``b`` of ``a.b.p.m``) what the word shows; written unqualified (``p.m`` inside
+    ``st``), its one part shows the member's. Through a struct field chain
+    (``p.payload.value``) the cursor on a field shows that field's row, and a
+    member of a sort Ivy instantiates from the library (``vector[t].append``) the
+    protocol's own row of it, else the library's declaration, marked as the
+    library's step marks it. Not in a module's body (a stated limitation, D33): the
+    edges resolve such a call once per copy, and there the word's own rows answer,
+    ranked as any word's. Any other word answers from the file scope first: the
+    word's row when any row of the word lies in the file scope; else a
+    semantic-model node in the file scope; else a library declaration the word
+    names; else a row, then a node, outside the file scope in a related layer, with
+    a line saying so. A row or node outside the file scope in an unrelated layer
+    never answers, and a reserved word takes none, but for a declaration on the
+    cursor's line.
+
+    Where a method call's walk knows the sort it has reached and no row holds the
+    next name, the files that declare the sort are parsed first, one after another
+    until a member row holds it; those parses are for the walk alone, and the
+    index keeps the files' rows as it had them. When no row of any kind holds the
+    name even then, the sort's own row is shown, with a line saying that no
+    declaration of the member was found (``NO_DECLARATION_FOUND``).
 
     Args:
         indexer: The workspace indexer to query.
@@ -487,6 +541,24 @@ def get_hover_info(
         return None
 
     scope = FileScope.of(indexer, filepath)
+    # A method call through a value shows the member of its receiver's sort.
+    members = method_call_rows(
+        indexer, filepath, position, source_lines, scope, library
+    )
+    if members.library and members.rows:
+        # A library declaration that formats to nothing falls through to the word.
+        library_hover = _library_hover(members.rows[0])
+        if library_hover is not None:
+            return library_hover
+    elif members.rows:
+        return _row_hover(
+            members.rows[0],
+            filepath,
+            position,
+            indexer,
+            semantic_model,
+            missing_member=members.missing,
+        )
     # The declaration on the cursor's line first, then a declaration before a
     # statement, the nearest by scope, the first by place; behind the wall.
     rows = rank_label_rows(
@@ -523,9 +595,12 @@ def _row_hover(
     indexer,
     semantic_model,
     outside_scope: bool = False,
+    missing_member: Optional[str] = None,
 ) -> Optional[lsp.Hover]:
     """Build one row's hover, with the cursor line's RFC requirement and mirrors."""
-    content = format_hover_content(row.symbol, outside_scope=outside_scope)
+    content = format_hover_content(
+        row.symbol, outside_scope=outside_scope, missing_member=missing_member
+    )
     if content is None:
         return None
 

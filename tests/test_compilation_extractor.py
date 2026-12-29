@@ -11,8 +11,6 @@ from __future__ import annotations
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
 
-import pytest
-
 from ivy_lsp.core.compilation.ir import (
     ActionIR,
     CompiledModuleIR,
@@ -438,7 +436,8 @@ class TestExtractSymbols:
 
     def test_flag_follows_ivys_own_sort_objects(self):
         """Read the flag on Ivy's own sort and symbol objects, not on doubles."""
-        il = pytest.importorskip("ivy.ivy_logic")
+        from ivy import ivy_logic as il
+
         from ivy_lsp.core.compilation.extractor import extract_compiled_module_ir
 
         node = il.UninterpretedSort("node")
@@ -682,7 +681,8 @@ class TestExtractMixins:
 
     def test_a_real_ivy_mixin_names_its_target(self):
         """Ivy's own MixinDef gives the target's declared name, not a method's repr."""
-        ia = pytest.importorskip("ivy.ivy_ast")
+        from ivy import ivy_ast as ia
+
         from ivy_lsp.core.compilation.extractor import extract_compiled_module_ir
         from ivy_lsp.core.parsing.parser_session import IvyParserWrapper
 

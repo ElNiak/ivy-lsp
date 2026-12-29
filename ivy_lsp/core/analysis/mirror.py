@@ -7,7 +7,6 @@ and tester role for a single test file.
 
 from __future__ import annotations
 
-import logging
 import os
 import threading
 from collections import defaultdict
@@ -15,7 +14,9 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Dict, FrozenSet, Iterable, List, Optional, Set
 
-logger = logging.getLogger(__name__)
+from ivy_lsp.infra.observability import get_logger
+
+logger = get_logger(__name__)
 
 
 class MirrorRole(str, Enum):

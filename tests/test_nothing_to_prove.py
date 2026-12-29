@@ -24,16 +24,30 @@ from unittest.mock import patch
 
 import pytest
 
+from ivy_lsp.core.ivy_run import IvyRunner, ServerInterpreter
 from ivy_lsp.infra.utils.ivy_output import parse_check_results
 from ivy_lsp.mcp import outcome as _outcome
 from ivy_lsp.mcp.tools import verification, verify_journal
 from ivy_lsp.mcp.tools.verify_journal import journal_verify_result, verify_result_events
-from tests.test_action_fan_out import _by_action, _fan_out, _registered_with_probe
-from tests.test_isolate_fanout import _check_run as _isolate_run
-from tests.test_isolate_fanout import _payload, _register, _stub_checks, _timeout_run
-from tests.test_per_action_verify import _check_run as _action_run
-from tests.test_per_action_verify import _checkable
-from tests.test_verify_journal import _activate, _Ctx, _journal_entries, _state_dir
+from tests.helpers.journal_state import (
+    JournalContext,
+    activate_workflow,
+    journal_entries,
+    journal_state_dir,
+)
+from tests.helpers.verify_runs import (
+    check_run,
+    checkable_isolate,
+    checks_by_action,
+    checks_by_isolate,
+    timeout_run,
+)
+from tests.helpers.verify_tool import (
+    fan_out_actions,
+    payload_or_header,
+    registered_verify_listing,
+    registered_with_probe,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -47,7 +61,7 @@ def _entry(name: str, passed: int = 0, failed: int = 0) -> dict:
 
 
 def _completed(*entries: dict) -> dict:
-    """A completed ``run_ivy_check`` result over *entries*."""
+    """A completed check's result over *entries*."""
     failed = sum(e["failed"] for e in entries)
     return {
         "success": failed == 0,
@@ -60,6 +74,8 @@ def _completed(*entries: dict) -> dict:
         },
         "raw_output": "".join(f"Isolate {e['name']}:\n" for e in entries) + "OK\n",
         "duration_seconds": 0.01,
+        "timed_out": False,
+        "cannot_run": False,
     }
 
 
@@ -109,7 +125,7 @@ def test_an_extract_prints_no_header_and_stays_empty_scope():
     assert _witness(out) == []
 
 
-def test_a_per_action_run_with_nothing_to_prove_reads_r11s_action_form():
+def test_a_per_action_run_with_nothing_to_prove_reads_the_action_form():
     result = _completed(_entry("c"))
     out = _outcome.compute_verify_outcome(result, "c", requested_action="go")
     assert (out["status"], out["reason"]) == (_outcome.VACUOUS, "no_obligations")
@@ -246,21 +262,23 @@ async def test_through_the_tool_a_pass_and_an_empty_isolate_pass_with_no_error_s
 ):
     """The real merge: ``success`` follows the folded PASS, and P1's summary."""
     names = ["idx.iso", "bgp_keepalive_message_serdes.iso", SERDES]
-    ivy_verify, _ = _register(tmp_path, names)
-    stub = _stub_checks(
+    ivy_verify, _ = registered_verify_listing(tmp_path, names)
+    stub = checks_by_isolate(
         {
-            "idx.iso": _isolate_run("idx.iso", passed=5),
-            "bgp_keepalive_message_serdes.iso": _isolate_run(
+            "idx.iso": check_run("idx.iso", passed=5),
+            "bgp_keepalive_message_serdes.iso": check_run(
                 "bgp_keepalive_message_serdes.iso", passed=0
             ),
-            SERDES: _isolate_run(SERDES, passed=0),
+            SERDES: check_run(SERDES, passed=0),
         }
     )
     with (
-        patch.object(verification, "shared_ivy_check", stub),
-        patch.object(verification, "ivy_entry_importable", return_value=True),
+        patch.object(IvyRunner, "check", stub),
+        patch.object(ServerInterpreter, "importable", return_value=True),
     ):
-        data = _payload(await ivy_verify(relative_path="entry.ivy", fan_out=True))
+        data = payload_or_header(
+            await ivy_verify(relative_path="entry.ivy", fan_out=True)
+        )
 
     out = data["outcome"]
     assert out["status"] == _outcome.PASS
@@ -277,15 +295,17 @@ async def test_through_the_tool_a_pass_and_an_empty_isolate_pass_with_no_error_s
 async def test_through_the_tool_a_timeout_beside_an_empty_isolate_is_incomplete(
     tmp_path,
 ):
-    ivy_verify, _ = _register(tmp_path, ["a.iso", "b.iso"])
-    stub = _stub_checks(
-        {"a.iso": _isolate_run("a.iso", passed=0), "b.iso": _timeout_run("b.iso")}
+    ivy_verify, _ = registered_verify_listing(tmp_path, ["a.iso", "b.iso"])
+    stub = checks_by_isolate(
+        {"a.iso": check_run("a.iso", passed=0), "b.iso": timeout_run("b.iso")}
     )
     with (
-        patch.object(verification, "shared_ivy_check", stub),
-        patch.object(verification, "ivy_entry_importable", return_value=True),
+        patch.object(IvyRunner, "check", stub),
+        patch.object(ServerInterpreter, "importable", return_value=True),
     ):
-        data = _payload(await ivy_verify(relative_path="entry.ivy", fan_out=True))
+        data = payload_or_header(
+            await ivy_verify(relative_path="entry.ivy", fan_out=True)
+        )
     out = data["outcome"]
     assert (out["status"], out["reason"]) == (_outcome.INCOMPLETE, "timeout")
     assert _witness(out) == ["a.iso"]
@@ -299,11 +319,11 @@ async def test_through_the_tool_a_timeout_beside_an_empty_isolate_is_incomplete(
 
 
 async def test_the_action_fold_passes_over_an_action_with_nothing_to_prove(tmp_path):
-    ivy_verify, _, _ = await _registered_with_probe(
-        tmp_path, {"c": _checkable("a", "b")}
+    ivy_verify, _, _ = await registered_with_probe(
+        tmp_path, {"c": checkable_isolate("a", "b")}
     )
-    stub = _by_action({"a": _action_run("c"), "b": _action_run("c", passed=0)})
-    data = await _fan_out(ivy_verify, stub)
+    stub = checks_by_action({"a": check_run("c"), "b": check_run("c", passed=0)})
+    data = await fan_out_actions(ivy_verify, stub)
     out = data["outcome"]
     assert (out["status"], out["mode"]) == (_outcome.PASS, "action_fan_out")
     assert out["detail"] == (
@@ -318,13 +338,13 @@ async def test_the_action_fold_passes_over_an_action_with_nothing_to_prove(tmp_p
 
 
 async def test_an_action_fold_with_every_action_empty_is_vacuous(tmp_path):
-    ivy_verify, _, _ = await _registered_with_probe(
-        tmp_path, {"c": _checkable("a", "b")}
+    ivy_verify, _, _ = await registered_with_probe(
+        tmp_path, {"c": checkable_isolate("a", "b")}
     )
-    stub = _by_action(
-        {"a": _action_run("c", passed=0), "b": _action_run("c", passed=0)}
+    stub = checks_by_action(
+        {"a": check_run("c", passed=0), "b": check_run("c", passed=0)}
     )
-    data = await _fan_out(ivy_verify, stub)
+    data = await fan_out_actions(ivy_verify, stub)
     out = data["outcome"]
     assert (out["status"], out["reason"]) == (_outcome.VACUOUS, "no_obligations")
     assert out["detail"] == (
@@ -359,11 +379,11 @@ def test_a_single_per_action_run_with_nothing_to_prove_journals_its_action():
 def test_a_fan_out_sub_run_on_an_empty_isolate_writes_no_row_and_names_it(
     tmp_path: Path,
 ):
-    state_path = _state_dir(tmp_path)
-    _activate(state_path)
+    state_path = journal_state_dir(tmp_path)
+    activate_workflow(state_path)
     result = _completed(_entry(SERDES))
     warnings = journal_verify_result(
-        _Ctx(root=str(tmp_path)),
+        JournalContext(root=str(tmp_path)),
         "protocol-testing/bgp/bgp_tests/x.ivy",
         SERDES,
         result,
@@ -371,17 +391,17 @@ def test_a_fan_out_sub_run_on_an_empty_isolate_writes_no_row_and_names_it(
         fan_out_sub_run=True,
     )
     assert warnings == [f"{_NOT_JOURNALLED}isolate '{SERDES}' holds nothing to prove"]
-    assert _journal_entries(state_path) == []
+    assert journal_entries(state_path) == []
     assert "journal_event_ids" not in result
 
 
 def test_a_per_action_fan_out_sub_run_with_nothing_to_prove_names_its_action(
     tmp_path: Path,
 ):
-    state_path = _state_dir(tmp_path)
-    _activate(state_path)
+    state_path = journal_state_dir(tmp_path)
+    activate_workflow(state_path)
     warnings = journal_verify_result(
-        _Ctx(root=str(tmp_path)),
+        JournalContext(root=str(tmp_path)),
         "protocol-testing/bgp/bgp_tests/x.ivy",
         "c",
         _completed(_entry("c")),
@@ -392,14 +412,14 @@ def test_a_per_action_fan_out_sub_run_with_nothing_to_prove_names_its_action(
     assert warnings == [
         f"{_NOT_JOURNALLED}action b of isolate c holds nothing to prove"
     ]
-    assert _journal_entries(state_path) == []
+    assert journal_entries(state_path) == []
 
 
 def test_a_fan_out_sub_run_with_checks_still_journals_its_rows(tmp_path: Path):
-    state_path = _state_dir(tmp_path)
-    _activate(state_path)
+    state_path = journal_state_dir(tmp_path)
+    activate_workflow(state_path)
     warnings = journal_verify_result(
-        _Ctx(root=str(tmp_path)),
+        JournalContext(root=str(tmp_path)),
         "protocol-testing/bgp/bgp_tests/x.ivy",
         "idx.iso",
         _completed(_entry("idx.iso", passed=3)),
@@ -407,19 +427,19 @@ def test_a_fan_out_sub_run_with_checks_still_journals_its_rows(tmp_path: Path):
         fan_out_sub_run=True,
     )
     assert warnings == []
-    assert [e["payload"] for e in _journal_entries(state_path)] == [
+    assert [e["payload"] for e in journal_entries(state_path)] == [
         {"status": "PASS", "isolate": "idx.iso"}
     ]
 
 
 async def test_the_isolate_fan_out_journals_each_sub_run_as_a_sub_run(tmp_path):
     """Both empties are warned about by name; the dedupe keeps one each."""
-    ivy_verify, _ = _register(tmp_path, ["idx.iso", "a.iso", "b.iso"])
-    stub = _stub_checks(
+    ivy_verify, _ = registered_verify_listing(tmp_path, ["idx.iso", "a.iso", "b.iso"])
+    stub = checks_by_isolate(
         {
-            "idx.iso": _isolate_run("idx.iso", passed=2),
-            "a.iso": _isolate_run("a.iso", passed=0),
-            "b.iso": _isolate_run("b.iso", passed=0),
+            "idx.iso": check_run("idx.iso", passed=2),
+            "a.iso": check_run("a.iso", passed=0),
+            "b.iso": check_run("b.iso", passed=0),
         }
     )
     calls: list[dict] = []
@@ -430,11 +450,13 @@ async def test_the_isolate_fan_out_journals_each_sub_run_as_a_sub_run(tmp_path):
         return real(*args, **kwargs)
 
     with (
-        patch.object(verification, "shared_ivy_check", stub),
-        patch.object(verification, "ivy_entry_importable", return_value=True),
+        patch.object(IvyRunner, "check", stub),
+        patch.object(ServerInterpreter, "importable", return_value=True),
         patch.object(verify_journal, "journal_verify_result", _spy),
     ):
-        data = _payload(await ivy_verify(relative_path="entry.ivy", fan_out=True))
+        data = payload_or_header(
+            await ivy_verify(relative_path="entry.ivy", fan_out=True)
+        )
 
     assert [c.get("fan_out_sub_run") for c in calls] == [True, True, True]
     warnings = data["warnings"]
@@ -443,10 +465,10 @@ async def test_the_isolate_fan_out_journals_each_sub_run_as_a_sub_run(tmp_path):
 
 
 async def test_the_action_fan_out_journals_each_sub_run_as_a_sub_run(tmp_path):
-    ivy_verify, _, _ = await _registered_with_probe(
-        tmp_path, {"c": _checkable("a", "b")}
+    ivy_verify, _, _ = await registered_with_probe(
+        tmp_path, {"c": checkable_isolate("a", "b")}
     )
-    stub = _by_action({"a": _action_run("c"), "b": _action_run("c", passed=0)})
+    stub = checks_by_action({"a": check_run("c"), "b": check_run("c", passed=0)})
     calls: list[dict] = []
     real = verify_journal.journal_verify_result
 
@@ -455,7 +477,7 @@ async def test_the_action_fan_out_journals_each_sub_run_as_a_sub_run(tmp_path):
         return real(*args, **kwargs)
 
     with patch.object(verify_journal, "journal_verify_result", _spy):
-        data = await _fan_out(ivy_verify, stub)
+        data = await fan_out_actions(ivy_verify, stub)
 
     assert [c.get("fan_out_sub_run") for c in calls] == [True, True]
     assert (

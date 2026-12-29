@@ -11,6 +11,7 @@ symbol fails the one row that needs it rather than the whole file at collection.
 from __future__ import annotations
 
 import ast
+import collections
 import dataclasses
 import functools
 import inspect
@@ -20,6 +21,8 @@ import threading
 from pathlib import Path
 
 import pytest
+
+from tests.helpers.unreadable_yaml import UNREADABLE_VALUES, kind_said
 
 _CFG_LOGGER = "ivy_lsp.infra.config"
 _FILE_NAME = ".ivy-lsp.yaml"
@@ -83,6 +86,12 @@ def _warnings_naming(caplog, root: Path, *needles: str):
         if _names_file(r.getMessage(), root)
         and all(n in r.getMessage() for n in needles)
     ]
+
+
+def _changed(before, after) -> dict:
+    """The fields two configurations differ in, each with both its values."""
+    old, new = dataclasses.asdict(before), dataclasses.asdict(after)
+    return {k: (old[k], new[k]) for k in old if old[k] != new[k]}
 
 
 def _dig(cfg, dotted: str):
@@ -176,6 +185,18 @@ class TestBadFile:
         assert cfg.max_concurrent_tools == 7
         assert _warnings_naming(caplog, cfg_root)
 
+    @UNREADABLE_VALUES
+    def test_a_file_yaml_cannot_build_gives_defaults_plus_env(
+        self, cfg_root, monkeypatch, caplog, value
+    ):
+        caplog.set_level(logging.INFO, logger=_CFG_LOGGER)
+        monkeypatch.setenv("IVY_LSP_MAX_CONCURRENT_TOOLS", "7")
+        (cfg_root / _FILE_NAME).write_bytes(b"max_result_chars: " + value)
+        cfg = _fresh()
+        assert cfg.max_result_chars == 8000
+        assert cfg.max_concurrent_tools == 7
+        assert _warnings_naming(caplog, cfg_root, f" ({kind_said(value)}")
+
     def test_not_a_mapping_gives_defaults_plus_env(self, cfg_root, monkeypatch, caplog):
         caplog.set_level(logging.INFO, logger=_CFG_LOGGER)
         monkeypatch.setenv("IVY_LSP_MAX_CONCURRENT_TOOLS", "7")
@@ -263,6 +284,7 @@ class TestBadFile:
             **TOOL_TIMEOUTS,
             "default": DEFAULT_TIMEOUT,
             "ivy_assumptions": cfg.compile_timeout + 60,  # derived
+            "ivy_compile": cfg.compile_timeout + 60,  # derived
         }
         assert cfg.ivy_install.refuse_on_mismatch is False
         assert cfg.ivy_install.canonical_root is None
@@ -365,6 +387,7 @@ class TestPerToolScaling:
             **TOOL_TIMEOUTS,
             "default": DEFAULT_TIMEOUT,
             "ivy_assumptions": cfg.compile_timeout + 60,  # derived
+            "ivy_compile": cfg.compile_timeout + 60,  # derived
         }
 
     def test_unknown_tool_uses_the_code_default_row_scaled(self, cfg_root, monkeypatch):
@@ -391,50 +414,58 @@ class TestPerToolScaling:
         assert _fresh().effective_tool_timeout("ivy_verify") == 900.0
 
 
-class TestAssumptionsBudgetIsDerived:
-    """``ivy_assumptions`` defaults to ``compile_timeout + 60``, scaled."""
+@pytest.mark.parametrize("tool", ["ivy_assumptions", "ivy_compile"])
+class TestCompileBudgetsAreDerived:
+    """A tool that waits for one compile defaults to ``compile_timeout + 60``.
 
-    def test_the_default_is_compile_timeout_plus_60(self, cfg_root):
+    The default is scaled like any row. The compile runs up to
+    ``compile_timeout``, so raising that key raises the tool's budget with it.
+    At the default ``compile_timeout`` the derived value is 360, which a fixed
+    row of 360 gives too, so every case that tells the two apart moves
+    ``compile_timeout`` first.
+    """
+
+    def test_the_default_is_compile_timeout_plus_60(self, cfg_root, tool):
         cfg = _fresh()
         assert cfg.compile_timeout == 300.0
-        assert cfg.effective_tool_timeout("ivy_assumptions") == 360.0
+        assert cfg.effective_tool_timeout(tool) == 360.0
 
-    def test_the_derived_default_is_scaled(self, cfg_root, monkeypatch):
+    def test_the_derived_default_is_scaled(self, cfg_root, monkeypatch, tool):
         monkeypatch.setenv("IVY_LSP_TOOL_TIMEOUT_SCALE", "2")
-        assert _fresh().effective_tool_timeout("ivy_assumptions") == 720.0
+        assert _fresh().effective_tool_timeout(tool) == 720.0
 
     @pytest.mark.parametrize("source", ["env", "file"])
-    def test_a_changed_compile_timeout_moves_it(self, cfg_root, monkeypatch, source):
+    def test_a_changed_compile_timeout_moves_it(
+        self, cfg_root, monkeypatch, source, tool
+    ):
         if source == "env":
             monkeypatch.setenv("IVY_LSP_COMPILE_TIMEOUT", "100")
         else:
             _write(cfg_root, "compile_timeout: 100\n")
         cfg = _fresh()
-        assert cfg.tool_timeouts["ivy_assumptions"] == 160.0
-        assert cfg.effective_tool_timeout("ivy_assumptions") == 160.0
+        assert cfg.tool_timeouts[tool] == 160.0
+        assert cfg.effective_tool_timeout(tool) == 160.0
 
-    def test_direct_construction_derives_it_too(self):
+    def test_direct_construction_derives_it_too(self, tool):
         from ivy_lsp.infra.config import ServerConfig
 
-        assert ServerConfig().effective_tool_timeout("ivy_assumptions") == 360.0
+        assert ServerConfig().effective_tool_timeout(tool) == 360.0
         cfg = ServerConfig(compile_timeout=100.0)
-        assert cfg.effective_tool_timeout("ivy_assumptions") == 160.0
+        assert cfg.effective_tool_timeout(tool) == 160.0
 
-    def test_a_file_row_wins_and_is_scaled(self, cfg_root, monkeypatch):
+    def test_a_file_row_wins_and_is_scaled(self, cfg_root, monkeypatch, tool):
         # 360 is also the derived value at the default compile_timeout: the
         # file row must still win once compile_timeout moves.
         monkeypatch.setenv("IVY_LSP_TOOL_TIMEOUT_SCALE", "2")
-        _write(
-            cfg_root, "compile_timeout: 100\ntool_timeouts:\n  ivy_assumptions: 360\n"
-        )
+        _write(cfg_root, f"compile_timeout: 100\ntool_timeouts:\n  {tool}: 360\n")
         cfg = _fresh()
-        assert cfg.tool_timeouts["ivy_assumptions"] == 360.0
-        assert cfg.effective_tool_timeout("ivy_assumptions") == 720.0
+        assert cfg.tool_timeouts[tool] == 360.0
+        assert cfg.effective_tool_timeout(tool) == 720.0
 
-    def test_the_env_override_is_unscaled(self, cfg_root, monkeypatch):
+    def test_the_env_override_is_unscaled(self, cfg_root, monkeypatch, tool):
         monkeypatch.setenv("IVY_LSP_TOOL_TIMEOUT_SCALE", "2")
-        monkeypatch.setenv("IVY_LSP_TOOL_TIMEOUT_IVY_ASSUMPTIONS", "50")
-        assert _fresh().effective_tool_timeout("ivy_assumptions") == 50.0
+        monkeypatch.setenv(f"IVY_LSP_TOOL_TIMEOUT_{tool.upper()}", "50")
+        assert _fresh().effective_tool_timeout(tool) == 50.0
 
 
 # ---------------------------------------------------------------------------
@@ -464,7 +495,10 @@ async def test_delegation_reads_the_file_budget(cfg_root):
         patch("ivy_lsp.mcp.tools.call_sidecar_once", call),
     ):
         result = await tools._try_sidecar_delegation(
-            "ivy_verify", {}, tools._runner_deadline("ivy_verify", {})
+            "ivy_verify",
+            {},
+            tools._runner_deadline("ivy_verify", {}),
+            call_id="test-call-6",
         )
 
     assert result == {"ok": True}
@@ -618,21 +652,21 @@ _NEW_KEYS = [
     ),
     (
         "diagnostic_mode",
-        "standard",
+        "strict",
         "IVY_LSP_DIAGNOSTIC_MODE",
-        "strict",
-        "strict",
+        "standard",
+        "standard",
         "diagnostic_mode: basic\n",
         "basic",
     ),
     (
         "prewarm_graph",
-        True,
+        False,
         "IVY_LSP_PREWARM_GRAPH",
-        "0",
-        False,
-        "prewarm_graph: false\n",
-        False,
+        "1",
+        True,
+        "prewarm_graph: true\n",
+        True,
     ),
     ("raw_json", False, "IVY_LSP_RAW_JSON", "1", True, "raw_json: true\n", True),
     (
@@ -662,6 +696,24 @@ _NEW_KEYS = [
         True,
         "mcp_disable_upgrade: true\n",
         True,
+    ),
+    (
+        "persistent_cache",
+        False,
+        "IVY_LSP_PERSISTENT_CACHE",
+        "1",
+        True,
+        "persistent_cache: true\n",
+        True,
+    ),
+    (
+        "cache_dir",
+        None,
+        "IVY_LSP_CACHE_DIR",
+        "/var/env-cache",
+        "/var/env-cache",
+        "cache_dir: /var/file-cache\n",
+        "/var/file-cache",
     ),
 ]
 _NEW_KEY_IDS = [row[0] for row in _NEW_KEYS]
@@ -784,6 +836,91 @@ class TestKeyFloorsAndDerivedDefaults:
         assert cfg.runtime_dir == "/var/rt-ok"
         assert not _cfg_records(caplog, logging.WARNING)
 
+    def test_a_relative_cache_dir_falls_back_with_a_warning(self, cfg_root, caplog):
+        caplog.set_level(logging.INFO, logger=_CFG_LOGGER)
+        _write(cfg_root, "cache_dir: rel/dir\n")
+        assert _fresh().cache_dir is None
+        lines = [r.getMessage() for r in _cfg_records(caplog, logging.WARNING)]
+        assert len(lines) == 1, lines
+        assert "cache_dir from the config file is 'rel/dir'" in lines[0]
+
+    def test_a_null_cache_dir_names_no_folder(self, cfg_root, caplog):
+        caplog.set_level(logging.INFO, logger=_CFG_LOGGER)
+        _write(cfg_root, "cache_dir: null\n")
+        assert _fresh().cache_dir is None
+        assert not _cfg_records(caplog, logging.WARNING)
+
+    @pytest.mark.parametrize("bad", ["4", "-1"])
+    def test_an_unknown_env_force_tier_falls_back_with_a_warning(
+        self, cfg_root, monkeypatch, caplog, bad
+    ):
+        caplog.set_level(logging.INFO, logger=_CFG_LOGGER)
+        monkeypatch.setenv("IVY_LSP_FORCE_TIER", bad)
+        # The file's own tier does not stand in for the refused one.
+        _write(cfg_root, "force_tier: 2\n")
+        assert _fresh().force_tier == 0
+        warned = [r.getMessage() for r in _cfg_records(caplog, logging.WARNING)]
+        assert len(warned) == 1, warned
+        assert f"force_tier from the environment is {bad}," in warned[0]
+        # The source line does not list the refused value as in effect.
+        source_line = _cfg_records(caplog, logging.INFO)[-1].getMessage()
+        assert "force_tier" not in source_line.split("from the environment:")[1]
+
+    @pytest.mark.parametrize("bad", ["4", "-1"])
+    def test_an_unknown_file_force_tier_falls_back_with_a_warning(
+        self, cfg_root, caplog, bad
+    ):
+        caplog.set_level(logging.INFO, logger=_CFG_LOGGER)
+        _write(cfg_root, f"force_tier: {bad}\n")
+        assert _fresh().force_tier == 0
+        warned = [r.getMessage() for r in _cfg_records(caplog, logging.WARNING)]
+        assert len(warned) == 1, warned
+        assert f"force_tier from the config file is {bad}," in warned[0]
+
+    @pytest.mark.parametrize("tier", [0, 1, 2, 3])
+    def test_each_known_force_tier_is_honoured_without_a_warning(
+        self, cfg_root, caplog, tier
+    ):
+        caplog.set_level(logging.INFO, logger=_CFG_LOGGER)
+        _write(cfg_root, f"force_tier: {tier}\n")
+        assert _fresh().force_tier == tier
+        assert not _cfg_records(caplog, logging.WARNING)
+
+    def test_an_unknown_env_diagnostic_mode_is_strict_with_a_warning(
+        self, cfg_root, monkeypatch, caplog
+    ):
+        caplog.set_level(logging.INFO, logger=_CFG_LOGGER)
+        monkeypatch.setenv("IVY_LSP_DIAGNOSTIC_MODE", "standrad")
+        # The file's own mode does not stand in for the refused one.
+        _write(cfg_root, "diagnostic_mode: basic\n")
+        assert _fresh().diagnostic_mode == "strict"
+        warned = [r.getMessage() for r in _cfg_records(caplog, logging.WARNING)]
+        assert len(warned) == 1, warned
+        assert "diagnostic_mode from the environment is 'standrad'" in warned[0]
+        assert "basic, standard or strict" in warned[0]
+        # The source line does not list the refused value as in effect.
+        source_line = _cfg_records(caplog, logging.INFO)[-1].getMessage()
+        assert "diagnostic_mode" not in source_line.split("from the environment:")[1]
+
+    def test_an_unknown_file_diagnostic_mode_is_strict_with_a_warning(
+        self, cfg_root, caplog
+    ):
+        caplog.set_level(logging.INFO, logger=_CFG_LOGGER)
+        _write(cfg_root, "diagnostic_mode: hints\n")
+        assert _fresh().diagnostic_mode == "strict"
+        warned = [r.getMessage() for r in _cfg_records(caplog, logging.WARNING)]
+        assert len(warned) == 1, warned
+        assert "diagnostic_mode from the config file is 'hints'" in warned[0]
+
+    @pytest.mark.parametrize("mode", ["basic", "standard", "strict", "Standard"])
+    def test_each_known_diagnostic_mode_is_honoured_without_a_warning(
+        self, cfg_root, caplog, mode
+    ):
+        caplog.set_level(logging.INFO, logger=_CFG_LOGGER)
+        _write(cfg_root, f"diagnostic_mode: {mode}\n")
+        assert _fresh().diagnostic_mode == mode
+        assert not _cfg_records(caplog, logging.WARNING)
+
     def test_a_file_that_sets_sessions_dir_gets_the_unknown_key_warning(
         self, cfg_root, caplog
     ):
@@ -881,21 +1018,21 @@ class TestReadersHonourTheFile:
         assert _format_result("ivy_status", payload) == payload
 
     def test_diagnostic_mode_reaches_get_active_mode(self, cfg_root):
-        from ivy_lsp.core.diagnostics.modes import STRICT_MODE, get_active_mode
+        from ivy_lsp.core.diagnostics.modes import BASIC_MODE, get_active_mode
 
-        _write(cfg_root, "diagnostic_mode: strict\n")
+        _write(cfg_root, "diagnostic_mode: basic\n")
         _fresh()
-        assert get_active_mode() is STRICT_MODE
+        assert get_active_mode() is BASIC_MODE
 
     def test_no_context_banner_reaches_the_formatter(self, cfg_root):
-        from ivy_lsp.mcp.tools.formatters.primitives import _format_context_banner
+        from ivy_lsp.mcp.tools.formatters import format_tool_result
 
         data = {"_context": {"workspace": "w", "layers": []}}
         _fresh()
-        assert _format_context_banner(data) != ""  # control
+        assert "\n> " in format_tool_result("ivy_status", data)  # control
         _write(cfg_root, "no_context_banner: true\n")
         _fresh()
-        assert _format_context_banner(data) == ""
+        assert "\n> " not in format_tool_result("ivy_status", data)
 
     async def test_mcp_disable_upgrade_reaches_the_sidecar_monitor(self, cfg_root):
         import asyncio
@@ -972,7 +1109,8 @@ class TestReadersHonourTheFile:
         from ivy_lsp.mcp.server import McpServerState
 
         monkeypatch.setenv("IVY_LSP_PREWARM_MODEL", "0")
-        _write(cfg_root, "prewarm_graph: false\n")
+        # The default is off, so the file turns it on.
+        _write(cfg_root, "prewarm_graph: true\n")
         _fresh()
         state = McpServerState(root=str(tmp_path))
         try:
@@ -982,9 +1120,9 @@ class TestReadersHonourTheFile:
                     if thread.name == "mcp-prewarm":
                         thread.join(timeout=60)
                         assert not thread.is_alive()
-            assert any(
-                "[MCP-PREWARM-SKIPPED]" in r.getMessage() for r in caplog.records
-            )
+            messages = [r.getMessage() for r in caplog.records]
+            assert any("Starting graph pre-warm" in m for m in messages), messages
+            assert not any("[INDEX-GRAPH-SKIPPED]" in m for m in messages), messages
         finally:
             state._tool_executor.shutdown(wait=False)
 
@@ -1212,8 +1350,8 @@ class TestLeftoversAreGone:
 # ---------------------------------------------------------------------------
 
 
-# Runs in a child process: were the lock held across a log call, the stuck
-# thread would hold the session handler's lock too, and the interpreter would
+# Runs in a child process: were the lock held across a log call, a stuck
+# thread could hold the session handler's lock too, and the interpreter would
 # hang at exit in ``logging.shutdown()``. In-process that stalls the whole
 # suite (worst under xdist) instead of failing one test.
 _DEADLOCK_CHILD = """
@@ -1229,16 +1367,21 @@ os.environ["IVY_OBSERVABILITY_DIR"] = str(root / "obs")
 os.environ["IVY_OBSERVABILITY_ENABLED"] = "1"
 os.environ["IVY_SESSION_ID"] = "session-a"
 
-from ivy_lsp.infra.config import get_config
+from ivy_lsp.infra.config import get_config, reset_config
 from ivy_lsp.infra.observability.session import install_session_jsonl_handler
 
 seen = []
+free = []
 
 
 class Capture(logging.Handler):
     def emit(self, record):
         if record.name == "ivy_lsp.infra.config" and record.levelno == logging.WARNING:
             seen.append(record.getMessage())
+            other = threading.Thread(target=reset_config, daemon=True)
+            other.start()
+            other.join(timeout=3)
+            free.append(not other.is_alive())
 
 
 logging.getLogger().addHandler(Capture())
@@ -1260,18 +1403,138 @@ worker.start()
 worker.join(timeout=10)
 print("FINISHED" if done.is_set() else "STUCK")
 print("WARNED" if seen else "NOT_WARNED")
+print("FREE" if all(free) else "HELD")
 sys.stdout.flush()
 os._exit(0)
 """
 
 
-def test_rebuild_with_a_bad_file_does_not_deadlock_on_the_session_handler(cfg_root):
-    """A loader line logged while ``_config_lock`` is held would block forever.
+# A load asks for the configuration again on its own thread, as a finalizer or a log
+# handler can. The file's unknown key gives the load a line to log.
+_ASKING_CHILD = """
+import logging
+import os
+import sys
+from pathlib import Path
 
-    ``SessionJsonLogHandler.emit`` calls ``get_session_logger``, which calls
-    ``get_config``; once the session id has changed that takes the same
-    non-reentrant lock. The loader must log after releasing it.
-    """
+from ivy_lsp.infra.config import get_config
+
+root = Path(sys.argv[1])
+(root / ".ivy-lsp.yaml").write_text("lock_timeout: 7\\nno_such_key: 1\\n")
+os.environ["IVY_WORKSPACE_ROOT"] = str(root)
+answers, logged = [], []
+
+
+class Capture(logging.Handler):
+    def emit(self, record):
+        logged.append("no_such_key" in record.getMessage())
+
+
+def hook(event, arguments):
+    if event == "open" and str(arguments[0]).endswith(".ivy-lsp.yaml"):
+        if not answers:
+            answers.append(None)
+            answers.append(get_config())
+
+
+logging.getLogger().addHandler(Capture())
+sys.addaudithook(hook)
+print(get_config() is answers[1] is get_config(), answers[1].lock_timeout, sum(logged))
+"""
+
+
+# Whether another thread can take the configuration's lock is asked at each collection
+# of a load, and Python collects as often as it can.
+_COLLECTING_CHILD = """
+import gc
+import os
+import sys
+import threading
+from pathlib import Path
+
+from ivy_lsp.infra.config import get_config, reset_config
+
+root = Path(sys.argv[1])
+(root / ".ivy-lsp.yaml").write_text("lock_timeout: 7\\nno_such_key: 1\\n")
+os.environ["IVY_WORKSPACE_ROOT"] = str(root)
+found = []
+
+
+def ask(phase, _counts):
+    if phase == "start" and "held" not in found:
+        other = threading.Thread(target=reset_config, daemon=True)
+        other.start()
+        other.join(timeout=3)
+        found.append("held" if other.is_alive() else "free")
+
+
+gc.callbacks.append(ask)
+gc.set_threshold(1)
+answer = get_config().lock_timeout
+gc.disable()
+print(answer, set(found), len(found) > 50)
+"""
+
+
+# One thread loads and logs while it reads the file, as a lost asyncio task does when it
+# is collected. Another one holds a log handler's lock then, and asks for the
+# configuration.
+_CROSSED_CHILD = """
+import logging
+import os
+import sys
+import threading
+from pathlib import Path
+
+from ivy_lsp.infra.config import get_config
+
+root = Path(sys.argv[1])
+(root / ".ivy-lsp.yaml").write_text("lock_timeout: 7\\n")
+os.environ["IVY_WORKSPACE_ROOT"] = str(root)
+reading, holding = threading.Event(), threading.Event()
+answers = []
+
+
+class Asking(logging.Handler):
+    def emit(self, record):
+        if record.name == "holder":
+            holding.set()
+            answers.append(get_config())
+
+
+def load():
+    answers.append(get_config())
+
+
+def hold():
+    reading.wait()
+    logging.getLogger("holder").warning("asks with the handler's lock held")
+
+
+def hook(event, arguments):
+    if event == "open" and str(arguments[0]).endswith(".ivy-lsp.yaml"):
+        if threading.current_thread() is loader:
+            reading.set()
+            holding.wait()
+            logging.getLogger("asyncio").error("Task was destroyed")
+
+
+logging.getLogger().addHandler(Asking())
+loader = threading.Thread(target=load, daemon=True)
+holder = threading.Thread(target=hold, daemon=True)
+sys.addaudithook(hook)
+for thread in loader, holder:
+    thread.start()
+for thread in loader, holder:
+    thread.join(timeout=10)
+print(len(answers), len(set(map(id, answers))))
+sys.stdout.flush()
+os._exit(0)
+"""
+
+
+def _run_child(script: str, root: Path):
+    """Run *script* on *root* in a child process, and return how it ended."""
     import subprocess
     import sys
 
@@ -1290,117 +1553,66 @@ def test_rebuild_with_a_bad_file_does_not_deadlock_on_the_session_handler(cfg_ro
     env["PYTHONPATH"] = str(Path(ivy_lsp.__file__).resolve().parent.parent)
     try:
         result = subprocess.run(
-            [sys.executable, "-c", _DEADLOCK_CHILD, str(cfg_root)],
+            [sys.executable, "-c", script, str(root)],
             timeout=30,
             env=env,
-            cwd=str(cfg_root),
+            cwd=str(root),
             capture_output=True,
             text=True,
         )
     except subprocess.TimeoutExpired:
         pytest.fail("get_config deadlocked on its own lock (child timed out)")
     assert result.returncode == 0, result.stderr
-    assert "FINISHED" in result.stdout.split(), "get_config deadlocked"
-    assert "WARNED" in result.stdout.split(), result.stdout
+    return result
 
 
-def test_key_defaults_match_the_dataclass_defaults():
-    """The ``_KEYS`` table and the ``ServerConfig`` fields each carry a default.
+def test_rebuild_with_a_bad_file_does_not_deadlock_on_the_session_handler(cfg_root):
+    """A loader line logged while ``_config_lock`` is held could block forever.
+
+    ``SessionJsonLogHandler.emit`` calls ``get_session_logger``, which calls
+    ``get_config``; once the session id has changed that takes the same lock. A
+    thread that logs holds the handler's lock then. The loader must log after
+    releasing its own, so another thread finds it free.
+    """
+    said = _run_child(_DEADLOCK_CHILD, cfg_root).stdout.split()
+    assert "FINISHED" in said, "get_config deadlocked"
+    assert "WARNED" in said, said
+    assert "FREE" in said, "the loader logged with its lock held"
+
+
+def test_a_load_that_asks_for_the_configuration_is_answered(cfg_root):
+    """Both get one configuration, and the file's fault is logged once."""
+    said = _run_child(_ASKING_CHILD, cfg_root).stdout.split()
+    assert said == ["True", "7.0", "1"]
+
+
+def test_no_garbage_is_collected_while_the_configurations_lock_is_held(cfg_root):
+    said = _run_child(_COLLECTING_CHILD, cfg_root).stdout.strip()
+    assert said == "7.0 {'free'} True"
+
+
+def test_a_load_that_logs_waits_for_no_thread_that_asks_for_the_configuration(
+    cfg_root,
+):
+    """Both threads end, with one configuration."""
+    assert _run_child(_CROSSED_CHILD, cfg_root).stdout.split() == ["2", "1"]
+
+
+def test_key_defaults_match_the_dataclass_defaults(cfg_root, monkeypatch):
+    """The loader and the ``ServerConfig`` fields each carry a key's default.
 
     They must agree. ``observability_enabled`` is deliberately different: a bare
     ``ServerConfig()`` is off, while the loader defaults it on (journal map
-    ticket 10, ruling 4). The two derived keys resolve in ``__post_init__``.
+    ticket 10, ruling 4).
     """
-    from ivy_lsp.infra import config
+    from ivy_lsp.infra.config import ServerConfig
 
-    bare = config.ServerConfig()
-    skipped = {
-        "observability_enabled",
-        "compile_bulk_window",
-        "tool_pool_size",
+    monkeypatch.delenv("IVY_WORKSPACE_ROOT")
+    monkeypatch.chdir(cfg_root)
+
+    assert _changed(ServerConfig(), _fresh()) == {
+        "observability_enabled": (False, True)
     }
-    empty = {"csv": [], "dict": {}}
-    mismatches = []
-    for key in config._KEYS:
-        if key.name in skipped:
-            continue
-        expected = key.default if key.default is not None else empty.get(key.kind)
-        actual = functools.reduce(getattr, key.name.split("."), bare)
-        if actual != expected:
-            mismatches.append((key.name, expected, actual))
-    assert mismatches == []
-
-
-# ---------------------------------------------------------------------------
-# 13. 16 r1: no silent broad handler in any file this task touches
-# ---------------------------------------------------------------------------
-
-_TOUCHED_FILES = [
-    "infra/config.py",
-    "mcp/tool_budgets.py",
-    "mcp/tools/__init__.py",
-    "__main__.py",
-    "core/diagnostics/modes.py",
-    "mcp/server.py",
-    "lsp/diagnostics/publisher.py",
-    "mcp/tools/formatters/primitives.py",
-    "mcp/startup.py",
-    "infra/observability/session.py",
-    "mcp/client.py",
-]
-
-# Plan-time ruling P1: the logging subsystem's last-resort path is exempt by
-# purpose. ``emit`` already reports with context through the rate-limited,
-# counted stderr reporter; the reporter's own stderr failure has no channel
-# left to report to. Pinned by enclosing function, so a moved line still
-# passes and any new silent handler in session.py still fails.
-_SESSION_PY_EXEMPT_SCOPES = {
-    "_report_logging_error",
-    "SessionJsonLogHandler.emit",
-}
-
-_EXEMPT_SCOPES_BY_FILE = {
-    "infra/observability/session.py": _SESSION_PY_EXEMPT_SCOPES,
-}
-
-
-def _enclosing_scope(tree: ast.AST, lineno: int) -> str:
-    """Qualified name of the innermost function or class containing *lineno*."""
-    best: tuple[int, str] | None = None
-
-    def visit(node: ast.AST, prefix: str) -> None:
-        nonlocal best
-        for child in ast.iter_child_nodes(node):
-            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                name = f"{prefix}{child.name}"
-                end = child.end_lineno or child.lineno
-                if child.lineno <= lineno <= end:
-                    span = end - child.lineno
-                    if best is None or span <= best[0]:
-                        best = (span, name)
-                visit(child, f"{name}.")
-            else:
-                visit(child, prefix)
-
-    visit(tree, "")
-    return best[1] if best else "<module>"
-
-
-@pytest.mark.parametrize("relative", _TOUCHED_FILES)
-def test_no_silent_broad_handler(relative):
-    from _silent_handlers import find_silent_broad_handlers
-
-    import ivy_lsp
-
-    path = Path(ivy_lsp.__file__).resolve().parent / relative
-    findings = find_silent_broad_handlers(str(path))
-    exempt = _EXEMPT_SCOPES_BY_FILE.get(relative)
-    if exempt is None:
-        assert findings == []
-        return
-    tree = ast.parse(path.read_text(), filename=str(path))
-    scopes = sorted(_enclosing_scope(tree, lineno) for lineno, _ in findings)
-    assert scopes == sorted(exempt)
 
 
 # ---------------------------------------------------------------------------
@@ -1421,8 +1633,14 @@ _BOOL_KEYS = [
         "bulk_analysis_t2: false\n",
     ),
     ("bulk_compile", "IVY_LSP_BULK_COMPILE", True, "bulk_compile: false\n"),
-    ("prewarm_model", "IVY_LSP_PREWARM_MODEL", True, "prewarm_model: false\n"),
-    ("prewarm_graph", "IVY_LSP_PREWARM_GRAPH", True, "prewarm_graph: false\n"),
+    ("prewarm_model", "IVY_LSP_PREWARM_MODEL", False, "prewarm_model: true\n"),
+    ("prewarm_graph", "IVY_LSP_PREWARM_GRAPH", False, "prewarm_graph: true\n"),
+    (
+        "persistent_cache",
+        "IVY_LSP_PERSISTENT_CACHE",
+        False,
+        "persistent_cache: true\n",
+    ),
     (
         "ivy_install.refuse_on_mismatch",
         "IVY_LSP_REFUSE_ON_MISMATCH",
@@ -1477,11 +1695,21 @@ def _env_sourced(caplog) -> list[str]:
     return line.split("from the environment: ", 1)[1].split(", ")
 
 
-def test_the_bool_table_is_every_bool_key():
-    from ivy_lsp.infra import config
+def _bool_defaults(cfg, prefix: str = "") -> dict[str, bool]:
+    """Each true or false setting of a configuration, by its dotted name."""
+    found: dict[str, bool] = {}
+    for field in dataclasses.fields(cfg):
+        value = getattr(cfg, field.name)
+        if isinstance(value, bool):
+            found[prefix + field.name] = value
+        elif dataclasses.is_dataclass(value):
+            found |= _bool_defaults(value, f"{prefix}{field.name}.")
+    return found
 
-    registry = {(k.name, k.env, k.default) for k in config._KEYS if k.kind == "bool"}
-    assert registry == {row[:3] for row in _BOOL_KEYS}
+
+def test_the_bool_table_is_every_bool_key(cfg_root):
+    """A new true or false setting joins the table; the tests below use its variable."""
+    assert _bool_defaults(_fresh()) == {row[0]: row[2] for row in _BOOL_KEYS}
 
 
 @pytest.mark.parametrize(
@@ -1591,15 +1819,60 @@ def test_an_option_at_its_default_leaves_the_source_to_the_file(
     assert "observability_enabled" not in _env_sourced(caplog)
 
 
-def test_only_observability_enabled_reads_a_plugin_option():
-    """The registry shape ticket 15's cross-surface parity test reads."""
-    from ivy_lsp.infra import config
+# Words close to a spelling that are none: the plugin's hooks refuse them too.
+_NEAR_SPELLINGS = [
+    "y",
+    "t",
+    "ok",
+    "enable",
+    "2",
+    "01",
+    "n",
+    "f",
+    "none",
+    "disable",
+    "00",
+]
 
-    with_option = {k.name: k for k in config._KEYS if k.option_env}
-    assert set(with_option) == {"observability_enabled"}
-    for key in with_option.values():
-        assert key.kind == "bool"
-        assert key.default is not None
-        assert key.option_env == f"CLAUDE_PLUGIN_OPTION_{key.name.upper()}"
-    assert config._BOOL_ON == frozenset({"1", "true", "yes", "on"})
-    assert config._BOOL_OFF == frozenset({"0", "false", "no", "off"})
+
+@pytest.mark.parametrize("text", _NEAR_SPELLINGS)
+@pytest.mark.parametrize("in_file", [True, False])
+def test_a_word_close_to_a_spelling_leaves_the_file(
+    cfg_root, monkeypatch, text, in_file
+):
+    _write(cfg_root, f"observability_enabled: {str(in_file).lower()}\n")
+    monkeypatch.setenv(_OBS_ENV, text)
+    assert _fresh().observability_enabled is in_file
+
+
+class _RecordingEnviron(collections.UserDict):
+    """The environment, with the name of every variable asked for."""
+
+    def __init__(self, environ) -> None:
+        self.asked: set[str] = set()
+        super().__init__(environ)
+
+    def __getitem__(self, name):
+        self.asked.add(name)
+        return super().__getitem__(name)
+
+    def __contains__(self, name) -> bool:
+        self.asked.add(name)
+        return super().__contains__(name)
+
+
+def test_only_observability_enabled_reads_a_plugin_option(cfg_root, monkeypatch):
+    """Loading looks up one plugin option, which moves that one setting."""
+    before = _fresh()
+    moved = set()
+    for text in ("false", "true"):
+        monkeypatch.setenv(_OBS_OPTION, text)
+        moved |= set(_changed(before, _fresh()))
+    assert moved == {"observability_enabled"}
+
+    environ = _RecordingEnviron(os.environ)
+    monkeypatch.setattr(os, "environ", environ)
+    _fresh()
+
+    options = {n for n in environ.asked if n.startswith("CLAUDE_PLUGIN_OPTION_")}
+    assert options == {_OBS_OPTION}

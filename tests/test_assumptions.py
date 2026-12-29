@@ -7,16 +7,9 @@ transitivity beside it are harmless, and the auditor must say so rather than
 flagging every order axiom.
 """
 
-import sys
-from pathlib import Path
-
 import pytest
 
-IVY_ROOT = Path(__file__).resolve().parent.parent
-if str(IVY_ROOT) not in sys.path:
-    sys.path.insert(0, str(IVY_ROOT))
-
-from ivy_lsp.core.analysis.assumptions import (  # noqa: E402
+from ivy_lsp.core.analysis.assumptions import (
     SEVERITY_ERROR,
     SEVERITY_INFO,
     SHAPE_IRREFLEXIVITY,
@@ -26,16 +19,13 @@ from ivy_lsp.core.analysis.assumptions import (  # noqa: E402
     classify_axiom,
     collect_assumptions,
 )
-from ivy_lsp.core.semantic.snapshots import (  # noqa: E402
+from ivy_lsp.core.semantic.snapshots import (
     ModuleSnapshot,
     SignatureSnapshot,
     SortInfo,
     SymbolInfo,
 )
-
-IRREFLEXIVITY = "forall X. ~bgp_id_lt(X, X)"
-TOTALITY = "forall X, Y. bgp_id_lt(X,Y) | bgp_id_lt(Y,X) | X = Y"
-TRANSITIVITY = "forall X, Y, Z. bgp_id_lt(X,Y) & bgp_id_lt(Y,Z) -> bgp_id_lt(X,Z)"
+from tests.helpers.assumptions_tool import IRREFLEXIVITY, TOTALITY, TRANSITIVITY
 
 
 def _signature(*, uninterpreted: bool) -> SignatureSnapshot:
@@ -157,7 +147,8 @@ axiom forall X, Y, Z. bgp_id_lt(X,Y) & bgp_id_lt(Y,Z) -> bgp_id_lt(X,Z)
 @pytest.fixture(scope="class")
 def real_snapshot(tmp_path_factory):
     """The BGP fixture's snapshot from one real compile in a spawned child."""
-    pytest.importorskip("ivy.ivy_compiler")
+    import ivy.ivy_compiler  # noqa: F401
+
     from ivy_lsp.core.adapters.compiler_adapter import CompilerAdapter
     from ivy_lsp.core.compilation.compiler_manager import CompilerManager
 

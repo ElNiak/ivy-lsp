@@ -15,20 +15,34 @@ blocked; that home's other records are not read.
 
 from __future__ import annotations
 
+import errno
 import os
+import stat
 import subprocess
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import yaml
 
+from ivy_lsp.infra.utils.serialization import (
+    UNREADABLE_YAML_ERRORS,
+    unreadable_yaml_reason,
+)
+from ivy_lsp.mcp.tools import error_response, invalid_argument
 from ivy_lsp.mcp.tools.record_schema import (
     PRESERVED_DIR,
     PRESERVED_SUB_KINDS,
     RECORD_KINDS,
     is_record_file_name,
 )
-from ivy_lsp.mcp.tools.workflow_state import _resolve_protocol_dir, _state_dir
+from ivy_lsp.mcp.tools.workflow_state import (
+    _folder_fault,
+    _leads_nowhere,
+    _names_no_home,
+    _resolve_protocol_dir,
+    _state_dir,
+)
 
 #: The version mark of a determination whose file has changed since it settled.
 OLDER_VERSION = "on an older version"
@@ -48,10 +62,32 @@ CANNOT_SEE: tuple[str, ...] = (
 
 _GIT_TIMEOUT_S = 2.0
 _GATE_VERDICT_KEY = "gate"
+#: What the system answers for a path with nothing behind it, a broken link included.
+_NOTHING_THERE = (errno.ENOENT, errno.ENOTDIR, errno.ELOOP)
 
 
 class NoHome(Exception):
-    """The protocol names no home under the workspace's ``protocol-testing/``."""
+    """The protocol names no home under the workspace's ``protocol-testing/``.
+
+    Attributes:
+        refusal: The error reply that says so, typed by its cause.
+    """
+
+    def __init__(self, ctx: Any, home: str) -> None:
+        """Carry the refusal of *home*, as its message too.
+
+        Args:
+            ctx: The tool context whose workspace has no such home.
+            home: The protocol name a caller gave.
+        """
+        message = f"protocol {home!r} names no home under protocol-testing/"
+        super().__init__(message)
+        # A workspace with no protocol-testing/ holds no home whatever the name.
+        self.refusal = (
+            error_response(message)
+            if _names_no_home(ctx, home) is None
+            else invalid_argument("ivy_workflow_state", message)
+        )
 
 
 @dataclass(frozen=True)
@@ -65,7 +101,8 @@ class HomeRecord:
         determinations: Each readable determination by id.
         tickets: Each readable ticket by id.
         efforts: Each readable effort by id.
-        unreadable: One line per record file that could not be read.
+        unreadable: One line per record file, or record folder, that could not
+            be read.
     """
 
     ctx: Any
@@ -86,19 +123,19 @@ def read_home(ctx: Any, home: str) -> HomeRecord:
 
     Returns:
         The home's records. A record file that is not a YAML mapping is left
-        out and named in ``unreadable``.
+        out and named in ``unreadable``. So are all the records of one kind
+        whose folder cannot be listed, a file or a link that leads nowhere in
+        its place included; a folder that is not there holds no record.
 
     Raises:
         NoHome: When ``home`` names no home.
     """
     protocol_dir = _resolve_protocol_dir(ctx, home)
     if protocol_dir is None:
-        raise NoHome(f"protocol {home!r} names no home under protocol-testing/")
+        raise NoHome(ctx, home)
     state_dir = _state_dir(protocol_dir)
     unreadable: list[str] = []
-    found = {
-        kind: _read_directory(state_dir, kind, unreadable) for kind in RECORD_KINDS
-    }
+    found = {kind: read_records(state_dir, kind, unreadable) for kind in RECORD_KINDS}
     return HomeRecord(
         ctx=ctx,
         home=home,
@@ -110,19 +147,56 @@ def read_home(ctx: Any, home: str) -> HomeRecord:
     )
 
 
-def _read_directory(
-    state_dir: str, kind: str, unreadable: list[str]
-) -> dict[str, dict]:
+def record_names(state_dir: str, kind: str) -> list[str]:
+    """The record files of one kind in a home, sorted by name.
+
+    Args:
+        state_dir: The home's ``.panther-ivy`` directory.
+        kind: ``determination``, ``ticket`` or ``effort``.
+
+    Returns:
+        The id-shaped ``<id>.yaml`` names; ``[]`` when the kind's folder is not
+        there.
+
+    Raises:
+        OSError: The folder cannot be listed, a file or a link that leads
+            nowhere in its place included. A caller must not read that as a
+            home with no such record.
+    """
     directory = os.path.join(state_dir, RECORD_KINDS[kind][1])
     try:
-        names = sorted(os.listdir(directory))
-    except (FileNotFoundError, NotADirectoryError):
+        names = os.listdir(directory)
+    except FileNotFoundError:
+        if _leads_nowhere(directory):
+            raise
+        return []
+    return sorted(name for name in names if is_record_file_name(name))
+
+
+def read_records(state_dir: str, kind: str, unreadable: list[str]) -> dict[str, dict]:
+    """Read every record of one kind in a home.
+
+    Args:
+        state_dir: The home's ``.panther-ivy`` directory.
+        kind: ``determination``, ``ticket`` or ``effort``.
+        unreadable: Gains one line per record file that could not be read, or
+            one for the whole folder when it could not be listed, with the
+            remedy when the cause has one.
+
+    Returns:
+        Each readable record by the id its file is named by.
+    """
+    try:
+        names = record_names(state_dir, kind)
+    except OSError as exc:
+        folder = os.path.join(state_dir, RECORD_KINDS[kind][1])
+        fault = _folder_fault(folder) or closed_fault(exc)
+        why = f"{fault[0]}. {fault[1]}" if fault else str(exc)
+        unreadable.append(f"every {kind}: unreadable: {why}")
         return {}
     records: dict[str, dict] = {}
     for name in names:
-        if not is_record_file_name(name):
-            continue
-        record = _load(os.path.join(directory, name))
+        record = _load(os.path.join(state_dir, RECORD_KINDS[kind][1], name))
         if isinstance(record, dict):
             records[name[: -len(".yaml")]] = record
         else:
@@ -131,13 +205,51 @@ def _read_directory(
 
 
 def _load(path: str) -> dict | str:
-    """A record file's mapping, or why it could not be read."""
+    """A record file's mapping, or why it was not read and a closed one's remedy."""
     try:
         with open(path, encoding="utf-8") as f:
             record = yaml.safe_load(f)
-    except (OSError, yaml.YAMLError) as exc:
-        return f"unreadable: {exc}".splitlines()[0]
+    except UNREADABLE_YAML_ERRORS as exc:
+        fault = closed_fault(exc)
+        why = f"{fault[0]}. {fault[1]}" if fault else unreadable_yaml_reason(exc)
+        return f"unreadable: {why}".splitlines()[0]
     return record if isinstance(record, dict) else "unreadable: not a mapping"
+
+
+def unreadable_folders(record: HomeRecord) -> list[str]:
+    """The record folders that could not be listed, as ``every <kind>``.
+
+    Each stands for all the records of its kind, however many there are; every
+    other line of ``record.unreadable`` is one record file.
+    """
+    heads = [line.split(":")[0] for line in record.unreadable]
+    return [head for head in heads if head.startswith("every ")]
+
+
+def effort_refusal(record: HomeRecord, effort_id: str) -> dict | None:
+    """Refuse a report narrowed to an effort the home does not give, or None.
+
+    Args:
+        record: The home's records, as read.
+        effort_id: The effort a caller named.
+
+    Returns:
+        None when the effort was read. Otherwise an error reply: the effort, or
+        the folder of every effort, cannot be read, which is the disk's state;
+        or, ERROR ``invalid_argument``, the home holds no such effort.
+    """
+    if effort_id in record.efforts:
+        return None
+    for line in record.unreadable:
+        if line.startswith(("every effort: ", f"effort {effort_id}: ")):
+            return error_response(
+                f"effort {effort_id!r} of home {record.home!r} cannot be read; {line}"
+            )
+    return invalid_argument(
+        "ivy_workflow_state",
+        f"no effort {effort_id!r} in home {record.home!r}. 'effort_id' takes the id "
+        "of an effort that home holds.",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -303,7 +415,7 @@ class GateLine:
 
 
 def gate_lines(record: HomeRecord) -> list[GateLine]:
-    """One line per (subject, gate): the latest determination and how many came before."""
+    """One line per (subject, gate): the latest determination, how many came before."""
     groups: dict[tuple[str, str], list[dict]] = {}
     for d in record.determinations.values():
         if d.get("decider") == "gate":
@@ -336,10 +448,34 @@ def _foreign_ticket(record: HomeRecord, home: Any, tid: Any) -> dict | None:
     return loaded if isinstance(loaded, dict) else None
 
 
+def is_closed(ticket: dict) -> bool:
+    """Whether a ticket has been closed; only a ``close`` that is a mapping closes one.
+
+    Args:
+        ticket: The ticket's record.
+
+    Returns:
+        True when the record's ``close`` is a mapping.
+    """
+    return isinstance(ticket.get("close"), dict)
+
+
+def is_claimed(ticket: dict) -> bool:
+    """Whether a session holds a ticket; only a ``claim`` that is a mapping claims one.
+
+    Args:
+        ticket: The ticket's record.
+
+    Returns:
+        True when the record's ``claim`` is a mapping.
+    """
+    return isinstance(ticket.get("claim"), dict)
+
+
 def _own_standing(ticket: dict) -> str | None:
-    if isinstance(ticket.get("close"), dict):
+    if is_closed(ticket):
         return "closed"
-    if isinstance(ticket.get("claim"), dict):
+    if is_claimed(ticket):
         return "claimed"
     return None
 
@@ -542,19 +678,80 @@ def store_size(record: HomeRecord) -> int:
     """The bytes the home's preserved-output store holds.
 
     An interrupted write's temporary file, ``.<name>.<pid>.tmp``, is not a
-    preserved output and is not counted.
+    preserved output and is not counted. A missing folder, a file in a folder's
+    place and a link that leads nowhere hold nothing.
+
+    Raises:
+        OSError: A folder of the store may not be read, or may not be entered.
     """
     total = 0
     for sub_kind in PRESERVED_SUB_KINDS:
         folder = os.path.join(record.state_dir, PRESERVED_DIR, sub_kind)
         try:
             names = os.listdir(folder)
-        except (FileNotFoundError, NotADirectoryError):
+        except OSError as exc:
+            if exc.errno not in _NOTHING_THERE:
+                raise
             continue
         for name in names:
             if name.endswith(".tmp"):
                 continue
-            path = os.path.join(folder, name)
-            if os.path.isfile(path):
-                total += os.path.getsize(path)
+            try:
+                status = os.stat(os.path.join(folder, name))
+            except OSError as exc:
+                if exc.errno not in _NOTHING_THERE:
+                    raise
+                continue
+            if stat.S_ISREG(status.st_mode):
+                total += status.st_size
     return total
+
+
+def _closed_folder(path: str) -> str:
+    """The folder to open before *path* can be reached, links followed.
+
+    The first folder on the way that may not be entered; when there is none, *path*
+    itself, a folder that may not be listed or a file that may not be read.
+    """
+    real = os.path.realpath(path)
+    for folder in reversed(Path(real).parents):
+        if not os.access(str(folder), os.X_OK):
+            return str(folder)
+    return real
+
+
+def closed_fault(exc: BaseException) -> tuple[str, str] | None:
+    """Why the system refused to open or list a path, and the remedy.
+
+    Args:
+        exc: What the read or the listing raised.
+
+    Returns:
+        What is closed, as a clause that names the folder or the file to open, and
+        the remedy, a sentence; None for an error of another kind.
+    """
+    if not isinstance(exc, PermissionError) or exc.errno != errno.EACCES:
+        return None
+    if not exc.filename:
+        return None
+    closed = _closed_folder(exc.filename)
+    return f"{closed} cannot be read or entered", "Change its permissions."
+
+
+def store_line(record: HomeRecord, warnings: list[str]) -> str:
+    """The line on the store's size that the report and the dossier both carry.
+
+    Args:
+        record: The home's records, as read.
+        warnings: Gains one line when the store could not be counted.
+
+    Returns:
+        ``Store:`` and the size, or why there is none.
+    """
+    try:
+        return f"Store: {store_size(record):,} bytes in this home"
+    except OSError as exc:
+        fault = closed_fault(exc)
+        why = "not counted, " + (f"{fault[0]}. {fault[1]}" if fault else f"{exc}.")
+        warnings.append(f"store {why}")
+        return f"Store: {why}"

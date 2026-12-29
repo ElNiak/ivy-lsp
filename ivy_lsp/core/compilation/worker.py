@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import hashlib
 import io
-import logging
 import os
 import sys
 import time
@@ -18,8 +17,9 @@ from multiprocessing.connection import Connection
 from typing import Optional
 
 from ivy_lsp.core.compilation.ir import CompiledModuleIR
+from ivy_lsp.infra.observability import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 def scratch_path_for(scratch_dir: str, filename: str, content_hash: str) -> str:
@@ -290,7 +290,9 @@ def compiler_worker(
         with im.Module():
             # Add _generating symbol for test target (QUIC tests use this)
             try:
-                im.module.sig.add_symbol("_generating", il.BooleanSort())  # type: ignore[union-attr]
+                im.module.sig.add_symbol(  # type: ignore[union-attr]
+                    "_generating", il.BooleanSort()
+                )
             except (AttributeError, TypeError) as sym_err:
                 logger.debug("Could not add _generating symbol: %s", sym_err)
 
@@ -303,7 +305,9 @@ def compiler_worker(
                 with open(scratch_path, "r") as sf:
                     ic.ivy_load_file(sf, create_isolate=False)
                 try:
-                    im.module.name = basename[: basename.rindex(".")]  # type: ignore[union-attr]
+                    im.module.name = basename[  # type: ignore[union-attr]
+                        : basename.rindex(".")
+                    ]
                 except ValueError:
                     im.module.name = basename  # type: ignore[union-attr]
 
@@ -332,7 +336,9 @@ def compiler_worker(
             try:
                 if isolates and iso is not None:
                     iso.create_isolate(isolates[0])
-                    im.module.labeled_axioms.extend(im.module.labeled_props)  # type: ignore[union-attr]
+                    im.module.labeled_axioms.extend(  # type: ignore[union-attr]
+                        im.module.labeled_props
+                    )
                     im.module.labeled_props = []  # type: ignore[union-attr]
             except Exception as iso_err:
                 logger.debug(

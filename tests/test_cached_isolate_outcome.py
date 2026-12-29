@@ -1,6 +1,6 @@
 """A cached isolate verdict must say what it is.
 
-A failing isolate that reports ERROR/fix_environment sends the reader to
+A failing isolate that reports ERROR sends the reader to
 restart a server when their model is what is wrong -- the inverse of the
 defect this contract exists to fix.
 """
@@ -31,7 +31,6 @@ def test_a_cached_failing_isolate_is_a_fail_not_an_environment_error(spec):
     out = _cached(cache, spec, "this")["outcome"]
     assert out["status"] == oc.FAIL
     assert out["reason"] == "check_failed"
-    assert oc.next_action(out["status"]) == "fix_model"
     assert out["evidence"]["refuted"] == 1
     assert out["evidence"]["subjects"] == ["this"]
     oc.validate(out)
@@ -83,8 +82,8 @@ def test_the_default_outcome_is_what_this_displaces(spec):
     """The generic default is what this task displaces.
 
     Absent the cached verdict, the entry's falsy ``success`` reaches
-    ``safe_tool``'s default and becomes ERROR / internal_error -- next_action
-    ``fix_environment``, which is the inverse advice.
+    ``safe_tool``'s default and becomes ERROR / internal_error, a fault of the
+    environment, which is the inverse advice.
     """
     cache = {}
     cache_per_isolate_results(cache, spec, "  isolate this: FAIL\n", {})
@@ -93,4 +92,3 @@ def test_the_default_outcome_is_what_this_displaces(spec):
 
     fallback = oc.default_outcome("ivy_verify", without)
     assert fallback["status"] == oc.ERROR
-    assert oc.next_action(fallback["status"]) == "fix_environment"

@@ -82,8 +82,8 @@ class _Indexer:
         self._scopes = scopes
         self.workspace_root = ROOT
         self.resolver = SimpleNamespace(
-            _file_to_layer=dict(FILE_LAYER),
-            _layer_by_id={
+            file_to_layer=dict(FILE_LAYER),
+            layer_by_id={
                 lid: SimpleNamespace(id=lid, depends_on=deps)
                 for lid, deps in LAYERS.items()
             },
@@ -129,6 +129,20 @@ def _monitor(path, line, name="send"):
 
 def _type(path, line, name):
     return _row(path, line, name, SymbolKind.Class, "type")
+
+
+def _array_instance(path, line, *members):
+    """An array instance's row, its *members* expanded at the ``instance`` line.
+
+    As the stored rows of ``instance arr : array(idx,t)`` carry the module's
+    ``action set`` and its monitors (394's F3); none by default but ``set``.
+    """
+    members = members or (_row(path, line, "set"),)
+    return _row(path, line, "arr", SymbolKind.Variable, "instance", children=members)
+
+
+# A `….set(…)` call: the word under the cursor is a bare `set` (394's Question).
+SET_CALL = "    s := f(x).set(0, b);"
 
 
 def _model(*nodes):
@@ -264,6 +278,16 @@ class TestHoverFromTheFileScopeFirst:
 
         assert "*Defined in: c1.ivy:5*" in value
 
+    def test_an_array_instances_set_member_in_the_file_scope_answers(self):
+        # 394's F1: Ivy's lexer reserves `set` in its default table only, never
+        # at 1.7; the call answered nothing while the wall read that table.
+        indexer = _Indexer([_array_instance(Q2, 3)], {Q1: {Q1, Q2}})
+
+        value = _hover(indexer, Q1, SET_CALL, "set")
+
+        assert "*Defined in: q2.ivy:4*" in value
+        assert MARKER not in value
+
     def test_the_semantic_step_takes_a_node_in_the_file_scope(self):
         model = _model((B1, 4, "foo"), (Q2, 8, "foo"))
         indexer = _Indexer([], {Q1: {Q1, Q2}})
@@ -360,6 +384,14 @@ class TestCallHierarchyBehindTheWall:
 
         assert [item.uri.rsplit("/", 1)[-1] for item in items] == ["a1.ivy"]
 
+    def test_prepares_an_array_instances_set_member_in_the_file_scope(self):
+        indexer = _Indexer([_array_instance(Q2, 3)], {Q1: {Q1, Q2}})
+        position, lines = _at(SET_CALL, "set")
+
+        items = prepare_call_hierarchy(indexer, Q1, position, lines)
+
+        assert [item.uri.rsplit("/", 1)[-1] for item in items] == ["q2.ivy"]
+
 
 class TestDefinitionFromTheFirstAnsweringStep:
     def test_lists_every_row_in_the_file_scope_and_none_outside(self):
@@ -436,6 +468,11 @@ class TestDefinitionFromTheFirstAnsweringStep:
 
         assert found == []
 
+    def test_lists_an_array_instances_set_member_in_the_file_scope(self):
+        indexer = _Indexer([_array_instance(Q2, 3)], {Q1: {Q1, Q2}})
+
+        assert _definition(indexer, Q1, SET_CALL, "set") == [("q2.ivy", 3)]
+
     def test_lists_no_row_of_an_unrelated_layer(self):
         indexer = _Indexer([_row(B1, 3, "x")], {C1: {C1}})
 
@@ -468,4 +505,12 @@ class TestImplementationFromTheFileScopeFirst:
 
         assert _implementation(indexer, Q1, "after send(x:t) {", "send") == [
             ("a2.ivy", 5)
+        ]
+
+    def test_a_set_monitors_declaration_is_the_array_instances_member(self):
+        instance = _array_instance(Q2, 3, _row(Q2, 3, "set"), _monitor(Q2, 7, "set"))
+        indexer = _Indexer([instance], {Q1: {Q1, Q2}})
+
+        assert _implementation(indexer, Q1, "after set(x:t) {", "set") == [
+            ("q2.ivy", 3)
         ]

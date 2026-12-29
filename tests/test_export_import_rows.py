@@ -1,15 +1,15 @@
 """Tiers 2 and 3 give an export or import the rows Tier 1 gives, and hover reads them.
 
 ``export action f`` and ``import action f`` declare an action and export or import it in
-one statement, so Ivy's parser (Tier 1) gives two rows: the action's own ``Method`` row and
-the export's or import's ``Event`` row, both named by the action and both on its ``action``
-line. The lexer scan (Tier 2) gave one ``Event`` row named ``action`` and no ``Method`` row,
-and named a dotted ``export frame.ack.handle`` by its first part; the regex tier (Tier 3)
-gave no export or import row at all. Both now give Tier 1's rows: Tier 2 names and nests
-them as Tier 1 does, a dotted one under the same-file row its prefix names, an instance's
-included, and Tier 3 keeps every row a root, as it keeps every other. Hover reads
-an ``Event`` row as its statement on every tier, and a lexer-scan action row, whose detail
-is its source line, as Tier 1's action row reads.
+one statement, so Ivy's parser (Tier 1) gives two rows: the action's own ``Method`` row
+and the export's or import's ``Event`` row, both named by the action and both on its
+``action`` line. The lexer scan (Tier 2) gave one ``Event`` row named ``action`` and no
+``Method`` row, and named a dotted ``export frame.ack.handle`` by its first part; the
+regex tier (Tier 3) gave no export or import row at all. Both now give Tier 1's rows:
+Tier 2 names and nests them as Tier 1 does, a dotted one under the same-file row its
+prefix names, an instance's included, and Tier 3 keeps every row a root, as it keeps
+every other. Hover reads an ``Event`` row as its statement on every tier, and a
+lexer-scan action row, whose detail is its source line, as Tier 1's action row reads.
 """
 
 import re

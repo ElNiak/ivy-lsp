@@ -8,13 +8,13 @@ the parser lock.
 
 from __future__ import annotations
 
-import logging
 from typing import Any, Callable, Optional
 
 from ivy_lsp.core.adapters.protocols import CompileError, CompileResult
 from ivy_lsp.core.semantic.snapshots import ModuleSnapshot
+from ivy_lsp.infra.observability import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class CompilerAdapter:
@@ -31,20 +31,27 @@ class CompilerAdapter:
         """
         self._manager = compiler_manager
 
-    def compile(self, source: str, filename: str) -> CompileResult:
+    def compile(
+        self,
+        source: str,
+        filename: str,
+        cancelled: Optional[Callable[[], bool]] = None,
+    ) -> CompileResult:
         """Compile *source* through the compiler manager and wait for it.
 
         Args:
             source: The file's text.
             filename: The file's full path: it keys the manager's staging
                 lookup, cache and supersession.
+            cancelled: Asked while this waits; once it answers true, the compile
+                is stopped and the result carries the ``cancelled`` marker.
 
         Returns:
             A :class:`CompileResult` with module and signature snapshots on
             success, or the compile's errors. Never raises for a failed
             compile.
         """
-        ir = self._manager.compile_sync(source, filename)
+        ir = self._manager.compile_sync(source, filename, cancelled)
         if not ir.success:
             return CompileResult(
                 success=False,
@@ -118,7 +125,10 @@ class CompilerAdapter:
                         success=False,
                         errors=[
                             CompileError(
-                                message="Compilation succeeded but snapshot extraction failed",
+                                message=(
+                                    "Compilation succeeded but snapshot "
+                                    "extraction failed"
+                                ),
                                 file=filename,
                             )
                         ],

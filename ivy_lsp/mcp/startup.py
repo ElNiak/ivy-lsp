@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import atexit
 import logging
 import os
 import sys
@@ -11,13 +12,14 @@ import weakref
 from typing import Any
 
 from ivy_lsp.core.environment import record_ivy_install
+from ivy_lsp.core.workspace.detection import workspace_exclude_paths
 from ivy_lsp.infra.config import get_config
-from ivy_lsp.infra.observability import LogCategory, log_phase, timed_phase
+from ivy_lsp.infra.observability import LogCategory, get_logger, log_phase, timed_phase
 from ivy_lsp.infra.observability.core import use_context_copying_default_executor
 from ivy_lsp.mcp.sdk_requirement import require_mcp_sdk
 from ivy_lsp.mcp.server import McpServerState, _sidecar_monitor, create_mcp_app
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 def _restore_workspace_at_boot(ctx: Any, root: str) -> None:
@@ -157,7 +159,9 @@ def start_mcp(
     else:
         _cfg = get_config()
         _include_paths = _cfg.include_paths
-        _extra_exclude_dirs = frozenset(_cfg.exclude_paths)
+        _extra_exclude_dirs = frozenset(
+            workspace_exclude_paths(root) or _cfg.exclude_paths
+        )
 
     if _include_paths:
         logger.info("Workspace include paths: %s", _include_paths)
@@ -200,8 +204,8 @@ def start_mcp(
                 len(ws_config.workspace_layers),
             )
         # Use resolver's staging dir if none was explicitly passed
-        if _resolver._staging_dir and not staging_dir:
-            staging_dir = _resolver._staging_dir
+        if _resolver.staging_dir and not staging_dir:
+            staging_dir = _resolver.staging_dir
     except Exception:
         logger.warning(
             "IncludeResolver init failed; tier-1 parsing will be limited",
@@ -226,6 +230,8 @@ def start_mcp(
             max_concurrent=_compile_cfg.compile_workers,
             resolver=_resolver,
             queue_timeout=_compile_cfg.compile_queue_timeout,
+            # No jobs: a compile inside a tool call is that call's detail.
+            register_jobs=False,
         )
     except Exception:
         logger.warning(
@@ -257,31 +263,7 @@ def start_mcp(
 
     ctx = state.build_tool_context()
 
-    # Populate workspace_groups from ws_config (if available)
-    if ws_config is not None and hasattr(ws_config, "workspace_groups"):
-        ctx.workspace_groups = ws_config.workspace_groups or {}
-
-    # Fallback: auto-discover workspace groups from protocol-testing/ subdirs
-    if not ctx.workspace_groups:
-        pt_dir = os.path.join(root, "protocol-testing")
-        if os.path.isdir(pt_dir):
-            for entry in sorted(os.listdir(pt_dir)):
-                entry_path = os.path.join(pt_dir, entry)
-                if not os.path.isdir(entry_path) or entry.startswith("."):
-                    continue
-                layers = [
-                    d
-                    for d in sorted(os.listdir(entry_path))
-                    if os.path.isdir(os.path.join(entry_path, d))
-                    and not d.startswith(".")
-                ]
-                if layers:
-                    ctx.workspace_groups[entry] = layers
-            if ctx.workspace_groups:
-                logger.info(
-                    "Auto-discovered workspace groups: %s",
-                    sorted(ctx.workspace_groups),
-                )
+    ctx.workspace_groups = dict(ws_config.workspace_groups) if ws_config else {}
 
     # WorkspaceContext loading is deferred to the prewarm background thread
     # to avoid blocking the MCP stdio handshake (which has a 30s timeout).
@@ -319,7 +301,14 @@ def start_mcp(
             # Nothing serves the returned app, so no finally shuts its manager
             # down: the app's collection (or the interpreter's exit) does, and
             # removes the manager's scratch directory.
-            weakref.finalize(mcp, state.compiler_manager.shutdown)
+            finalizer = weakref.finalize(
+                mcp, state.compiler_manager.shutdown_from_finalizer
+            )
+            # The exit runs its callbacks newest first. weakref's own dates from
+            # the process's first finalizer, which can be older than the import
+            # of multiprocessing, whose sweep of its children ends a compile and
+            # leaves what it started. This one runs before that sweep.
+            atexit.register(finalizer)
         return mcp
 
     # --- Background workspace load + pre-warming (non-blocking) ---
@@ -365,7 +354,8 @@ def start_mcp(
         non_cancel_errors = [e for e in eg.exceptions if e not in cancel_scope_errors]
         if cancel_scope_errors and not non_cancel_errors:
             logger.warning(
-                "[MCP] Cancel scope crash caught at transport level, exiting cleanly: %s",
+                "[MCP] Cancel scope crash caught at transport level, "
+                "exiting cleanly: %s",
                 eg,
             )
             sys.exit(0)  # Clean exit -> Claude Code auto-restarts

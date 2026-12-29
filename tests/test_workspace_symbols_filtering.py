@@ -46,10 +46,10 @@ def _make_symbol(name: str, file_path: str) -> IvySymbol:
 
 
 class _MockResolver:
-    """Minimal resolver with _file_to_layer."""
+    """Minimal resolver with file_to_layer."""
 
     def __init__(self, file_to_layer: dict):
-        self._file_to_layer = file_to_layer
+        self.file_to_layer = file_to_layer
 
 
 class _MockIndexer:
@@ -379,6 +379,21 @@ class TestWorkspaceSymbolsProtocolScopingFromFilepath:
         assert "shim_tcp" not in names
         assert "apt_action" not in names
 
+    def test_a_protocol_whose_name_starts_with_the_actives_is_another(self):
+        """``quic2`` lies beside ``quic``, not in it."""
+        root = "/ws/protocol-testing"
+        active = f"{root}/quic/quic_types.ivy"
+        syms = [
+            _make_symbol("own", active),
+            _make_symbol("beside", f"{root}/quic2/quic_types.ivy"),
+        ]
+
+        results = compute_workspace_symbols(
+            _MockIndexer(syms), query="", active_filepath=active
+        )
+
+        assert [r.name for r in results] == ["own"]
+
     def test_protocol_scoping_no_active_filepath_returns_all(self):
         """Without active_filepath, no protocol scoping applied."""
         quic_file = os.path.normpath(
@@ -487,6 +502,7 @@ class TestIvySymbolSyntheticField:
             "range": [0, 0, 0, 8],
             "synthetic": True,
             "decl_keyword": "interpret",
+            "expansion": False,
         }
         sym = IvySymbol.from_dict(d)
         assert sym.synthetic is True
@@ -498,6 +514,7 @@ class TestIvySymbolSyntheticField:
             "kind": int(lsp.SymbolKind.Class),
             "range": [0, 0, 0, 3],
             "decl_keyword": "type",
+            "expansion": False,
         }
         import pytest
 

@@ -25,6 +25,7 @@ import pytest
 from ivy_lsp import __version__
 from ivy_lsp.core.semantic.model import SemanticModel
 from ivy_lsp.core.semantic.nodes import RfcRequirement, SymbolNode
+from ivy_lsp.core.workspace.context import StalenessInfo
 from ivy_lsp.mcp import model_builder
 
 pytestmark = pytest.mark.unit
@@ -47,7 +48,7 @@ def _index(proto_dir, semantic_model, staleness="fresh"):
         manifest={"builder_version": __version__},
         semantic_model=semantic_model,
         index_dir=str(proto_dir / ".ivy-index"),
-        staleness=SimpleNamespace(status=staleness),
+        staleness=StalenessInfo(staleness, 0, 0),
     )
 
 
@@ -114,7 +115,6 @@ def _run(tmp_path, monkeypatch, staleness="stale_major", cached=True, indexed=Tr
     model = model_builder.build_mcp_model(
         workspace_context=ctx,
         root=str(tmp_path),
-        include_paths=[],
         exclude_dirs=frozenset(),
         resolver=None,
         find_ivy_files_fn=lambda _r: [
@@ -238,7 +238,6 @@ def test_a_sourced_protocol_the_finder_misses_is_reported(
         model = model_builder.build_mcp_model(
             workspace_context=ctx,
             root=str(tmp_path),
-            include_paths=[],
             exclude_dirs=frozenset(),
             resolver=None,
             find_ivy_files_fn=lambda _r: ["protocol-testing/fresh/f.ivy"],
@@ -294,7 +293,6 @@ def test_a_failed_rebuild_falls_through_to_the_full_build(tmp_path, monkeypatch)
     model = model_builder.build_mcp_model(
         workspace_context=ctx,
         root=str(tmp_path),
-        include_paths=[],
         exclude_dirs=frozenset(),
         resolver=None,
         find_ivy_files_fn=lambda _r: ["protocol-testing/stale/s.ivy"],
@@ -334,7 +332,6 @@ def test_a_protocol_with_no_sources_is_not_a_failure(tmp_path, monkeypatch):
     model = model_builder.build_mcp_model(
         workspace_context=ctx,
         root=str(tmp_path),
-        include_paths=[],
         exclude_dirs=frozenset(),
         resolver=None,
         find_ivy_files_fn=lambda _r: [
@@ -406,7 +403,6 @@ def _build_unindexed(tmp_path, find_ivy_files_fn, write_model_fn):
     return model_builder.build_mcp_model(
         workspace_context=None,
         root=str(tmp_path),
-        include_paths=[],
         exclude_dirs=frozenset(),
         resolver=None,
         find_ivy_files_fn=find_ivy_files_fn,
@@ -433,10 +429,14 @@ def test_with_no_index_each_protocol_is_built_on_its_own(tmp_path, monkeypatch):
 
 
 def test_no_protocol_index_holds_another_protocols_nodes(tmp_path, monkeypatch):
-    """Each ``.ivy-index/`` holds its own protocol's model and nothing else."""
+    """Each ``.ivy-index/`` holds its own protocol's model and nothing else.
+
+    What is written names the file from the protocol's folder; the model that is
+    served, which holds the same nodes, keeps the files' full paths.
+    """
     dirs, _ = _unindexed_workspace(tmp_path, monkeypatch)
 
-    _build_unindexed(
+    served = _build_unindexed(
         tmp_path,
         _discovered,
         lambda models: model_builder.write_protocol_models(
@@ -448,9 +448,10 @@ def test_no_protocol_index_holds_another_protocols_nodes(tmp_path, monkeypatch):
         index_dir = proto_dir / ".ivy-index"
         with gzip.open(index_dir / "semantic_model.pickle.gz", "rb") as fh:
             stored = pickle.load(fh)  # noqa: S301
-        assert stored.files == {str(proto_dir / f"{name}.ivy")}
+        assert stored.files == {f"{name}.ivy"}
         manifest = json.loads((index_dir / "manifest.json").read_text())
         assert list(manifest["files"]) == [f"{name}.ivy"]
+    assert served.files == {str(d / f"{n}.ivy") for n, d in zip(_PROTOCOLS, dirs)}
 
 
 def test_files_outside_every_protocol_are_built_and_never_written(

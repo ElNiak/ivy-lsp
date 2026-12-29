@@ -1,4 +1,4 @@
-"""The analysis pipeline reads the indexer's current graph; a re-index restarts its record.
+"""The pipeline reads the indexer's current graph; a re-index restarts its record.
 
 The pipeline holds no requirement graph of its own: it asks the indexer for
 the current one each time it enriches a graph with a compile's actions and
@@ -20,6 +20,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Callable, List, Optional
 
+import ivy  # noqa: F401
 import pytest
 
 from ivy_lsp.core.adapters.null_adapter import NullAstEnrichmentAdapter
@@ -34,7 +35,6 @@ from ivy_lsp.core.parsing.fallback_parser import FallbackOnlyParser
 from ivy_lsp.core.semantic.analysis_pipeline import AnalysisPipeline
 from ivy_lsp.core.semantic.model import SemanticModel
 from ivy_lsp.core.workspace.detection import WorkspaceLayer
-from ivy_lsp.infra.config import reset_config
 from ivy_lsp.lsp.index_builder import INDEX_FORMAT_VERSION
 from ivy_lsp.lsp.offline_index_loader import populate_from_offline_index
 from ivy_lsp.lsp.ui.monitoring import handle_clear_cache, handle_reindex
@@ -83,7 +83,7 @@ class _InstantManager:
         self._order += 1
         callback(_ir(filepath, self._found(filepath), self._order))
 
-    def cached_count(self, test_files) -> int:
+    def cached_count(self, test_files, cancelled=None) -> int:
         return 0
 
     def get_stats(self) -> dict:
@@ -372,7 +372,7 @@ class TestEveryRebuildKeepsATestsCompileFoundActions:
         assert ws.graph.node_id_for(ws.test, "ext:kept") in ws.graph.compile_found_ids()
 
     def test_the_stored_starts_graph_takes_them_over(self, ws):
-        """A compile delivered before a stored start reaches the graph that start installs.
+        """A compile delivered before a stored start reaches the graph that it installs.
 
         The start installs every protocol's stored graph merged into a new
         model, one protocol included, so the stored row is read in the graph
@@ -386,7 +386,7 @@ class TestEveryRebuildKeepsATestsCompileFoundActions:
                 kind="require",
                 formula_text="true",
                 line=4,
-                col=0,
+                start_col=0,
                 file=_TEST,
                 monitor_action="one_go",
                 mixin_kind="before",
@@ -408,11 +408,11 @@ class TestEveryRebuildKeepsATestsCompileFoundActions:
             semantic_model=None,
         )
         merge = merge_stored_requirement_graphs(
-            {"p": stored}, str(ws.ws), tier1_here=True
+            {"proto": stored}, str(ws.ws), tier1_here=lambda: True
         )
 
         populate_from_offline_index(
-            SimpleNamespace(protocol_indexes={"p": stored}),
+            SimpleNamespace(protocol_indexes={"proto": stored}),
             ws.indexer,
             requirement_graph=merge.graph,
         )
@@ -461,22 +461,8 @@ class _DeepIndexed:
         self.pipeline.run_tier3_background("", test)
 
 
-@pytest.fixture
-def parse_workers(monkeypatch):
-    """Set the deep index's worker count for one test."""
-
-    def _set(count: int) -> None:
-        monkeypatch.setenv("IVY_LSP_PARSE_WORKERS", str(count))
-        reset_config()
-
-    yield _set
-    monkeypatch.delenv("IVY_LSP_PARSE_WORKERS", raising=False)
-    reset_config()
-
-
 class TestTheDeepIndexKeepsThem:
     def test_the_serial_deep_index_keeps_them(self, tmp_path, parse_workers):
-        pytest.importorskip("ivy")
         from ivy_lsp.core.parsing.parser_session import IvyParserWrapper
 
         parse_workers(1)

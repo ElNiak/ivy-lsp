@@ -26,15 +26,11 @@ import os
 from pathlib import Path
 from typing import Any
 
+from ivy_lsp.infra.utils.private_files import close_to_owner, make_private_folder
 from ivy_lsp.mcp.tools.record_schema import PRESERVED_DIR, PRESERVED_SUB_KINDS
 
 #: The result field carrying a preserved output's pointer, or why there is none.
 FIELD = "preserved_output"
-
-#: Where a kept tool output's file is, beside :data:`FIELD`. Internal, like
-#: ``_context``: the reply header writes it on its preserved-output line, and no
-#: formatter prints it as a field of its own.
-PATH_FIELD = "_preserved_path"
 
 #: The sub-kind of a tool's whole output.
 TOOL_OUTPUT = "tool_output"
@@ -50,6 +46,15 @@ NOT_PRESERVED = "not preserved: "
 REASON_NO_PROTOCOL = (
     f"{NOT_PRESERVED}no protocol named, so the run has no home to keep it in"
 )
+
+#: What a run says that ended, by itself or not, with nothing to keep.
+REASON_NO_OUTPUT = (
+    f"{NOT_PRESERVED}the run ended before any of its output reached the server"
+)
+
+#: What a call says that started and gave no result: it ran out of time, was
+#: cancelled or failed.
+REASON_CUT_SHORT = f"{NOT_PRESERVED}the call ended before it had a whole output to keep"
 
 #: What a delegator says when the server that ran the tool sent no field.
 REASON_NO_FIELD = (
@@ -88,6 +93,26 @@ def write_once(folder: Path, name: str, content: bytes) -> Path:
         if tmp.exists():
             tmp.unlink()
     return path.resolve()
+
+
+def write_once_private(folder: Path, name: str, content: bytes) -> Path:
+    """:func:`write_once` for a Session folder, whose files only their owner reads.
+
+    Args:
+        folder: The Session folder; made with mode 0700 when missing.
+        name: The file's name, derived from *content* by the caller.
+        content: The file's bytes.
+
+    Returns:
+        The file's absolute path; the file's mode is 0600.
+
+    Raises:
+        OSError: The folder could not be made or the file not written.
+    """
+    make_private_folder(folder)
+    path = write_once(folder, name, content)
+    close_to_owner(path)
+    return path
 
 
 def preserve(
@@ -158,8 +183,10 @@ def keep_tool_output(
 ) -> None:
     """Preserve a run's whole output and set the result's :data:`FIELD`.
 
-    When the output was kept, :data:`PATH_FIELD` names its file too, for the
-    reply header's preserved-output line.
+    When the output was kept, the pointer carries its file's absolute
+    ``path`` too, for the reply header's preserved-output line and for a
+    delegator, which receives the pointer with the result. A citation names
+    a preserved output by ``{digest, size, sub_kind}`` alone.
 
     Args:
         result: The tool's result, changed in place.
@@ -168,9 +195,9 @@ def keep_tool_output(
         content: The run's whole output.
     """
     kept, path = _preserve(ctx, protocol, TOOL_OUTPUT, content)
+    if isinstance(kept, dict) and path is not None:
+        kept = {**kept, "path": str(path)}
     result[FIELD] = kept
-    if path is not None:
-        result[PATH_FIELD] = str(path)
 
 
 def iut_document(stdout: str, stderr: str, iut_logs: str | None) -> bytes:

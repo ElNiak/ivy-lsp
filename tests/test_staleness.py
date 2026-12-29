@@ -25,11 +25,6 @@ def _content_hash(text: str) -> str:
 
 class TestManifestLoadResult:
     def test_load_valid_manifest_with_metadata(self):
-        try:
-            import yaml
-        except ImportError:
-            pytest.skip("PyYAML not installed")
-
         content = """\
 rfc: RFC9000
 metadata:
@@ -62,11 +57,6 @@ requirements:
             os.unlink(path)
 
     def test_load_manifest_without_metadata(self):
-        try:
-            import yaml
-        except ImportError:
-            pytest.skip("PyYAML not installed")
-
         content = """\
 rfc: RFC9000
 requirements:
@@ -91,11 +81,6 @@ requirements:
         assert result.requirements == {}
 
     def test_load_manifest_with_validation_warnings(self):
-        try:
-            import yaml
-        except ImportError:
-            pytest.skip("PyYAML not installed")
-
         content = """\
 requirements:
   rfc9000:4.1:

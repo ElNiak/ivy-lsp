@@ -14,8 +14,10 @@ from unittest.mock import patch
 
 import pytest
 
+from ivy_lsp.infra.config import reset_config
 from ivy_lsp.infra.observability.session import workspace_hash
 from ivy_lsp.mcp import client as sidecar_client
+from tests.helpers.sidecar_health import serve_health
 
 
 @pytest.mark.asyncio
@@ -27,11 +29,9 @@ async def test_full_upgrade_downgrade_cycle(tmp_path, monkeypatch):
     port_file = tmp_path / f"ivy-mcp-{workspace_hash(root)}.port"
     answering: dict[int, dict] = {}
 
-    async def _fetch_health(port):
-        return answering.get(port)
-
-    monkeypatch.setattr(sidecar_client, "_runtime_dir", lambda: str(tmp_path))
-    monkeypatch.setattr(sidecar_client, "_fetch_health", _fetch_health)
+    monkeypatch.setenv("IVY_LSP_RUNTIME_DIR", str(tmp_path))
+    reset_config()
+    serve_health(monkeypatch, answering.get)
     # An empty Claude Code config dir: this process's parent has no record
     # there, so the monitor reads no session slot and no machine file.
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude-config"))
@@ -41,11 +41,9 @@ async def test_full_upgrade_downgrade_cycle(tmp_path, monkeypatch):
             root, _poll_interval=0.01, _held_interval=0.01, _max_iterations=2
         )
 
-    old_client = sidecar_client.get_sidecar_client()
     old_route = sidecar_client.get_sidecar_route()
     try:
         # Start clean
-        sidecar_client.set_sidecar_client(None)
         sidecar_client.set_sidecar_port(None)
         assert sidecar_client.get_sidecar_port() is None
 
@@ -64,7 +62,6 @@ async def test_full_upgrade_downgrade_cycle(tmp_path, monkeypatch):
         await _poll_once()
         assert sidecar_client.get_sidecar_port() is None  # Back to standalone
     finally:
-        sidecar_client.set_sidecar_client(old_client)
         sidecar_client.set_sidecar_route(old_route)
 
 

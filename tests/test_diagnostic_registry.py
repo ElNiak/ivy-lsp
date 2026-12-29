@@ -10,13 +10,12 @@ from lsprotocol import types as lsp
 
 from ivy_lsp.core.diagnostics import (
     DIAGNOSTIC_REGISTRY,
-    DiagnosticDescriptor,
-    DiagnosticMode,
     IvyDiagnostic,
     RelatedLocation,
     get_active_mode,
 )
-from ivy_lsp.core.diagnostics.modes import BASIC_MODE, STANDARD_MODE, STRICT_MODE
+from ivy_lsp.core.diagnostics.modes import BASIC_MODE, MODES, STANDARD_MODE, STRICT_MODE
+from ivy_lsp.infra.config import DIAGNOSTIC_MODE_NAMES
 
 # ---------------------------------------------------------------------------
 # Registry tests
@@ -36,6 +35,15 @@ class TestDiagnosticRegistry:
         assert desc.code == "ivy.syntax.missingLangHeader"
         assert desc.has_quick_fix is True
         assert desc.default_severity == lsp.DiagnosticSeverity.Warning
+
+    @pytest.mark.parametrize(
+        "code", ["ivy.module.unresolvedInclude", "ivy.include.nearMiss"]
+    )
+    def test_an_include_that_nothing_answers_is_an_error_with_a_fix(self, code):
+        """Ivy refuses the file, whether or not a like name exists."""
+        desc = DIAGNOSTIC_REGISTRY[code]
+        assert desc.default_severity == lsp.DiagnosticSeverity.Error
+        assert desc.has_quick_fix is True
 
     def test_descriptor_is_frozen(self):
         desc = DIAGNOSTIC_REGISTRY["ivy.syntax.missingLangHeader"]
@@ -220,6 +228,9 @@ class TestRelatedLocation:
 # ---------------------------------------------------------------------------
 
 
+_SEVERITY_NAMES = ("Error", "Warning", "Information", "Hint")
+
+
 class TestDiagnosticModes:
     def test_basic_accepts_errors_only(self):
         assert BASIC_MODE.accepts(lsp.DiagnosticSeverity.Error)
@@ -243,17 +254,46 @@ class TestDiagnosticModes:
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("IVY_LSP_DIAGNOSTIC_MODE", None)
             mode = get_active_mode()
-            assert mode.name == "standard"
-
-    def test_get_active_mode_from_env(self):
-        with patch.dict(os.environ, {"IVY_LSP_DIAGNOSTIC_MODE": "strict"}):
-            mode = get_active_mode()
             assert mode.name == "strict"
+
+    @pytest.mark.parametrize("text", ["basic", "Basic"])
+    def test_get_active_mode_from_env(self, text):
+        with patch.dict(os.environ, {"IVY_LSP_DIAGNOSTIC_MODE": text}):
+            mode = get_active_mode()
+            assert mode.name == "basic"
 
     def test_get_active_mode_invalid_falls_back(self):
         with patch.dict(os.environ, {"IVY_LSP_DIAGNOSTIC_MODE": "nonexistent"}):
             mode = get_active_mode()
-            assert mode.name == "standard"
+            assert mode.name == "strict"
+
+    def test_the_config_accepts_the_names_of_the_modes(self):
+        assert set(DIAGNOSTIC_MODE_NAMES) == set(MODES)
+
+    @pytest.mark.parametrize(
+        ("mode", "messages"),
+        [
+            (BASIC_MODE, ["Error", "none"]),
+            (STANDARD_MODE, ["Error", "Warning", "none", "Information"]),
+            (STRICT_MODE, ["Hint", "Error", "Warning", "none", "Information"]),
+        ],
+        ids=lambda value: getattr(value, "name", ""),
+    )
+    def test_a_mode_shows_its_severities_and_a_diagnostic_with_none(
+        self, mode, messages
+    ):
+        severities = {name: lsp.DiagnosticSeverity[name] for name in _SEVERITY_NAMES}
+        given = [
+            lsp.Diagnostic(
+                range=lsp.Range(lsp.Position(0, 0), lsp.Position(0, 1)),
+                message=name,
+                severity=severities.get(name),
+            )
+            for name in ("Hint", "Error", "Warning", "none", "Information")
+        ]
+        before = list(given)
+        assert [d.message for d in mode.shown(given)] == messages
+        assert given == before
 
 
 # ---------------------------------------------------------------------------
@@ -296,9 +336,10 @@ def test_post_init_rejects_inverted_end_character_same_line():
 
 
 def test_post_init_allows_inverted_end_character_across_lines():
-    """end_character may legitimately precede character across lines (e.g. multi-line span).
+    """Across lines, end_character may legitimately precede character.
 
-    Negative case for the same-line guard: across-lines inversions must NOT raise.
+    A multi-line span is an example. Negative case for the same-line guard:
+    across-lines inversions must NOT raise.
     """
     # Should succeed — no raise.
     d = IvyDiagnostic(

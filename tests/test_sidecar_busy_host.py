@@ -45,7 +45,10 @@ from ivy_lsp.mcp import server as server_mod
 from ivy_lsp.mcp.client import ROUTE_OWN, ROUTE_SLOT, LostInFlight
 from ivy_lsp.mcp.server import _next_poll_interval, _qualifying_route, _sidecar_monitor
 from ivy_lsp.mcp.tools import _try_sidecar_delegation
-from tests.helpers.reply import on_http
+from ivy_lsp.mcp.tools.formatters import format_tool_result
+from tests.helpers.fake_urlopen import URLOPEN
+from tests.helpers.reply import on_http, reply_text
+from tests.helpers.sidecar_health import serve_health
 
 pytestmark = pytest.mark.unit
 
@@ -62,7 +65,11 @@ _ENV_NAMES = ("IVY_LSP_DELEGATION_MARGIN", "IVY_WORKSPACE_ROOT", "IVY_SESSION_ID
 
 
 class _World:
-    """The slot files, the hosts' ``/health`` answers, and which ports are real."""
+    """The slot files, the hosts' ``/health`` answers, and which ports are real.
+
+    A port in ``real`` is asked over the network: ``fetched`` does not count it,
+    and its ``on_fetch`` never runs.
+    """
 
     def __init__(self, directory):
         self.directory = directory
@@ -98,21 +105,19 @@ def world(tmp_path, monkeypatch):
     held_before = sidecar_client.get_sidecar_route()
     sidecar_client.set_sidecar_route(None)
     the_world = _World(tmp_path)
-    real_fetch = sidecar_client._fetch_health
 
-    async def fetch(port):
+    def answer(port):
         the_world.fetched.append(port)
         happens = the_world.on_fetch.pop(port, None)
         if happens is not None:
             happens()
-        if port in the_world.real:
-            return await real_fetch(port)
         if port in the_world.busy:
             raise TimeoutError("timed out")
         return the_world.health.get(port)
 
-    monkeypatch.setattr(sidecar_client, "_runtime_dir", lambda: str(tmp_path))
-    monkeypatch.setattr(sidecar_client, "_fetch_health", fetch)
+    monkeypatch.setenv("IVY_LSP_RUNTIME_DIR", str(tmp_path))
+    reset_config()
+    serve_health(monkeypatch, answer, real_ports=the_world.real)
     monkeypatch.setattr(server_mod.os, "getppid", lambda: _PARENT)
     monkeypatch.setattr(
         server_mod, "claude_process_state", lambda _pid: CLAUDE_CONFIRMED
@@ -202,7 +207,9 @@ async def _delegate(result, tool: str = "ivy_verify"):
         ),
         on_http(),
     ):
-        return await _try_sidecar_delegation(tool, {"test_file": "t.ivy"}, 900.0)
+        return await _try_sidecar_delegation(
+            tool, {"test_file": "t.ivy"}, 900.0, call_id="test-call-2"
+        )
 
 
 def _after(lines: list[str], marker: str) -> str:
@@ -217,10 +224,6 @@ def _verify_reply() -> CallToolResult:
         content=[TextContent(type="text", text="done")],
         structuredContent={"success": True, "outcome": outcome},
     )
-
-
-def _text(result) -> str:
-    return result.content[0].text
 
 
 def _coded(warnings) -> list[str]:
@@ -283,14 +286,15 @@ class TestABusyHostIsKept:
 
     async def test_a_connect_that_times_out_is_a_busy_host(self):
         reason = TimeoutError("timed out")
-        with patch("urllib.request.urlopen", side_effect=urllib.error.URLError(reason)):
-            with pytest.raises(TimeoutError):
-                await sidecar_client._fetch_health(_OWN)
+        with patch(URLOPEN, side_effect=urllib.error.URLError(reason)):
+            check = await sidecar_client.check_sidecar_host(_OWN, _ROOT)
+        assert check.verdict == sidecar_client.HOST_BUSY
 
     async def test_a_refused_connection_is_no_answer(self):
         reason = ConnectionRefusedError(61, "Connection refused")
-        with patch("urllib.request.urlopen", side_effect=urllib.error.URLError(reason)):
-            assert await sidecar_client._fetch_health(_OWN) is None
+        with patch(URLOPEN, side_effect=urllib.error.URLError(reason)):
+            check = await sidecar_client.check_sidecar_host(_OWN, _ROOT)
+        assert check.verdict == sidecar_client.HOST_GONE
 
 
 class TestTheBusyBound:
@@ -427,7 +431,7 @@ class TestTheSlotAnswerWarning:
         assert f"session {_HOST_SESSION}, port {_SLOT}" in warning
         assert f"not this session's own (port {_OWN})" in warning
         assert warning.endswith("its own Language Server is not adopted yet")
-        assert _text(result).count(warning) == 1
+        assert reply_text(result).count(warning) == 1
 
     async def test_an_own_host_gone_after_it_was_held(self, delegator):
         delegator.own_slot(_OWN)
@@ -451,12 +455,12 @@ class TestTheSlotAnswerWarning:
             "its own Language Server failed its last check "
             "(gone: its /health gave no answer)"
         )
-        # ivy_analysis's formatter prints no warnings: the line follows the
-        # banner, inside the reply header.
-        lines = _text(result).splitlines()
-        assert lines[0].startswith("**Outcome**: ")
-        assert _after(lines, "**Sidecar host**") == f"> **Warning**: {warning}"
-        assert _text(result).count(warning) == 1
+        # The formatter prints the warnings under the body's heading, so no line
+        # is added to the reply header.
+        text = reply_text(result)
+        heading = "## Include Graph (full workspace)"
+        assert f"\n{heading}\n\n> **Warning**: {warning}\n" in text
+        assert text.count(warning) == 1
 
     async def test_with_the_banner_off_the_line_comes_first(
         self, delegator, monkeypatch
@@ -467,19 +471,19 @@ class TestTheSlotAnswerWarning:
         delegator.workspace_slot(_SLOT)
         delegator.serve(_SLOT, owner=_PEER)
         await _poll()
-        reply = CallToolResult(
-            content=[TextContent(type="text", text="{}")],
-            structuredContent={"success": True, "mode": "includes", "files": []},
-        )
+        sent = _verify_reply().structuredContent
+        text = format_tool_result("ivy_verify", sent)
+        reply = CallToolResult(content=[TextContent(type="text", text=text)])
 
-        result = await _delegate(reply, tool="ivy_analysis")
+        result = await _delegate(reply)
 
-        [warning] = _coded(result.structuredContent.get("warnings"))
         # With no banner, the line follows the header's outcome lines.
-        lines = _text(result).splitlines()
+        lines = reply_text(result).splitlines()
         assert lines[0].startswith("**Outcome**: ")
-        assert _after(lines, "**Contract**: ") == f"> **Warning**: {warning}"
-        assert "**Sidecar host**" not in _text(result)
+        added = _after(lines, "**Contract**: ")
+        assert added.startswith(f"> **Warning**: {_CODE}")
+        assert [line for line in lines if line != added] == text.splitlines()
+        assert "**Sidecar host**" not in reply_text(result)
 
     async def test_a_reused_port_answering_for_another_process(self, delegator):
         delegator.own_slot(_OWN)
@@ -506,7 +510,7 @@ class TestTheSlotAnswerWarning:
 
         result = await _delegate(reply)
 
-        lines = _text(result).splitlines()
+        lines = reply_text(result).splitlines()
         coded = [line for line in lines if _CODE in line]
         assert len(coded) == 1
         assert "**Sidecar host**" in lines[0]
@@ -528,7 +532,7 @@ class TestTheSlotAnswerWarning:
         result = await _delegate(reply)
 
         [warning] = _coded(result.structuredContent.get("warnings"))
-        assert _text(result).count(warning) == 1
+        assert reply_text(result).count(warning) == 1
         assert result.isError
 
     async def test_none_without_a_session_slot_port(self, delegator):
@@ -540,7 +544,7 @@ class TestTheSlotAnswerWarning:
         result = await _delegate(_verify_reply())
 
         assert _coded(result.structuredContent.get("warnings")) == []
-        assert _CODE not in _text(result)
+        assert _CODE not in reply_text(result)
 
     async def test_none_when_the_own_host_answers(self, delegator):
         delegator.own_slot(_OWN)
@@ -563,4 +567,4 @@ class TestTheSlotAnswerWarning:
         )
 
         assert _coded(result.structuredContent.get("warnings")) == []
-        assert _CODE not in _text(result)
+        assert _CODE not in reply_text(result)

@@ -3,7 +3,9 @@
 Covers the stall clock (30 r1 and its Correction), the per-submission record
 (30 r5, 69 R2), the superseded marker (30 r4, 69 Q2/Q3), crashes never cached
 (30 r4) and one callback per submission (69 Q4).  The subprocess is faked: each
-submission's pipe is a ``_Channel`` the test finishes when it chooses.
+submission's pipe is a ``Channel`` the test finishes when it chooses.
+
+The per-submission record is a ``compile:<file>`` job in the progress registry.
 """
 
 from __future__ import annotations
@@ -11,300 +13,40 @@ from __future__ import annotations
 import dataclasses
 import logging
 import pickle
+import re
 import threading
 import time
-from contextlib import contextmanager
+from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
-from unittest.mock import patch
 
 import pytest
 
+import ivy_lsp.infra.progress as progress_mod
 from ivy_lsp.core.compilation import compiler_manager as cm
 from ivy_lsp.core.compilation import ir as ir_mod
 from ivy_lsp.core.compilation.compiler_manager import CompilerManager
 from ivy_lsp.core.compilation.ir import CompiledModuleIR
 from ivy_lsp.infra.observability import LogCategory
+from ivy_lsp.infra.progress import progress
+from tests.helpers.compile_queue import (
+    WAIT,
+    ResultCollector,
+    as_stored,
+    compile_queue,
+    hold_in_start,
+    join_waiters,
+    on_disk,
+    wait_started,
+)
 
 pytestmark = pytest.mark.unit
 
 QUEUE_BUDGET = 0.2  # seconds: the stall budget the timing tests run under
 STALL_TIMEOUT = 0.1  # seconds: the compile budget of the tests that stall
 STALL_GRACE = 0.05  # seconds: _OCCUPANT_GRACE_S in the tests that stall
-WAIT = 3.0  # seconds: the bound on every wait in this file
 
-_RECORD_KEYS = {
-    "filepath",
-    "state",
-    "submitted_at",
-    "started_at",
-    "position",
-    "queue_wait_ms",
-    "staging",
-    "last_slot_released_at",
-}
-
-
-# -- the fake subprocess -----------------------------------------------------
-
-
-class _Channel:
-    """One submission's subprocess and pipe, as the parent sees them."""
-
-    def __init__(self, harness: "_Harness") -> None:
-        self.harness = harness
-        self.filepath = ""
-        self.started = threading.Event()
-        self.ready = threading.Event()
-        self.payload: Any = None
-        self.start_count = 0
-        self.start_error: Optional[BaseException] = None
-        # start() blocks on the gate, as spawn's start() runs before is_alive()
-        # can see the child; start_entered says it is in flight.
-        self.start_gate: Optional[threading.Event] = None
-        self.start_entered = threading.Event()
-        self.kill_error: Optional[BaseException] = None
-        self.killed = False
-        self.dead = False
-        self.finish_after: Optional[float] = None
-        self.counted = False
-        self.started_mono: Optional[float] = None
-        self.finished_mono: Optional[float] = None
-
-    def finish(self, payload: Any = None) -> None:
-        """Make the parent's ``poll`` return; ``recv`` yields *payload*."""
-        if payload is None:
-            payload = CompiledModuleIR(success=True, source_file=self.filepath)
-        if self.payload is None:
-            self.payload = payload
-        if self.finished_mono is None:
-            self.finished_mono = time.monotonic()
-        self.ready.set()
-
-
-class _ParentConn:
-    def __init__(self, channel: _Channel) -> None:
-        self.channel = channel
-
-    def poll(self, timeout: float) -> bool:
-        return self.channel.ready.wait(timeout)
-
-    def recv(self) -> Any:
-        payload = self.channel.payload
-        if isinstance(payload, BaseException):
-            raise payload
-        return payload
-
-    def close(self) -> None:
-        self.channel.harness.closed(self.channel)
-
-
-class _ChildConn:
-    def __init__(self, channel: _Channel) -> None:
-        self.channel = channel
-
-    def close(self) -> None:
-        pass
-
-
-class _FakeProcess:
-    """``multiprocessing.Process`` stand-in driven by its ``_Channel``."""
-
-    def __init__(self, channel: _Channel) -> None:
-        self.channel = channel
-        self.pid: Optional[int] = None
-
-    def start(self) -> None:
-        if self.channel.start_error is not None:
-            raise self.channel.start_error
-        self.channel.start_entered.set()
-        if self.channel.start_gate is not None:
-            assert self.channel.start_gate.wait(WAIT), "start gate never opened"
-        self.pid = 1
-        self.channel.start_count += 1
-        self.channel.started_mono = time.monotonic()
-        self.channel.harness.started(self.channel)
-        self.channel.started.set()
-        if self.channel.finish_after is not None:
-            timer = threading.Timer(self.channel.finish_after, self.channel.finish)
-            timer.daemon = True
-            timer.start()
-
-    def is_alive(self) -> bool:
-        ch = self.channel
-        return ch.started.is_set() and not (ch.dead or ch.killed or ch.ready.is_set())
-
-    def kill(self) -> None:
-        if self.channel.kill_error is not None:
-            raise self.channel.kill_error
-        # What a killed child leaves on the pipe: end of file.
-        self.channel.killed = True
-        self.channel.payload = EOFError()
-        self.channel.ready.set()
-
-    def join(self, timeout: Optional[float] = None) -> None:
-        pass
-
-
-class _Harness:
-    """Hands out channels, counts processes, records ``log_phase`` calls."""
-
-    def __init__(self) -> None:
-        self.channels: List[_Channel] = []
-        self.procs: List[_FakeProcess] = []
-        self.records: List[Dict[str, Any]] = []
-        self.plans: Dict[str, Dict[str, Any]] = {}
-        self._lock = threading.Lock()
-        self.running = 0
-        self.max_running = 0
-
-    def plan(self, filepath: str, **options: Any) -> None:
-        """Set *filepath*'s next submission's options (read at construction)."""
-        self.plans[filepath] = options
-
-    def pipe(self, duplex: bool = False):
-        channel = _Channel(self)
-        self.channels.append(channel)
-        return _ParentConn(channel), _ChildConn(channel)
-
-    def process(self, target=None, args=(), daemon=None) -> _FakeProcess:
-        channel = args[2].channel
-        channel.filepath = args[1]
-        for name, value in self.plans.pop(args[1], {}).items():
-            setattr(channel, name, value)
-        proc = _FakeProcess(channel)
-        self.procs.append(proc)
-        return proc
-
-    def started(self, channel: _Channel) -> None:
-        with self._lock:
-            channel.counted = True
-            self.running += 1
-            self.max_running = max(self.max_running, self.running)
-
-    def closed(self, channel: _Channel) -> None:
-        with self._lock:
-            if channel.counted:
-                channel.counted = False
-                self.running -= 1
-
-    def procs_for(self, filepath: str) -> List[_FakeProcess]:
-        return [p for p in self.procs if p.channel.filepath == filepath]
-
-    def messages(self) -> List[str]:
-        return [r["message"] for r in self.records]
-
-
-class _Collector:
-    """Callbacks that record ``(tag, ir, thread name)`` and can be waited on."""
-
-    def __init__(self) -> None:
-        self.calls: List[tuple] = []
-        self._cond = threading.Condition()
-
-    def callback(self, tag: str):
-        def on_result(ir: CompiledModuleIR) -> None:
-            with self._cond:
-                self.calls.append((tag, ir, threading.current_thread().name))
-                self._cond.notify_all()
-
-        return on_result
-
-    def of(self, tag: str) -> List[tuple]:
-        with self._cond:
-            return [c for c in self.calls if c[0] == tag]
-
-    def wait(self, tag: str, count: int = 1, timeout: float = WAIT) -> List[tuple]:
-        with self._cond:
-            ok = self._cond.wait_for(
-                lambda: len([c for c in self.calls if c[0] == tag]) >= count, timeout
-            )
-        assert ok, f"{tag!r} was not called back {count} time(s) within {timeout}s"
-        return self.of(tag)
-
-    def one(self, tag: str) -> CompiledModuleIR:
-        """Wait for *tag*'s delivery; assert it ran on a compile waiter thread."""
-        ((_, ir, thread),) = self.wait(tag)
-        assert thread.startswith("ivy-compile-"), thread
-        return ir
-
-
-def _join_waiters(timeout: float = WAIT) -> None:
-    deadline = time.monotonic() + timeout
-    for thread in threading.enumerate():
-        if thread.name.startswith("ivy-compile-"):
-            thread.join(max(0.0, deadline - time.monotonic()))
-
-
-@contextmanager
-def _queue(**kwargs: Any):
-    """Yield ``(manager, harness)`` with the subprocess faked out."""
-    harness = _Harness()
-    mgr = CompilerManager(staging_dir=None, **kwargs)
-    real = cm.log_phase
-
-    def spy(logger, **record):
-        harness.records.append(record)
-        return real(logger, **record)
-
-    try:
-        with (
-            patch.object(cm, "multiprocessing") as mp,
-            patch.object(cm, "log_phase", side_effect=spy),
-        ):
-            ctx = mp.get_context.return_value
-            ctx.Pipe = harness.pipe
-            ctx.Process = harness.process
-            try:
-                yield mgr, harness
-            finally:
-                # Unwind every waiter before the patches go away; a start
-                # still held at its gate is let through first.
-                for channel in list(harness.channels):
-                    if channel.start_gate is not None:
-                        channel.start_gate.set()
-                    channel.finish()
-                _join_waiters()
-    finally:
-        mgr.shutdown()
-
-
-def _wait_started(harness: _Harness, filepath: str, index: int = -1) -> None:
-    deadline = time.monotonic() + WAIT
-    while time.monotonic() < deadline:
-        procs = harness.procs_for(filepath)
-        if procs and procs[index].channel.started.wait(0.01):
-            return
-    raise AssertionError(f"{filepath} never started")
-
-
-def _hold_in_start(
-    mgr: CompilerManager, harness: _Harness, got: _Collector, filepath: str
-) -> _Channel:
-    """Submit *filepath* and leave it inside ``start()``, holding its slot."""
-    harness.plan(filepath, start_gate=threading.Event())  # nobody opens it
-    mgr.compile_async("type t\n", filepath, got.callback(filepath))
-    deadline = time.monotonic() + WAIT
-    while not harness.procs_for(filepath) and time.monotonic() < deadline:
-        time.sleep(0.01)
-    channel = harness.procs_for(filepath)[0].channel
-    assert channel.start_entered.wait(WAIT), f"{filepath} never entered start()"
-    return channel
-
-
-def _on_disk(tmp_path, name: str, text: str) -> str:
-    """Write *text* to *name* under *tmp_path*; return its path.
-
-    A cache lookup by path reads the file, so a test that looks one up
-    compiles a file that exists, holding the text the lookup should match.
-    """
-    path = tmp_path / name
-    path.write_text(text)
-    return str(path)
-
-
-def _as_stored(ir: CompiledModuleIR) -> CompiledModuleIR:
-    """Return *ir* as the cache stores it: a delivered copy carries its order."""
-    return dataclasses.replace(ir, submission_order=None)
+# A queued compile job's detail.
+_QUEUED_DETAIL = r"queue position (?P<position>\d+), last moved (?P<moved>\d+) s ago"
 
 
 # -- 1. the stall ------------------------------------------------------------
@@ -312,13 +54,13 @@ def _as_stored(ir: CompiledModuleIR) -> CompiledModuleIR:
 
 def test_a_stall_fails_the_waiter_once_uncached_and_leaks_no_slot(monkeypatch):
     monkeypatch.setattr(cm, "_OCCUPANT_GRACE_S", STALL_GRACE)
-    got = _Collector()
-    with _queue(
+    got = ResultCollector()
+    with compile_queue(
         timeout=STALL_TIMEOUT, max_concurrent=2, queue_timeout=QUEUE_BUDGET
     ) as (mgr, h):
         for name in ("/w/a.ivy", "/w/b.ivy"):
             # Holds its slot inside start(), past its compile budget.
-            _hold_in_start(mgr, h, got, name)
+            hold_in_start(mgr, h, got, name)
 
         began = time.monotonic()
         mgr.compile_async("type c\n", "/w/c.ivy", got.callback("c"))
@@ -358,11 +100,11 @@ def test_a_stall_fails_the_waiter_once_uncached_and_leaks_no_slot(monkeypatch):
 
 def test_a_stall_keeps_its_warning_record(monkeypatch):
     monkeypatch.setattr(cm, "_OCCUPANT_GRACE_S", STALL_GRACE)
-    got = _Collector()
-    with _queue(
+    got = ResultCollector()
+    with compile_queue(
         timeout=STALL_TIMEOUT, max_concurrent=1, queue_timeout=QUEUE_BUDGET
     ) as (mgr, h):
-        _hold_in_start(mgr, h, got, "/w/a.ivy")
+        hold_in_start(mgr, h, got, "/w/a.ivy")
         mgr.compile_async("type t\n", "/w/b.ivy", got.callback("b"))
         got.one("b")
     (rec,) = [r for r in h.records if r["message"] == "Compiler semaphore timeout"]
@@ -379,15 +121,15 @@ def test_a_stall_keeps_its_warning_record(monkeypatch):
 
 
 def test_one_slow_slot_while_the_other_keeps_moving_is_not_a_stall():
-    got = _Collector()
+    got = ResultCollector()
     tail = [f"/w/b{i}.ivy" for i in range(8)]
-    with _queue(timeout=10.0, max_concurrent=2, queue_timeout=QUEUE_BUDGET) as (
+    with compile_queue(timeout=10.0, max_concurrent=2, queue_timeout=QUEUE_BUDGET) as (
         mgr,
         h,
     ):
         h.plan("/w/slow.ivy", finish_after=2 * QUEUE_BUDGET)  # live, in budget
         mgr.compile_async("type s\n", "/w/slow.ivy", got.callback("/w/slow.ivy"))
-        _wait_started(h, "/w/slow.ivy")
+        wait_started(h, "/w/slow.ivy")
         for name in tail:
             h.plan(name, finish_after=0.06)
             mgr.compile_async("type t\n", name, got.callback(name))
@@ -404,15 +146,15 @@ def test_one_slow_slot_while_the_other_keeps_moving_is_not_a_stall():
 
 
 def test_two_live_in_budget_occupants_are_not_a_stall():
-    got = _Collector()
-    with _queue(timeout=10.0, max_concurrent=2, queue_timeout=QUEUE_BUDGET) as (
+    got = ResultCollector()
+    with compile_queue(timeout=10.0, max_concurrent=2, queue_timeout=QUEUE_BUDGET) as (
         mgr,
         h,
     ):
         for name in ("/w/a.ivy", "/w/b.ivy"):
             h.plan(name, finish_after=2 * QUEUE_BUDGET)
             mgr.compile_async("type t\n", name, got.callback(name))
-            _wait_started(h, name)
+            wait_started(h, name)
         h.plan("/w/c.ivy", finish_after=0.0)
         mgr.compile_async("type c\n", "/w/c.ivy", got.callback("c"))
 
@@ -437,15 +179,15 @@ def test_two_in_budget_occupants_that_are_not_alive_are_not_a_stall():
     # A slot holder whose process reports not alive is still on its way to
     # the release: it has not started yet, has sent its result, or was just
     # killed.  It counts for as long as it is inside its budget.
-    got = _Collector()
-    with _queue(timeout=10.0, max_concurrent=2, queue_timeout=QUEUE_BUDGET) as (
+    got = ResultCollector()
+    with compile_queue(timeout=10.0, max_concurrent=2, queue_timeout=QUEUE_BUDGET) as (
         mgr,
         h,
     ):
         for name in ("/w/a.ivy", "/w/b.ivy"):
             h.plan(name, dead=True, finish_after=2 * QUEUE_BUDGET)
             mgr.compile_async("type t\n", name, got.callback(name))
-            _wait_started(h, name)
+            wait_started(h, name)
         h.plan("/w/c.ivy", finish_after=0.0)
         mgr.compile_async("type c\n", "/w/c.ivy", got.callback("c"))
 
@@ -462,8 +204,8 @@ def test_two_occupants_at_their_compile_budget_are_not_a_stall():
     # starts after it, and the slot frees only after kill + drain + join.
     # Both occupants start together, so they reach the budget together and a
     # queued waiter's check can land between expiry and release.
-    got = _Collector()
-    with _queue(timeout=1.0, max_concurrent=2, queue_timeout=QUEUE_BUDGET) as (
+    got = ResultCollector()
+    with compile_queue(timeout=1.0, max_concurrent=2, queue_timeout=QUEUE_BUDGET) as (
         mgr,
         h,
     ):
@@ -491,13 +233,16 @@ def test_a_moving_queue_is_not_a_stall_even_with_no_occupant_in_budget(monkeypat
     # 16-file tail (~0.96 s on one slot) keeps its later waiters queued past
     # the budget.
     monkeypatch.setattr(cm, "_OCCUPANT_GRACE_S", -10.0)
-    got = _Collector()
+    got = ResultCollector()
     budget = 0.5
     tail = [f"/w/d{i}.ivy" for i in range(16)]
-    with _queue(timeout=10.0, max_concurrent=2, queue_timeout=budget) as (mgr, h):
+    with compile_queue(timeout=10.0, max_concurrent=2, queue_timeout=budget) as (
+        mgr,
+        h,
+    ):
         h.plan("/w/held.ivy", finish_after=2 * budget)
         mgr.compile_async("type h\n", "/w/held.ivy", got.callback("/w/held.ivy"))
-        _wait_started(h, "/w/held.ivy")
+        wait_started(h, "/w/held.ivy")
         for name in tail:
             h.plan(name, finish_after=0.06)
             mgr.compile_async("type t\n", name, got.callback(name))
@@ -511,9 +256,9 @@ def test_a_moving_queue_is_not_a_stall_even_with_no_occupant_in_budget(monkeypat
 
 
 def test_a_crash_is_delivered_once_and_never_cached(tmp_path):
-    a = _on_disk(tmp_path, "a.ivy", "type t\n")
-    got = _Collector()
-    with _queue(timeout=10.0) as (mgr, h):
+    a = on_disk(tmp_path, "a.ivy", "type t\n")
+    got = ResultCollector()
+    with compile_queue(timeout=10.0) as (mgr, h):
         h.plan(a, finish_after=0.0, payload=EOFError())
         mgr.compile_async("type t\n", a, got.callback("first"))
         first = got.one("first")
@@ -526,7 +271,7 @@ def test_a_crash_is_delivered_once_and_never_cached(tmp_path):
         second = got.one("second")
         assert second.success is True
         assert len(h.procs_for(a)) == 2
-        _join_waiters()
+        join_waiters()
         assert len(got.of("first")) == 1
 
 
@@ -536,9 +281,9 @@ def test_a_crash_is_delivered_once_and_never_cached(tmp_path):
     ids=["receive-exception", "non-ir-object"],
 )
 def test_the_other_crash_shapes_are_not_cached(payload, tmp_path):
-    a = _on_disk(tmp_path, "a.ivy", "type t\n")
-    got = _Collector()
-    with _queue(timeout=10.0) as (mgr, h):
+    a = on_disk(tmp_path, "a.ivy", "type t\n")
+    got = ResultCollector()
+    with compile_queue(timeout=10.0) as (mgr, h):
         h.plan(a, finish_after=0.0, payload=payload)
         mgr.compile_async("type t\n", a, got.callback("a"))
         assert got.one("a").cause == "crashed"
@@ -551,12 +296,12 @@ def test_the_other_crash_shapes_are_not_cached(payload, tmp_path):
 def test_superseding_a_running_compile_delivers_superseded_not_crashed(
     caplog, tmp_path
 ):
-    a = _on_disk(tmp_path, "a.ivy", "type new\n")
-    got = _Collector()
+    a = on_disk(tmp_path, "a.ivy", "type new\n")
+    got = ResultCollector()
     caplog.set_level(logging.DEBUG, logger=cm.logger.name)
-    with _queue(timeout=10.0) as (mgr, h):
+    with compile_queue(timeout=10.0) as (mgr, h):
         mgr.compile_async("type old\n", a, got.callback("old"))
-        _wait_started(h, a)
+        wait_started(h, a)
         mgr.compile_async("type new\n", a, got.callback("new"))
 
         old = got.one("old")
@@ -571,7 +316,7 @@ def test_superseding_a_running_compile_delivers_superseded_not_crashed(
 
         h.procs_for(a)[1].channel.finish()
         assert got.one("new").success is True
-        _join_waiters()
+        join_waiters()
         assert len(got.of("old")) == 1
         records = list(h.records)
 
@@ -610,10 +355,10 @@ def test_superseding_a_running_compile_delivers_superseded_not_crashed(
 
 
 def test_a_superseded_queued_submission_never_starts_and_frees_its_slot():
-    got = _Collector()
-    with _queue(timeout=10.0, max_concurrent=1, queue_timeout=5.0) as (mgr, h):
+    got = ResultCollector()
+    with compile_queue(timeout=10.0, max_concurrent=1, queue_timeout=5.0) as (mgr, h):
         mgr.compile_async("type h\n", "/w/hold.ivy", got.callback("hold"))
-        _wait_started(h, "/w/hold.ivy")
+        wait_started(h, "/w/hold.ivy")
         mgr.compile_async("type old\n", "/w/q.ivy", got.callback("old"))
         h.plan("/w/q.ivy", finish_after=0.0)
         mgr.compile_async("type new\n", "/w/q.ivy", got.callback("new"))
@@ -649,10 +394,10 @@ def test_a_superseded_queued_submission_never_starts_and_frees_its_slot():
 def test_a_resubmission_during_start_kills_the_superseded_compile(tmp_path):
     # The resubmission lands while spawn's start() runs, so it finds no
     # live process and cannot kill it.
-    a = _on_disk(tmp_path, "a.ivy", "type new\n")
-    got = _Collector()
+    a = on_disk(tmp_path, "a.ivy", "type new\n")
+    got = ResultCollector()
     gate = threading.Event()
-    with _queue(timeout=10.0, max_concurrent=1, queue_timeout=QUEUE_BUDGET) as (
+    with compile_queue(timeout=10.0, max_concurrent=1, queue_timeout=QUEUE_BUDGET) as (
         mgr,
         h,
     ):
@@ -675,13 +420,13 @@ def test_a_resubmission_during_start_kills_the_superseded_compile(tmp_path):
 
         # The newer submission takes the freed slot instead of stalling
         # behind a live, untracked compile.
-        _wait_started(h, a, index=1)
+        wait_started(h, a, index=1)
         assert got.of("new") == []
         h.procs_for(a)[1].channel.finish()
         new = got.one("new")
         assert new.success is True
         assert new.cause is None
-        assert mgr.get_cached(a) == _as_stored(new)
+        assert mgr.get_cached(a) == as_stored(new)
 
         # The old text is not served: compiling it again starts a process.
         h.plan(a, finish_after=0.0)
@@ -698,15 +443,15 @@ def test_a_superseded_compile_that_survives_its_kill_holds_its_slot_uncached(
     # Review I1(b): the kill fails, so the superseded compile keeps running
     # outside _active. It still holds a slot and counts as an occupant;
     # its real result is delivered unmarked but never cached (R-7 amended).
-    a = _on_disk(tmp_path, "a.ivy", "type new\n")
-    got = _Collector()
-    with _queue(timeout=10.0, max_concurrent=1, queue_timeout=QUEUE_BUDGET) as (
+    a = on_disk(tmp_path, "a.ivy", "type new\n")
+    got = ResultCollector()
+    with compile_queue(timeout=10.0, max_concurrent=1, queue_timeout=QUEUE_BUDGET) as (
         mgr,
         h,
     ):
         h.plan(a, kill_error=OSError("kill refused"))
         mgr.compile_async("type old\n", a, got.callback("old"))
-        _wait_started(h, a)
+        wait_started(h, a)
         mgr.compile_async("type new\n", a, got.callback("new"))
         old_channel, new_channel = (p.channel for p in h.procs_for(a))
         assert old_channel.killed is False
@@ -720,11 +465,11 @@ def test_a_superseded_compile_that_survives_its_kill_holds_its_slot_uncached(
         assert mgr.get_stats()["cachedFiles"] == 0
         assert mgr.get_cached(a) is None
 
-        _wait_started(h, a, index=1)
+        wait_started(h, a, index=1)
         new_channel.finish()
         new = got.one("new")
         assert new.success is True
-        assert mgr.get_cached(a) == _as_stored(new)
+        assert mgr.get_cached(a) == as_stored(new)
     assert "Compiler semaphore timeout" not in h.messages()
 
 
@@ -734,23 +479,23 @@ def test_a_superseded_compile_that_survives_its_kill_holds_its_slot_uncached(
 def test_a_raising_callback_is_called_once_and_logged(caplog):
     caplog.set_level(logging.WARNING, logger=cm.logger.name)
     calls: List[str] = []
-    got = _Collector()
+    got = ResultCollector()
 
     def explode(ir: CompiledModuleIR) -> None:
         calls.append(threading.current_thread().name)
         raise RuntimeError("callback bug")
 
-    with _queue(timeout=10.0) as (mgr, h):
+    with compile_queue(timeout=10.0) as (mgr, h):
         h.plan("/w/a.ivy", finish_after=0.0)
         mgr.compile_async("type t\n", "/w/a.ivy", explode)
-        _join_waiters()
+        join_waiters()
         assert len(calls) == 1
         assert calls[0].startswith("ivy-compile-")
 
         h.plan("/w/b.ivy", finish_after=0.0)
         mgr.compile_async("type t\n", "/w/b.ivy", got.callback("b"))
         assert got.one("b").success is True
-        _join_waiters()
+        join_waiters()
     assert len(calls) == 1
     (warning,) = [
         r for r in caplog.records if r.getMessage().startswith("Compile callback")
@@ -763,13 +508,13 @@ def test_a_raising_callback_is_called_once_and_logged(caplog):
 
 
 def test_a_compile_timeout_is_delivered_once_on_the_waiter_thread(caplog, tmp_path):
-    a = _on_disk(tmp_path, "a.ivy", "type t\n")
+    a = on_disk(tmp_path, "a.ivy", "type t\n")
     caplog.set_level(logging.DEBUG, logger=cm.logger.name)
-    got = _Collector()
-    with _queue(timeout=0.1) as (mgr, h):
+    got = ResultCollector()
+    with compile_queue(timeout=0.1) as (mgr, h):
         mgr.compile_async("type t\n", a, got.callback("a"))
         ir = got.one("a")
-        _join_waiters()
+        join_waiters()
         assert ir.cause == "timed_out"
         assert h.procs_for(a)[0].channel.killed is True
         assert len(got.of("a")) == 1
@@ -784,13 +529,13 @@ def test_a_compile_timeout_is_delivered_once_on_the_waiter_thread(caplog, tmp_pa
 
 
 def test_a_start_failure_still_yields_one_crashed_result(tmp_path):
-    a = _on_disk(tmp_path, "a.ivy", "type t\n")
-    got = _Collector()
-    with _queue(timeout=10.0) as (mgr, h):
+    a = on_disk(tmp_path, "a.ivy", "type t\n")
+    got = ResultCollector()
+    with compile_queue(timeout=10.0) as (mgr, h):
         h.plan(a, start_error=OSError("cannot spawn"))
         mgr.compile_async("type t\n", a, got.callback("a"))
         ir = got.one("a")
-        _join_waiters()
+        join_waiters()
         assert ir.cause == "crashed"
         assert ir.errors == ("cannot spawn",)
         assert ir.compile_duration == 0.0
@@ -798,55 +543,240 @@ def test_a_start_failure_still_yields_one_crashed_result(tmp_path):
         assert mgr.get_cached(a) is None
 
 
-# -- 8. the per-submission record --------------------------------------------
+# -- 8. the per-submission job record ----------------------------------------
 
 
-def test_submissions_reports_queued_and_running_records():
-    got = _Collector()
-    with _queue(timeout=10.0, max_concurrent=1, queue_timeout=5.0) as (mgr, h):
-        built = time.time()
+@pytest.fixture
+def jobs():
+    """The progress registry, empty when the test starts and when it ends."""
+    progress.clear()
+    yield
+    progress.clear()
+
+
+def _job(filepath: str) -> Optional[Dict[str, Any]]:
+    """Return the poll view of *filepath*'s ``compile:<file>`` job, or None."""
+    return progress.get(f"compile:{filepath}")
+
+
+def _queued_at(filepath: str) -> re.Match:
+    """Parse *filepath*'s queued detail; fail unless it reads one."""
+    view = _job(filepath)
+    assert view is not None and view["phase"] == "queued", view
+    match = re.fullmatch(_QUEUED_DETAIL, view["detail"] or "")
+    assert match, view["detail"]
+    return match
+
+
+@pytest.mark.usefixtures("jobs")
+def test_job_records_read_queued_by_position_then_running_then_done(monkeypatch):
+    # One clock, moved by hand, for the manager and the registry alike: the
+    # readings below are exact, where a loaded machine would move a real one's.
+    clock = SimpleNamespace(now=1000.0)
+    fake = SimpleNamespace(monotonic=lambda: clock.now, time=time.time)
+    monkeypatch.setattr(cm, "time", fake)
+    monkeypatch.setattr(progress_mod, "time", fake)
+    got = ResultCollector()
+    with compile_queue(timeout=10.0, max_concurrent=1, queue_timeout=5.0) as (mgr, h):
         mgr.compile_async("type h\n", "/w/hold.ivy", got.callback("hold"))
-        _wait_started(h, "/w/hold.ivy")
+        wait_started(h, "/w/hold.ivy")
         mgr.compile_async("type q\n", "/w/q.ivy", got.callback("q"))
         mgr.compile_async("type r\n", "/w/r.ivy", got.callback("r"))
 
-        records = {r["filepath"]: r for r in mgr.submissions()}
-        assert set(records) == {"/w/hold.ivy", "/w/q.ivy", "/w/r.ivy"}
-        for record in records.values():
-            assert set(record) == _RECORD_KEYS
-            assert record["staging"] == "source_dir"
-            assert built - 5 <= record["last_slot_released_at"] <= time.time()
-        stamp = records["/w/q.ivy"]["last_slot_released_at"]
-
-        hold = records["/w/hold.ivy"]
-        assert hold["state"] == "running"
-        assert hold["position"] == 1
-        assert hold["submitted_at"] <= hold["started_at"]
-        assert hold["queue_wait_ms"] >= 0.0
-
+        hold = _job("/w/hold.ivy")
+        assert (hold["kind"], hold["name"]) == ("job", "compile")
+        assert (hold["phase"], hold["detail"]) == ("running", None)
+        assert hold["budget_s"] == 10.0
+        orders = {}
         for name, position in (("/w/q.ivy", 1), ("/w/r.ivy", 2)):
-            queued = records[name]
-            assert queued["state"] == "queued"
-            assert queued["position"] == position
-            assert queued["started_at"] is None
-            assert queued["queue_wait_ms"] is None
-            assert built <= queued["submitted_at"] <= time.time()
+            assert int(_queued_at(name)["position"]) == position
+            assert mgr.queue_position(name) == position
+            orders[name] = _job(name)["extra"]["submission_order"]
+            assert _job(name)["extra"]["staging"] == "source_dir"
+            # The compile budget runs from the start, not while queued.
+            assert _job(name)["budget_remaining_s"] is None
+        assert orders["/w/q.ivy"] < orders["/w/r.ivy"]
+        assert hold["extra"] == {
+            "staging": "source_dir",
+            "submission_order": orders["/w/q.ivy"] - 1,
+            "queued_s": hold["extra"]["queued_s"],
+        }
+        assert hold["budget_remaining_s"] is not None
+        assert mgr.queue_position("/w/hold.ivy") is None  # running
+        assert mgr.queue_position("/w/never.ivy") is None
+
+        # "Last moved" counts from the last slot release, here the
+        # manager's construction.
+        clock.now += 1.1
+        assert int(_queued_at("/w/r.ivy")["moved"]) == 1
 
         h.procs_for("/w/hold.ivy")[0].channel.finish()
         got.one("hold")
-        # Whichever queued waiter the semaphore wakes first takes the slot.
+        # Ended before its delivery, so a caller handed the result reads it.
+        assert _job("/w/hold.ivy")["phase"] == "done"
+        assert _job("/w/hold.ivy")["detail"] is None
+        # Whichever queued waiter the semaphore wakes first takes the slot;
+        # the other moves up.
         deadline = time.monotonic() + WAIT
-        running_now: List[Dict[str, Any]] = []
+        running_now: List[str] = []
         while not running_now and time.monotonic() < deadline:
-            records = {r["filepath"]: r for r in mgr.submissions()}
-            running_now = [r for r in records.values() if r["state"] == "running"]
+            running_now = [
+                name
+                for name in ("/w/q.ivy", "/w/r.ivy")
+                if _job(name)["phase"] == "running"
+            ]
             time.sleep(0.01)
-        assert "/w/hold.ivy" not in records
         (running,) = running_now
-        assert running["filepath"] in {"/w/q.ivy", "/w/r.ivy"}
-        assert running["started_at"] >= running["submitted_at"]
-        assert running["queue_wait_ms"] > 0.0
-        assert running["last_slot_released_at"] > stamp
+        started = _job(running)
+        assert started["detail"] is None
+        # Two clocks: the queue's in queued_s, the compile's from its start.
+        assert started["extra"]["queued_s"] == 1.1
+        assert started["elapsed_s"] == 0.0
+        assert started["budget_remaining_s"] == 10.0
+        (waiting,) = {"/w/q.ivy", "/w/r.ivy"} - {running}
+        moved = _queued_at(waiting)
+        assert (int(moved["position"]), int(moved["moved"])) == (1, 0)
+        assert mgr.queue_position(waiting) == 1
+        assert _job(waiting)["budget_remaining_s"] is None
+
+
+def _refused(*_args, **_kwargs):
+    raise RuntimeError("the registry refused")
+
+
+@pytest.mark.usefixtures("jobs")
+def test_a_job_begin_that_raises_leaves_no_registration_behind(monkeypatch):
+    """Never an active entry no waiter will ever end."""
+    monkeypatch.setattr(progress, "begin", _refused)
+    got = ResultCollector()
+    with compile_queue(timeout=10.0, max_concurrent=1, queue_timeout=5.0) as (mgr, _h):
+        with pytest.raises(RuntimeError, match="the registry refused"):
+            mgr.compile_async("type a\n", "/w/a.ivy", got.callback("a"))
+
+        assert mgr.get_stats()["activeProcesses"] == 0
+        assert got.of("a") == []
+
+
+@pytest.mark.usefixtures("jobs")
+def test_a_job_finish_that_raises_still_delivers_the_result(monkeypatch):
+    """Never a waiter left waiting for a result that never comes."""
+    raised: list[BaseException] = []
+    monkeypatch.setattr(
+        threading, "excepthook", lambda args: raised.append(args.exc_value)
+    )
+    finish = progress.finish
+
+    def finish_but_the_compiles(record_id, phase, **kwargs):
+        if record_id == "compile:/w/a.ivy":
+            _refused()
+        return finish(record_id, phase, **kwargs)
+
+    monkeypatch.setattr(progress, "finish", finish_but_the_compiles)
+    got = ResultCollector()
+    with compile_queue(timeout=10.0, max_concurrent=1, queue_timeout=5.0) as (mgr, h):
+        mgr.compile_async("type a\n", "/w/a.ivy", got.callback("a"))
+        wait_started(h, "/w/a.ivy")
+        h.procs_for("/w/a.ivy")[0].channel.finish()
+
+        assert got.one("a").errors == ()
+    assert [str(exc) for exc in raised] == ["the registry refused"]
+
+
+@pytest.mark.usefixtures("jobs")
+def test_a_compile_error_ends_its_job_failed_with_its_cause():
+    failed = CompiledModuleIR(success=False, source_file="/w/a.ivy", errors=("e",))
+    with compile_queue(timeout=10.0) as (mgr, h):
+        h.plan("/w/a.ivy", payload=failed, finish_after=0.0)
+        assert mgr.compile_sync("type a\n", "/w/a.ivy").cause == "compile_error"
+
+        view = _job("/w/a.ivy")
+        assert (view["phase"], view["detail"]) == ("failed", "compile_error")
+
+
+@pytest.mark.usefixtures("jobs")
+def test_a_stall_ends_its_job_failed_queue_timeout(monkeypatch):
+    monkeypatch.setattr(cm, "_OCCUPANT_GRACE_S", STALL_GRACE)
+    got = ResultCollector()
+    with compile_queue(
+        timeout=STALL_TIMEOUT, max_concurrent=1, queue_timeout=QUEUE_BUDGET
+    ) as (mgr, h):
+        hold_in_start(mgr, h, got, "/w/a.ivy")
+        assert mgr.compile_sync("type b\n", "/w/b.ivy").cause == "queue_timeout"
+
+        view = _job("/w/b.ivy")
+        assert (view["phase"], view["detail"]) == ("failed", "queue_timeout")
+
+
+@pytest.mark.usefixtures("jobs")
+def test_the_shutdown_ends_a_running_and_a_queued_job_cancelled():
+    got = ResultCollector()
+    with compile_queue(timeout=10.0, max_concurrent=1, queue_timeout=5.0) as (mgr, h):
+        mgr.compile_async("type a\n", "/w/a.ivy", got.callback("a"))
+        wait_started(h, "/w/a.ivy")
+        mgr.compile_async("type b\n", "/w/b.ivy", got.callback("b"))
+        assert _job("/w/b.ivy")["phase"] == "queued"
+        mgr.shutdown()
+
+        assert got.one("a").marker == "cancelled"
+        assert got.one("b").marker == "cancelled"
+        for name in ("/w/a.ivy", "/w/b.ivy"):
+            view = _job(name)
+            assert (view["phase"], view["detail"]) == ("cancelled", None)
+        assert mgr.queue_position("/w/b.ivy") is None
+
+
+@pytest.mark.usefixtures("jobs")
+def test_a_served_cache_hit_is_a_done_job_marked_cache_hit():
+    with compile_queue(timeout=5.0) as (mgr, h):
+        h.plan("/w/a.ivy", finish_after=0.0)
+        assert mgr.compile_sync("type t\n", "/w/a.ivy").success is True
+        assert "cache_hit" not in _job("/w/a.ivy")["extra"]
+
+        again = mgr.compile_sync("type t\n", "/w/a.ivy")
+
+        assert len(h.procs_for("/w/a.ivy")) == 1  # served, not compiled
+        view = _job("/w/a.ivy")
+        assert (view["phase"], view["detail"]) == ("done", None)
+        assert view["extra"] == {
+            "cache_hit": True,
+            "staging": "source_dir",
+            "submission_order": again.submission_order,
+        }
+
+
+@pytest.mark.usefixtures("jobs")
+def test_a_newer_submission_replaces_the_job_and_the_older_ones_end_leaves_it():
+    got = ResultCollector()
+    with compile_queue(timeout=10.0, queue_timeout=5.0) as (mgr, h):
+        mgr.compile_async("type a\n", "/w/a.ivy", got.callback("old"))
+        wait_started(h, "/w/a.ivy")
+        old_order = _job("/w/a.ivy")["extra"]["submission_order"]
+        mgr.compile_async("type a2\n", "/w/a.ivy", got.callback("new"))
+
+        assert got.one("old").marker == "superseded"
+        # The older submission's late end never touches the newer record.
+        view = _job("/w/a.ivy")
+        assert view["phase"] in ("queued", "running"), view
+        assert view["detail"] != "superseded"
+        assert view["extra"]["submission_order"] == old_order + 1
+        # One record per file, replaced, never two.
+        assert [v["id"] for v in progress.records()] == ["compile:/w/a.ivy"]
+
+        wait_started(h, "/w/a.ivy", index=1)
+        h.procs_for("/w/a.ivy")[1].channel.finish()
+        assert got.one("new").success is True
+        assert _job("/w/a.ivy")["phase"] == "done"
+
+
+@pytest.mark.usefixtures("jobs")
+def test_a_withdrawn_submission_registers_no_job():
+    got = ResultCollector()
+    with compile_queue(timeout=10.0) as (mgr, h):
+        mgr.shutdown()
+        mgr.compile_async("type a\n", "/w/a.ivy", got.callback("a"))
+        assert got.one("a").marker == "cancelled"
+
+        assert _job("/w/a.ivy") is None
 
 
 # -- 9. the queue_timeout keyword --------------------------------------------
@@ -865,12 +795,12 @@ def test_queue_timeout_defaults_to_60_and_is_stored():
 
 def test_queue_timeout_is_the_stall_budget(monkeypatch):
     monkeypatch.setattr(cm, "_OCCUPANT_GRACE_S", STALL_GRACE)
-    got = _Collector()
-    with _queue(timeout=STALL_TIMEOUT, max_concurrent=1, queue_timeout=0.3) as (
+    got = ResultCollector()
+    with compile_queue(timeout=STALL_TIMEOUT, max_concurrent=1, queue_timeout=0.3) as (
         mgr,
         h,
     ):
-        _hold_in_start(mgr, h, got, "/w/a.ivy")
+        hold_in_start(mgr, h, got, "/w/a.ivy")
         began = time.monotonic()
         mgr.compile_async("type t\n", "/w/b.ivy", got.callback("b"))
         ir = got.one("b")

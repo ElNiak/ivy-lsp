@@ -160,3 +160,17 @@ class TestLspConversionBoundary:
         lsp_diags = [d.to_lsp() for d in result]
         for d in lsp_diags:
             assert d.source == "ivy_check"
+
+    def test_an_error_with_its_line_in_brackets_is_placed_at_that_line(self):
+        output = "dup.ivy(4): error: redefining r (from dup.ivy: line 3)"
+        (found,) = diagnostics_from_run(parse_ivy_output(output))
+        d = found.to_lsp()
+        assert d.range.start.line == 3  # 0-indexed: 4-1
+        assert d.code == "ivy.verify.checkError"
+
+    def test_an_error_with_no_line_is_placed_on_the_first_line(self):
+        output = "eof.ivy: error: unexpected end of input"
+        (found,) = diagnostics_from_run(parse_ivy_output(output))
+        d = found.to_lsp()
+        assert d.range.start.line == 0
+        assert d.code == "ivy.verify.checkError"

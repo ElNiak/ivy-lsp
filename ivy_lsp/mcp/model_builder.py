@@ -7,25 +7,25 @@ delegates to these after Task 10.
 
 from __future__ import annotations
 
-import logging
 import os
 import time
 from collections import Counter
 from dataclasses import replace
-from typing import Any, Callable, NamedTuple, Optional
+from typing import Any, Callable, Iterable, NamedTuple, Optional
 
 from ivy_lsp.core.analysis.requirement_extractor import extract_requirements
 from ivy_lsp.core.parsing.parser_session import IvyParserWrapper
-from ivy_lsp.core.parsing.tiered_extractor import tier1_available
+from ivy_lsp.core.parsing.symbols import IvySymbol
+from ivy_lsp.core.parsing.tiered_extractor import TieredExtractor, tier1_available
 from ivy_lsp.core.semantic.summaries import (
     FileRecord,
     classify_degradation,
     emit_build_summary,
 )
+from ivy_lsp.infra.observability import get_logger
 from ivy_lsp.infra.observability.core import timed_calls
-from ivy_lsp.infra.utils.name_utils import get_last_component
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 # Staleness statuses under which a cached offline index (semantic model OR
 # requirement graph) may be served as-is. A provenance-valid pickle whose
@@ -37,6 +37,12 @@ _ACCEPTABLE_STALENESS = ("fresh", "stale_minor")
 # ``RequirementNode.extraction_tier`` in the numbering ``FileRecord`` shares
 # with ``TieredExtractor``: 1 parser (AST), 2 lexer, 3 regex.
 _EXTRACTION_TIER_NUMBER = {"ast": 1, "lexer": 2, "regex": 3}
+
+# ``RequirementGraph.built_from``: the stored indexes' merge, or the light build
+# this process makes from the sources when any protocol's stored index cannot
+# be taken.
+STORED_INDEXES = "stored_indexes"
+LIGHT_BUILD = "light_build"
 
 
 def _light_route_tier(reqs: list) -> int:
@@ -88,7 +94,7 @@ def _rebuild_protocol_model(
     protocol_dir: str,
     files: list[str],
     resolver: Any,
-    stdlib_modules: frozenset[str],
+    exclude_paths: Iterable[str],
 ) -> Any:
     """Rebuild one protocol's semantic model from source.
 
@@ -100,7 +106,7 @@ def _rebuild_protocol_model(
         protocol_dir: Absolute path of the protocol directory.
         files: That protocol's .ivy files, relative to *protocol_dir*.
         resolver: Include resolver instance, or None.
-        stdlib_modules: Known stdlib module names.
+        exclude_paths: Absolute paths of the folders the project excludes.
 
     Returns:
         A SemanticModel, or None when the build failed.
@@ -111,31 +117,65 @@ def _rebuild_protocol_model(
         root=protocol_dir,
         find_files_fn=lambda _root: files,
         include_resolver=resolver.resolve if resolver is not None else None,
-        stdlib_modules=stdlib_modules,
+        exclude_paths=exclude_paths,
         holder="semantic_model",
     )
 
 
-def _manifest_fault(idx: Any) -> str | None:
-    """Say why a loaded protocol index's manifest cannot vouch for a model.
+def _staleness_fault(status: str | None, reason: str | None) -> str | None:
+    """Name a staleness status, with why the index is out of date when it is known."""
+    return status if reason is None else f"{status}: {reason}"
+
+
+def _manifest_fault(
+    manifest: dict, staleness_status: str | None, reason: str | None
+) -> str | None:
+    """Say why a protocol's stored-index manifest cannot vouch for a model.
 
     Args:
-        idx: The protocol's loaded ``ProtocolIndex``.
+        manifest: The protocol's manifest, as loaded or as read at start.
+        staleness_status: That manifest's staleness status.
+        reason: Why the index is out of date whatever its files say, or None.
 
     Returns:
         ``"version mismatch"`` when another ivy-lsp version built the index,
-        the staleness status when it is outside ``_ACCEPTABLE_STALENESS``,
-        and ``None`` when the manifest is usable.
+        the staleness status and its reason when it is outside
+        ``_ACCEPTABLE_STALENESS``, and ``None`` when the manifest is usable.
     """
     from ivy_lsp import __version__
 
     # Version fingerprint: reject index built by different ivy-lsp
-    manifest_version = idx.manifest.get("builder_version")
+    manifest_version = manifest.get("builder_version")
     if manifest_version and manifest_version != __version__:
         return "version mismatch"
-    if idx.staleness.status not in _ACCEPTABLE_STALENESS:
-        return idx.staleness.status
+    if staleness_status not in _ACCEPTABLE_STALENESS:
+        return _staleness_fault(staleness_status, reason)
     return None
+
+
+def stored_index_faults(readings: Iterable[Any]) -> dict[str, str]:
+    """Each protocol whose stored index cannot vouch for a start, and why.
+
+    The start-time check, made from the manifests alone
+    (:func:`~ivy_lsp.core.workspace.context.read_stored_manifests`): the load's
+    own refusals (no stored index, an unreadable manifest, another format) and
+    :func:`_manifest_fault` (another ``builder_version``, a staleness outside
+    ``_ACCEPTABLE_STALENESS``).
+
+    Args:
+        readings: ``StoredManifest`` readings, one per protocol.
+
+    Returns:
+        Protocol name -> its fault; empty when every stored index can vouch.
+    """
+    faults: dict[str, str] = {}
+    for stored in readings:
+        fault = stored.refusal or _manifest_fault(
+            stored.manifest, stored.staleness, stored.reason
+        )
+        if fault is not None:
+            faults[stored.protocol] = fault
+    return faults
 
 
 def _index_can_vouch(protocol_dir: str, idx: Any, fault: str | None) -> bool:
@@ -166,12 +206,30 @@ def _index_can_vouch(protocol_dir: str, idx: Any, fault: str | None) -> bool:
     return not os.path.isfile(os.path.join(protocol_dir, ".ivy-index", "manifest.json"))
 
 
+def _cannot_be_read(errors: Iterable[OSError]) -> str:
+    """Name the folders that could not be read, and what opens the closed ones."""
+    from ivy_lsp.mcp.tools.record_reader import closed_fault
+
+    # Folders below one closed folder share its entry.
+    closed: dict[str, str] = {}
+    others = []
+    for error in errors:
+        fault = closed_fault(error)
+        if fault is None:
+            others.append(f"{error.filename} cannot be read: {error.strerror}")
+        else:
+            what, remedy = fault
+            closed[what] = remedy
+    causes = "; ".join([*others, *closed])
+    return ". ".join([causes, *dict.fromkeys(closed.values())])
+
+
 def _merge_protocol_models(
     workspace_context: Any,
     root: str,
     resolver: Any,
     find_ivy_files_fn: Any,
-    stdlib_modules: frozenset[str],
+    exclude_paths: Iterable[str],
     write_model_fn: Callable[[dict[str, Any]], None] | None,
     stored_index_load_error: str | None,
 ) -> Any:
@@ -191,7 +249,7 @@ def _merge_protocol_models(
         root: Workspace root directory.
         resolver: Include resolver instance, or None.
         find_ivy_files_fn: Callable used for cached file discovery.
-        stdlib_modules: Set of known stdlib module names.
+        exclude_paths: Absolute paths of the folders the project excludes.
         write_model_fn: Optional callback given ``{protocol_dir: model}`` for
             the rebuilt protocols whose index can vouch for the new model.
         stored_index_load_error: The failure text of the stored-index load
@@ -203,7 +261,12 @@ def _merge_protocol_models(
         nothing was loaded or built.
     """
     from ivy_lsp.core.semantic.model import SemanticModel
-    from ivy_lsp.core.workspace.context import has_ivy_sources, protocol_directories
+    from ivy_lsp.core.workspace.context import (
+        NO_STORED_INDEX,
+        protocol_directories,
+        rebuild_advice,
+        scan_for_ivy_sources,
+    )
 
     proto_dirs = protocol_directories(root)
     if not proto_dirs:
@@ -219,7 +282,7 @@ def _merge_protocol_models(
         refusals = workspace_context.index_refusals
         if workspace_context.has_index():
             indexes = workspace_context.protocol_indexes
-        unloaded = "no stored index"
+        unloaded = NO_STORED_INDEX
         unread_why = "the stored-index load did not read the manifest on disk"
     elif stored_index_load_error is not None:
         unloaded = f"the stored-index load failed: {stored_index_load_error}"
@@ -239,13 +302,15 @@ def _merge_protocol_models(
         proto = os.path.basename(proto_dir)
         idx = indexes.get(proto)
         if idx is not None:
-            fault = _manifest_fault(idx)
+            fault = _manifest_fault(
+                idx.manifest, idx.staleness.status, idx.staleness.reason
+            )
         elif proto in refusals:
             fault = f"stored index refused: {refusals[proto]}"
         else:
             fault = unloaded
         if fault is None and idx.semantic_model is not None:
-            merged.merge_from(idx.semantic_model)
+            merged.merge_from(idx.semantic_model.placed_in(proto_dir))
             loaded.append(proto)
             continue
 
@@ -257,37 +322,46 @@ def _merge_protocol_models(
             # failure (`patterns` is permanently empty). One whose sources
             # the finder returned none of is absent from the model, and reads
             # exactly like the empty case unless it is said out loud.
-            if has_ivy_sources(proto_dir):
+            found, scan_errors = scan_for_ivy_sources(proto_dir)
+            if found:
                 logger.warning(
                     "Protocol %s has .ivy sources but file discovery returned "
                     "none of them; it is absent from the semantic model",
                     proto,
                 )
+            elif scan_errors:
+                logger.warning(
+                    "Protocol %s is absent from the semantic model: %s",
+                    proto,
+                    _cannot_be_read(scan_errors),
+                )
             continue
-        sub_model = _rebuild_protocol_model(proto_dir, files, resolver, stdlib_modules)
+        sub_model = _rebuild_protocol_model(proto_dir, files, resolver, exclude_paths)
         if sub_model is None:
             logger.info(
                 "Rebuild failed for protocol %s, falling back to full build", proto
             )
             return None
-        merged.merge_from(sub_model)
+        # Served by the files' real paths, as a stored model is.
+        merged.merge_from(sub_model.placed_in(proto_dir))
         rebuilt.append(f"{proto}({fault or 'no model'})")
         if _index_can_vouch(proto_dir, idx, fault):
             to_write[proto_dir] = sub_model
         elif idx is None and proto not in refusals:
             unread.append(proto)
         else:
-            unwritten.append(proto)
+            advice = rebuild_advice(proto_dir, root)
+            unwritten.append(f"{proto} ({advice})" if advice else proto)
 
     # Files under no protocol directory belong to no index: built as one more
     # model so the workspace model stays whole, and never written.
     prefixes = tuple(os.path.relpath(d, root) + os.sep for d in proto_dirs)
     outside = [f for f in all_files if not f.startswith(prefixes)]
     if outside:
-        extra = _rebuild_protocol_model(root, outside, resolver, stdlib_modules)
+        extra = _rebuild_protocol_model(root, outside, resolver, exclude_paths)
         if extra is None:
             return None
-        merged.merge_from(extra)
+        merged.merge_from(extra.placed_in(root))
         rebuilt.append(f"{len(outside)} file(s) outside every protocol")
 
     if merged.node_count() == 0:
@@ -301,8 +375,7 @@ def _merge_protocol_models(
     )
     if unwritten:
         logger.info(
-            "Rebuilt in memory only, and again at every start until re-indexed: "
-            "%s. Run `ivy_lsp index <protocol dir>` or ivy_index to refresh.",
+            "Rebuilt in memory only, and again at every start until re-indexed: %s.",
             ", ".join(unwritten),
         )
     if unread:
@@ -319,12 +392,10 @@ def _merge_protocol_models(
 def build_mcp_model(
     workspace_context: Any,
     root: str,
-    include_paths: list[str],
-    exclude_dirs: frozenset[str],
+    exclude_dirs: Iterable[str],
     resolver: Any,
     find_ivy_files_fn: Any,
     *,
-    stdlib_modules: frozenset[str] = frozenset(),
     write_model_fn: Callable[[dict[str, Any]], None] | None = None,
     stored_index_load_error: str | None = None,
 ) -> Any:
@@ -339,12 +410,11 @@ def build_mcp_model(
     Args:
         workspace_context: Loaded WorkspaceContext, or None.
         root: Workspace root directory.
-        include_paths: Extra include paths for the resolver.
-        exclude_dirs: Directory names to exclude when scanning.
+        exclude_dirs: Workspace-relative folders the project excludes; the
+            search for requirement manifests leaves them out.
         resolver: Include resolver instance, or None. With none, the model's
             files are recorded ``not_attempted`` / ``resolver_unavailable``.
         find_ivy_files_fn: Callable used for cached file discovery.
-        stdlib_modules: Set of known stdlib module names.
         write_model_fn: Optional callback ``(models) -> None`` given
             ``{protocol_dir: model}`` for the protocols strategy 1 rebuilt and
             whose index can vouch for the new model, so the caller can persist
@@ -357,6 +427,10 @@ def build_mcp_model(
     Returns:
         A SemanticModel instance, or None if the build failed entirely.
     """
+    # A protocol's model is built from its own directory, so the folders are named
+    # in full.
+    exclude_paths = [os.path.join(root, p) for p in exclude_dirs if p]
+
     # --- Strategy 1: Merge per-protocol models, cached or rebuilt ---
     try:
         merged = _merge_protocol_models(
@@ -364,7 +438,7 @@ def build_mcp_model(
             root,
             resolver,
             find_ivy_files_fn,
-            stdlib_modules,
+            exclude_paths,
             write_model_fn,
             stored_index_load_error,
         )
@@ -381,17 +455,18 @@ def build_mcp_model(
 
     # Written to no .ivy-index/: a whole-workspace model belongs to no one
     # protocol, and putting it in each of them is what per-protocol storage ended.
-    return build_semantic_model(
+    model = build_semantic_model(
         root=root,
         find_files_fn=find_ivy_files_fn,
         include_resolver=resolver.resolve if resolver is not None else None,
-        stdlib_modules=stdlib_modules,
+        exclude_paths=exclude_paths,
         holder="semantic_model",
     )
+    return None if model is None else model.placed_in(root)
 
 
 def _offline_graph_is_acceptable(
-    manifest: dict, tier1_here: bool, staleness_status: str
+    manifest: dict, tier1_here: Callable[[], bool], staleness_status: str
 ) -> bool:
     """Decide whether a cached offline requirement graph may be reused.
 
@@ -407,8 +482,9 @@ def _offline_graph_is_acceptable(
 
     Args:
         manifest: The offline index's manifest.json content.
-        tier1_here: Whether this MCP process can itself run Tier 1
-            (``tier1_available()``).
+        tier1_here: Probes whether this process can itself run Tier 1
+            (``tier1_available``); called only for a graph not built at Tier 1,
+            since the probe imports Ivy's parser.
         staleness_status: The protocol index's ``staleness.status``
             (``"fresh"`` | ``"stale_minor"`` | ``"stale_major"`` | ``"empty"``).
 
@@ -425,7 +501,7 @@ def _offline_graph_is_acceptable(
         and manifest.get("default_parse_tier") == TIER_AST
         and manifest.get("tier1_available") is True
     )
-    return built_at_tier1 or not tier1_here
+    return built_at_tier1 or not tier1_here()
 
 
 class StoredGraphMerge(NamedTuple):
@@ -434,38 +510,65 @@ class StoredGraphMerge(NamedTuple):
     Attributes:
         graph: The merged graph, or None when a protocol's stored graph is
             missing or may not be reused (``skipped`` names each), or when no
-            protocol index was given.
+            protocol index was given. A protocol whose folder cannot be read keeps
+            no graph back: its own ``skipped_protocols`` names it.
         used: The protocols whose stored graph was merged, in load order.
-        skipped: Each refused protocol as ``name(reason)``.
+        skipped: Each protocol whose stored graph is not taken, as
+            ``name(reason)``. The reason of one with no loaded index also names
+            the calls that build it, or the folder that cannot be read.
+        skipped_protocols: The name alone of each entry of ``skipped``, in the
+            same order: a folder's name may itself hold a ``(``.
     """
 
     graph: Optional[Any]
     used: list[str]
     skipped: list[str]
+    skipped_protocols: tuple[str, ...]
 
 
 def merge_stored_requirement_graphs(
-    protocol_indexes: dict[str, Any], root: str, tier1_here: bool
+    protocol_indexes: dict[str, Any], root: str, tier1_here: Callable[[], bool]
 ) -> StoredGraphMerge:
-    """Merge every protocol's stored requirement graph, all protocols or none.
+    """Merge every protocol's stored requirement graph, all readable ones or none.
 
     The rule both routes read a stored graph by: the stdio process when it
     builds its graph from the stored indexes, and a Language Server when it
     starts from them. Each stored graph is first remapped, in place, to its
-    protocol's directory.
+    protocol's directory. A protocol below *root* that has ``.ivy`` sources and
+    no loaded index, because none was built or the load refused it, is skipped
+    like one whose index is out of date: the caller then reads it live. One whose
+    folder cannot be read, so that nothing says whether it has sources, is skipped
+    with a warning and keeps the other protocols' graph: a live reading could not
+    open the folder either. One in which a build finds no file
+    (:meth:`IndexBuilder.finds_sources`) is not skipped, as no call could ever give
+    it an index, unless the workspace cannot be detected: then every protocol with
+    sources and no loaded index is skipped.
 
     Args:
         protocol_indexes: Protocol name -> loaded protocol index; a copy is
-            iterated, so a load still adding protocols changes nothing here.
+            read, so a load still adding protocols changes nothing here.
         root: The workspace root the merged graph is rooted at.
-        tier1_here: Whether this process can run Tier 1 itself
-            (``tier1_available()``), for :func:`_offline_graph_is_acceptable`.
+        tier1_here: Probes whether this process can run Tier 1 itself
+            (``tier1_available``), for :func:`_offline_graph_is_acceptable`.
 
     Returns:
-        The merge, with the protocols used and skipped.
+        The merge, with the protocols used and skipped; a merged graph is marked
+        ``built_from`` :data:`STORED_INDEXES`, and its ``skipped_protocols`` names
+        each protocol whose folder cannot be read.
     """
     from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel
-    from ivy_lsp.lsp.index_builder import INDEX_FORMAT_VERSION
+    from ivy_lsp.core.workspace.context import (
+        NO_STORED_INDEX,
+        protocol_directories,
+        scan_for_ivy_sources,
+        stored_index_dir,
+    )
+    from ivy_lsp.core.workspace.detection import detect_ivy_workspace
+    from ivy_lsp.lsp.index_builder import (
+        INDEX_FORMAT_VERSION,
+        IndexBuilder,
+        rebuild_calls,
+    )
 
     # Merge every protocol, never just the first. Returning one
     # protocol's graph as the workspace's made the other six
@@ -473,35 +576,120 @@ def merge_stored_requirement_graphs(
     # genuinely missing requirement does.
     merged = ScopedRequirementModel(root)
     used: list[str] = []
-    skipped: list[str] = []
-    for proto, idx in dict(protocol_indexes).items():
+    reasons: dict[str, str] = {}
+    loaded = dict(protocol_indexes)
+    for proto, idx in loaded.items():
         if idx.requirement_graph is None:
-            skipped.append(f"{proto}(no graph)")
+            reasons[proto] = "no graph"
             continue
         status = idx.staleness.status
         if not _offline_graph_is_acceptable(idx.manifest, tier1_here, status):
-            reason = (
-                status
+            reasons[proto] = (
+                _staleness_fault(status, idx.staleness.reason)
                 if status not in _ACCEPTABLE_STALENESS
                 else f"not a Tier 1 index of format {INDEX_FORMAT_VERSION}"
             )
-            skipped.append(f"{proto}({reason})")
             continue
-        # index_builder.py:224-225 stores relative file/id on every node;
+        # IndexBuilder._build_models stores relative file/id on every node;
         # the live route always builds with abs_path. Remap so file-scoped
-        # queries (remove_file, get_all_requirements_in_file, ...) work
+        # queries (remove_file, get_scoped_requirements, ...) work
         # identically whichever route the graph came from. Idempotent, so
         # safe even if already remapped.
         idx.requirement_graph.remap_paths(os.path.dirname(idx.index_dir))
         merged.merge_from(idx.requirement_graph)
         used.append(proto)
 
+    unloaded = []
+    closed: dict[str, str] = {}
+    for protocol_dir in protocol_directories(root):
+        if os.path.basename(protocol_dir) in loaded:
+            continue
+        found, scan_errors = scan_for_ivy_sources(protocol_dir)
+        if found or scan_errors:
+            unloaded.append(protocol_dir)
+        if scan_errors and not found:
+            closed[os.path.basename(protocol_dir)] = _cannot_be_read(scan_errors)
+    if unloaded:
+        try:
+            # The builder that ivy_index would run.
+            builder = IndexBuilder(root, detect_ivy_workspace(root))
+        except Exception as exc:
+            logger.warning(
+                "Cannot detect the workspace at %s, so every protocol with .ivy "
+                "sources and no loaded index is skipped: %r",
+                root,
+                exc,
+            )
+        else:
+            unloaded = [folder for folder in unloaded if builder.finds_sources(folder)]
+    for protocol_dir in unloaded:
+        proto = os.path.basename(protocol_dir)
+        if proto in closed:
+            reasons[proto] = closed[proto]
+            logger.warning(
+                "Protocol %s is absent from the requirement graph: %s",
+                proto,
+                closed[proto],
+            )
+            continue
+        reason = (
+            NO_STORED_INDEX
+            if stored_index_dir(root, proto) is None
+            else "stored index not loaded"
+        )
+        reasons[proto] = f"{reason}; build it with {rebuild_calls(proto)}"
+
     # All protocols or none. A graph missing whole protocols cannot be
     # told apart from one whose requirements genuinely do not exist, so a
-    # silent partial is worse than building the graph another way.
-    if used and not skipped:
-        return StoredGraphMerge(merged, used, skipped)
-    return StoredGraphMerge(None, used, skipped)
+    # silent partial is worse than building the graph another way. No other way
+    # reads a closed folder, so the graph names its protocol instead.
+    graph = None
+    if used and reasons.keys() <= closed.keys():
+        merged.built_from = STORED_INDEXES
+        merged.skipped_protocols = tuple(reasons)
+        graph = merged
+    skipped = [f"{proto}({reason})" for proto, reason in reasons.items()]
+    return StoredGraphMerge(graph, used, skipped, tuple(reasons))
+
+
+def _load_manifests_and_wire_coverage(
+    graph: Any, root: str, exclude_dirs: Iterable[str]
+) -> None:
+    """Load the RFC requirement manifests into *graph* and wire COVERS edges.
+
+    Both routes of :func:`build_requirement_graph` call this once: a stored
+    graph holds no RFC entry, so its merge needs the step as much as a live
+    build does. A manifest that cannot be read is left out with a warning. Every
+    manifest is read before *graph* changes: an error in the reading leaves *graph*
+    as it was, never with entries but no edges.
+
+    Args:
+        graph: The requirement graph to add the RFC entries and edges to.
+        root: The workspace root the manifests are searched under.
+        exclude_dirs: Workspace-relative folders the search leaves out.
+    """
+    try:
+        from ivy_lsp.core.semantic.rfc_annotations import (
+            find_manifests,
+            load_requirement_manifest,
+        )
+
+        rfc_reqs = [
+            rfc_req
+            for manifest_path in find_manifests(root, exclude_paths=exclude_dirs)
+            for rfc_req in load_requirement_manifest(manifest_path).values()
+        ]
+        for rfc_req in rfc_reqs:
+            graph.add_rfc_requirement(rfc_req)
+
+        if graph.rfc_requirements:
+            graph.wire_coverage_edges()
+        logger.info(
+            "Requirement graph: %d RFC requirements loaded from manifests",
+            len(graph.rfc_requirements),
+        )
+    except ImportError:
+        logger.debug("rfc_annotations unavailable; skipping manifest loading")
 
 
 @timed_calls("build_requirement_graph", phase="graph", channel="mcp")
@@ -510,8 +698,7 @@ def build_requirement_graph(
     ivy_files: list[str],
     resolver: Any,
     include_paths: list[str],
-    exclude_dirs: frozenset[str],
-    enrichment_adapter: Any = None,
+    exclude_dirs: Iterable[str],
     *,
     workspace_context: Any = None,
     find_ivy_files_cached_fn: Any = None,
@@ -530,9 +717,11 @@ def build_requirement_graph(
         resolver: Include resolver instance, or None. With none, tier 1 is
             not attempted: every file is recorded ``not_attempted`` /
             ``resolver_unavailable`` and served by the light extraction.
-        include_paths: Extra include paths for the resolver.
-        exclude_dirs: Directory names to exclude when scanning.
-        enrichment_adapter: Optional adapter for enriching the graph.
+        include_paths: Workspace-relative folders the discovery of the files was
+            limited to, empty for the whole root. The build only writes them to
+            its log.
+        exclude_dirs: Workspace-relative folders the project excludes; the
+            search for requirement manifests leaves them out.
         workspace_context: Loaded WorkspaceContext, or None.
         find_ivy_files_cached_fn: Callable for cached file discovery; used
             instead of *ivy_files* when provided (matches original behaviour).
@@ -544,17 +733,23 @@ def build_requirement_graph(
             Held in memory only: nothing here persists them.
 
     Returns:
-        A RequirementGraph instance, or None if the build failed.
+        A RequirementGraph instance, or None if the build failed. The light
+        build's graph is marked ``built_from`` :data:`LIGHT_BUILD`, its
+        ``skipped_protocols`` naming the protocols the merge skipped.
     """
-    # Single capability probe for this build: decides both whether a cached
-    # offline graph is acceptable and whether the live route may parse.
-    tier1_here = tier1_available()
+    # The capability probe imports Ivy's parser, so it runs only where its answer
+    # is read: by the merge, for a stored graph not built at Tier 1, and before
+    # the live route, which may parse.
+
+    # The protocols the merge skipped, by name, for the light build's mark.
+    skipped_protocols: tuple[str, ...] = ()
 
     # Try offline index before doing the expensive build
     try:
-        if workspace_context is not None and workspace_context.has_index():
+        # Asked with no index loaded too: it names each protocol, and why.
+        if workspace_context is not None:
             merge = merge_stored_requirement_graphs(
-                workspace_context.protocol_indexes, root, tier1_here
+                workspace_context.protocol_indexes, root, tier1_available
             )
             if merge.graph is not None:
                 logger.info(
@@ -563,6 +758,16 @@ def build_requirement_graph(
                     len(merge.graph.requirements),
                     ", ".join(merge.used),
                 )
+                # A live build would meet the same error, so the stored graph
+                # is served without RFC entries rather than thrown away.
+                try:
+                    _load_manifests_and_wire_coverage(merge.graph, root, exclude_dirs)
+                except Exception:
+                    logger.warning(
+                        "RFC manifests could not be loaded; the stored "
+                        "requirement graph is served without them",
+                        exc_info=True,
+                    )
                 return merge.graph
             if merge.skipped:
                 logger.info(
@@ -570,6 +775,8 @@ def build_requirement_graph(
                     "full build (skipped: %s)",
                     ", ".join(merge.skipped),
                 )
+                # The names alone; the reasons stay in the line above.
+                skipped_protocols = merge.skipped_protocols
     except Exception:
         logger.warning(
             "Offline index lookup failed for requirement graph",
@@ -577,23 +784,22 @@ def build_requirement_graph(
         )
 
     try:
-        from ivy_lsp.core.analysis.requirement_graph import (
-            ActionNode,
-            RequirementGraph,
-            StateVarNode,
-        )
+        from ivy_lsp.core.analysis.requirement_graph import RequirementGraph
+        from ivy_lsp.core.parsing.ast_to_symbols import ast_to_symbols
 
         t0 = time.monotonic()
         graph = RequirementGraph(root)
-        all_writes: list[tuple[str, str, int]] = []
-        # Each protocol's known vars: the names its own files write.
-        known_vars: dict[str, set[str]] = {}
+        # Every file's rows, which name the graph's actions and state variables.
+        symbols: list[IvySymbol] = []
+        # Reads the rows of a file with no tree.
+        light = TieredExtractor(skip_tier1=True)
 
         # Tier 1 resolves every include through the layer-aware resolver, as
         # build_mcp_model does, so the graph and the symbol model load the
         # same files. With no resolver there is nothing to resolve them with:
         # tier 1 is not attempted, rather than guessing by basename across
         # protocol boundaries.
+        tier1_here = tier1_available()
         parser_wrapper = None
         if tier1_here and resolver is not None:
             parser_wrapper = IvyParserWrapper(
@@ -637,7 +843,8 @@ def build_requirement_graph(
         # drowning the log.
         records: list[FileRecord] = []
         for rel_path in discovered:
-            abs_path = os.path.join(root, rel_path)
+            # The stored graph and the semantic model name a file so too.
+            abs_path = os.path.realpath(os.path.join(root, rel_path))
             try:
                 with open(abs_path, encoding="utf-8", errors="replace") as f:
                     source = f.read()
@@ -660,8 +867,10 @@ def build_requirement_graph(
                     pr = parser_wrapper.parse(
                         source, filename=abs_path, holder="requirement_graph"
                     )
-                    ast = pr.ast if pr.success else None
                     if pr.success:
+                        if pr.ast is not None:
+                            rows = ast_to_symbols(pr.ast, abs_path, source)
+                        ast = pr.ast
                         record = FileRecord(rel_path, 1, None, "")
                     else:
                         record = classify_degradation(rel_path, 0, errors=pr.errors)
@@ -677,24 +886,18 @@ def build_requirement_graph(
                     record = classify_degradation(rel_path, 0, exc=exc)
                     ast = None
 
+            if ast is None:
+                rows = light.extract(source, abs_path).symbols
             reqs, writes = extract_requirements(source, abs_path, ast=ast)
             if record.cause is not None:
                 # The light route served this file: record the tier it really
                 # extracted at, not 0.
                 record = replace(record, tier=_light_route_tier(reqs))
             records.append(record)
-            if not reqs and not writes:
-                continue
+            symbols.extend(rows)
 
             # Bulk-add requirements + CONSTRAINS edges for this file
             graph.add_file_requirements(abs_path, reqs, writes)
-
-            # Collect write targets as known state vars
-            for var_name, filepath_w, _line in writes:
-                known_vars.setdefault(graph.protocol_of(filepath_w), set()).add(
-                    var_name
-                )
-            all_writes.extend(writes)
 
         t1 = time.monotonic()
         emit_build_summary(
@@ -711,73 +914,16 @@ def build_requirement_graph(
         tier_counts = Counter(r.extraction_tier for r in graph.requirements.values())
         logger.info("Requirement graph: extraction tiers — %s", dict(tier_counts))
 
-        # Create ActionNodes from monitor_action references, each in its
-        # requirement's protocol, from the lowest requirement that monitors it
-        for req in sorted(
-            graph.requirements.values(),
-            key=lambda r: graph.declaration_key(r.file, r.line, r.col),
-        ):
-            if req.monitor_action:
-                graph.add_action_if_absent(
-                    ActionNode(
-                        id=graph.node_id_for(req.file, req.monitor_action),
-                        name=get_last_component(req.monitor_action),
-                        qualified_name=req.monitor_action,
-                        file=req.file,
-                        line=req.line,
-                        protocol=graph.protocol_of(req.file),
-                    )
-                )
-
-        # Create StateVarNodes from write targets, each in its write's
-        # protocol, from the lowest write site
-        for var_name, filepath_w, line_w in sorted(
-            all_writes, key=lambda w: graph.declaration_key(w[1], w[2])
-        ):
-            var_id = graph.node_id_for(filepath_w, var_name)
-            if var_id not in graph.state_vars:
-                graph.add_state_var(
-                    StateVarNode(
-                        id=var_id,
-                        name=get_last_component(var_name),
-                        qualified_name=var_name,
-                        file=filepath_w,
-                        line=line_w,
-                        protocol=graph.protocol_of(filepath_w),
-                    )
-                )
-
-        # Wire READS edges from requirements to state vars
-        if known_vars:
-            try:
-                graph.wire_state_var_edges(known_vars)
-            except ImportError:
-                logger.debug(
-                    "formula_analyzer unavailable; " "skipping READS edge wiring"
-                )
+        graph.wire_symbols(symbols)
 
         t2 = time.monotonic()
         logger.info(
             "Requirement graph: edge wiring done — %d vars in %.1fs",
-            sum(len(names) for names in known_vars.values()),
+            len(graph.state_vars),
             t2 - t1,
         )
 
-        # Load RFC requirement manifests and wire COVERS edges
-        try:
-            from ivy_lsp.core.semantic.rfc_annotations import (
-                find_manifests,
-                load_requirement_manifest,
-            )
-
-            for manifest_path in find_manifests(root):
-                for rfc_req in load_requirement_manifest(manifest_path).values():
-                    graph.add_rfc_requirement(rfc_req)
-
-            if graph.rfc_requirements:
-                graph.wire_coverage_edges()
-        except ImportError:
-            logger.debug("rfc_annotations unavailable; skipping manifest loading")
+        _load_manifests_and_wire_coverage(graph, root, exclude_dirs)
 
         t3 = time.monotonic()
         total = len(graph.requirements) + len(graph.actions) + len(graph.state_vars)
@@ -807,6 +953,8 @@ def build_requirement_graph(
                 files_scanned,
             )
             return None
+        graph.built_from = LIGHT_BUILD
+        graph.skipped_protocols = skipped_protocols
         return graph
     except ImportError as exc:
         logger.warning("Requirement graph build failed (missing dependency): %s", exc)
@@ -830,7 +978,9 @@ def write_protocol_models(
     alone, so no index ever holds another protocol's nodes. The caller passes
     a protocol only when its index can vouch for the model
     (:func:`_index_can_vouch`): an existing manifest is never rewritten here,
-    and one is bootstrapped only where none exists.
+    and one is bootstrapped only where none exists. What is written is the
+    model's relative copy (``SemanticModel.relative_to``): the caller's merged
+    model shares the model's own nodes, so they keep their paths.
 
     The model goes through :func:`write_locked_pickle` (lock-guarded) and
     ``manifest.json`` / ``.gitignore`` through :func:`write_atomic`, so every
@@ -951,7 +1101,10 @@ def write_protocol_models(
 
             # Write semantic model pickle
             if write_locked_pickle(
-                index_dir, "semantic_model.pickle.gz", model, logger
+                index_dir,
+                "semantic_model.pickle.gz",
+                model.relative_to(proto_dir),
+                logger,
             ):
                 written.append(proto)
 

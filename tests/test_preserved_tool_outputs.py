@@ -4,15 +4,15 @@
 the whole output of each run in the home's preserved-output store, under the
 ``tool_output`` sub-kind, and the result's ``preserved_output`` field carries
 ``{digest, size, sub_kind, protocol}``, or a sentence starting
-``not preserved:`` saying why nothing was kept. A refusal before any run
-carries no field. The server that ran the tool preserves, before any cut; a
+``not preserved:`` saying why nothing was kept: a run that ended before any
+output, or a call that ended before its result, says that. A refusal before any
+run carries no field. The server that ran the tool preserves, before any cut; a
 delegator passes the host's field on, and says so when none came back.
 """
 
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -22,41 +22,48 @@ import pytest
 from mcp.types import CallToolResult, TextContent
 
 from ivy_lsp.infra.config import reset_config
-from ivy_lsp.mcp.tools import _try_sidecar_delegation, preserved, safe_tool
-from tests.helpers.mcp_helpers import extract_text, get_mcp_app
-from tests.helpers.reply import reply_header
-from tests.test_full_output import (  # noqa: F401  (caller is a fixture)
-    _CHECKER_PATCH,
-    _IMPORTABLE_PATCH,
-    _LONG,
-    _REL,
-    _bgp_workspace,
-    _copies_of,
-    _ctx,
-    _hold_host,
-    _run,
-    caller,
+from ivy_lsp.infra.progress import progress
+from ivy_lsp.mcp.tools import (
+    _try_sidecar_delegation,
+    preserved,
+    recovery,
+    safe_tool,
+    whole_result,
 )
-from tests.test_iut_testing import _fake_root, _make_iut_tool
-from tests.test_tool_workflow_state import MockToolContext
+from tests.helpers.bgp_workspace import BGP_TEST, bgp_workspace
+from tests.helpers.full_output_calls import (
+    LONG_OUTPUT,
+    call_context,
+    copies_of,
+    hold_host,
+    run_with_output,
+)
+from tests.helpers.iut_tool import iut_test_tool, panther_root
+from tests.helpers.mcp_helpers import extract_text, get_mcp_app
+from tests.helpers.preserved_outputs import preserved_bytes
+from tests.helpers.reply import reply_header
+from tests.helpers.run_result import run_result
+from tests.helpers.verify_runs import (
+    CHECK_PATCH,
+    IMPORTABLE_PATCH,
+    PROBE_PATCH,
+    checkable_isolate,
+    ok_probe,
+)
+from tests.helpers.workflow_state_tool import MockToolContext
 
-pytestmark = pytest.mark.unit
+pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("no_panther_on_path")]
 
-_COMPILE_PATCH = "ivy_lsp.mcp.tools.verification.shared_ivy_compile"
-_COMPILE_IMPORTABLE = "ivy_lsp.mcp.tools.verification.ivy_entry_importable"
+
+@pytest.fixture(autouse=True)
+def caller(output_caller):
+    """The session every test here runs as; gives the root of its files."""
+    return output_caller
+
+
+_COMPILE_PATCH = "ivy_lsp.core.ivy_run.IvyRunner.compile"
+_COMPILE_IMPORTABLE = "ivy_lsp.core.ivy_run.ServerInterpreter.importable"
 _FOUR = ("ivy_verify", "ivy_compile", "ivy_iut_test", "ivy_coverage")
-
-
-def _store(home: Path) -> Path:
-    return home / ".panther-ivy" / "preserved" / "tool_output"
-
-
-def _bytes_of(home: Path, pointer: dict) -> bytes:
-    assert pointer["sub_kind"] == "tool_output"
-    data = (_store(home) / pointer["digest"]).read_bytes()
-    assert hashlib.sha256(data).hexdigest() == pointer["digest"]
-    assert len(data) == pointer["size"]
-    return data
 
 
 def _not_preserved(value, why: str) -> None:
@@ -75,30 +82,34 @@ async def _call(mcp, tool: str, args: dict) -> dict:
 
 
 async def test_a_verify_run_and_its_cache_hit_carry_one_pointer(tmp_path):
-    _bgp_workspace(tmp_path)
+    bgp_workspace(tmp_path)
     mcp = get_mcp_app(workspace_root=str(tmp_path))
-    call = {"relative_path": _REL, "use_cache": True, "protocol": "bgp"}
-    stub = _copies_of(_run(_LONG))
-    with patch(_CHECKER_PATCH, stub), patch(_IMPORTABLE_PATCH, return_value=True):
+    call = {"relative_path": BGP_TEST, "use_cache": True, "protocol": "bgp"}
+    stub = copies_of(run_with_output(LONG_OUTPUT))
+    with patch(CHECK_PATCH, stub), patch(IMPORTABLE_PATCH, return_value=True):
         fresh = await _call(mcp, "ivy_verify", call)
+        # The first run's record ages out (progress_retention), so the repeat
+        # reaches the verify cache, which this test pins, and is not answered
+        # from the record.
+        progress.clear()
         cached = await _call(mcp, "ivy_verify", call)
 
     assert stub.await_count == 1 and cached["cached"] is True
     assert fresh["preserved_output"] == cached["preserved_output"]
     assert fresh["preserved_output"]["protocol"] == "bgp"
     home = tmp_path / "protocol-testing" / "bgp"
-    assert _bytes_of(home, fresh["preserved_output"]) == _LONG.encode()
+    assert preserved_bytes(home, fresh["preserved_output"]) == LONG_OUTPUT.encode()
     assert "raw_output" not in fresh, "the compact strip still applies"
 
 
 async def test_a_verify_run_naming_no_protocol_preserves_nothing(tmp_path):
-    _bgp_workspace(tmp_path)
+    bgp_workspace(tmp_path)
     mcp = get_mcp_app(workspace_root=str(tmp_path))
     with (
-        patch(_CHECKER_PATCH, _copies_of(_run(_LONG))),
-        patch(_IMPORTABLE_PATCH, return_value=True),
+        patch(CHECK_PATCH, copies_of(run_with_output(LONG_OUTPUT))),
+        patch(IMPORTABLE_PATCH, return_value=True),
     ):
-        data = await _call(mcp, "ivy_verify", {"relative_path": _REL})
+        data = await _call(mcp, "ivy_verify", {"relative_path": BGP_TEST})
     _not_preserved(data["preserved_output"], "no protocol named")
     assert list(tmp_path.rglob("preserved")) == []
 
@@ -114,51 +125,160 @@ async def test_the_host_preserves_before_handing_a_delegator_a_cut(tmp_path):
     home = tmp_path / "protocol-testing" / "bgp"
     home.mkdir(parents=True)
     meta = {"ivy-lsp/full-output": {"max_file_bytes": 200}}
-    result = await _verify_host(tmp_path, _LONG)(
-        relative_path=_REL, protocol="bgp", mcp_ctx=_ctx(meta, over_http=True)
+    result = await _verify_host(tmp_path, LONG_OUTPUT)(
+        relative_path=BGP_TEST,
+        protocol="bgp",
+        mcp_ctx=call_context(meta, over_http=True),
     )
-    assert len(result["raw_output"].encode()) < len(_LONG.encode())
-    assert _bytes_of(home, result["preserved_output"]) == _LONG.encode()
+    assert len(result["raw_output"].encode()) < len(LONG_OUTPUT.encode())
+    assert preserved_bytes(home, result["preserved_output"]) == LONG_OUTPUT.encode()
 
 
 async def test_a_verify_result_no_check_produced_carries_no_field(tmp_path):
     (tmp_path / "protocol-testing" / "bgp").mkdir(parents=True)
     result = await _verify_host(tmp_path, "")(
-        relative_path=_REL, protocol="bgp", mcp_ctx=_ctx(None, over_http=False)
+        relative_path=BGP_TEST,
+        protocol="bgp",
+        mcp_ctx=call_context(None, over_http=False),
     )
     assert "preserved_output" not in result
+
+
+@pytest.mark.parametrize("fan_out", [False, True], ids=["one-run", "a-fan-out"])
+async def test_a_verify_run_that_ends_before_any_output_says_so(tmp_path, fan_out):
+    bgp_workspace(tmp_path)
+    mcp = get_mcp_app(workspace_root=str(tmp_path))
+    silent = run_result(
+        success=False,
+        timed_out=True,
+        duration_seconds=2.0,
+        exit_message="Timed out after 2.0s",
+    )
+    probed = ok_probe({"this": checkable_isolate("go")})
+    with (
+        patch(CHECK_PATCH, copies_of(silent)),
+        patch(PROBE_PATCH, AsyncMock(return_value=probed)),
+        patch(IMPORTABLE_PATCH, return_value=True),
+    ):
+        data = await _call(
+            mcp,
+            "ivy_verify",
+            {"relative_path": BGP_TEST, "protocol": "bgp", "fan_out": fan_out},
+        )
+    assert data["outcome"]["reason"] == "timeout"
+    assert data["preserved_output"] == preserved.REASON_NO_OUTPUT
+
+
+# ---------------------------------------------------------------------------
+# A call that ends without a result
+# ---------------------------------------------------------------------------
+
+
+async def _failing(tool: str, failure: BaseException) -> dict:
+    """What a call of *tool* answers whose body raises *failure*."""
+
+    async def body() -> dict:
+        raise failure
+
+    body.__name__ = body.__qualname__ = tool
+    return reply_header(await safe_tool(body)())
+
+
+@pytest.mark.parametrize(
+    ("failure", "reason"),
+    [
+        (ValueError("boom"), "internal_error"),
+        (RuntimeError("exit cancel scope in another task"), "aborted"),
+        (asyncio.CancelledError(), "cancelled"),
+    ],
+    ids=["an-error", "a-scope-error", "a-cancel"],
+)
+@pytest.mark.parametrize("tool", _FOUR)
+async def test_a_call_that_fails_while_it_runs_says_nothing_was_kept(
+    tool, failure, reason
+):
+    data = await _failing(tool, failure)
+    assert data["outcome"]["reason"] == reason
+    assert data["preserved_output"] == preserved.REASON_CUT_SHORT
+
+
+async def test_another_tools_failed_call_gains_no_field():
+    assert "preserved_output" not in await _failing("ivy_search", ValueError("boom"))
+
+
+@pytest.mark.parametrize("ran", [True, False], ids=["it-ran", "it-waited-only"])
+async def test_a_call_out_of_time_says_nothing_was_kept_when_it_ran(monkeypatch, ran):
+    monkeypatch.setenv("IVY_LSP_TOOL_TIMEOUT_IVY_VERIFY", "1")
+    reset_config()
+
+    async def ivy_verify() -> dict:
+        await asyncio.sleep(60)
+        return {}
+
+    if not ran:
+        waited = AsyncMock(side_effect=recovery.JoinTimeout("an-earlier-call"))
+        monkeypatch.setattr(recovery, "answer_or_claim", waited)
+    data = reply_header(await safe_tool(ivy_verify)())
+
+    assert data["outcome"]["reason"] == "timeout"
+    assert data.get("preserved_output") == (preserved.REASON_CUT_SHORT if ran else None)
+
+
+@pytest.mark.parametrize("raw", [LONG_OUTPUT, ""], ids=["it-ran", "no-check-ran"])
+async def test_a_reply_that_fails_after_the_run_says_what_the_run_kept(
+    tmp_path, monkeypatch, raw
+):
+    home = tmp_path / "protocol-testing" / "bgp"
+    home.mkdir(parents=True)
+
+    def breaks(_ctx):
+        raise ValueError("boom")
+
+    monkeypatch.setattr(MockToolContext, "build_context_metadata", breaks)
+    answer = await _verify_host(tmp_path, raw)(
+        relative_path=BGP_TEST,
+        protocol="bgp",
+        mcp_ctx=call_context(None, over_http=False),
+    )
+    data = reply_header(answer)
+
+    assert data["outcome"]["reason"] == "internal_error"
+    if raw:
+        assert preserved_bytes(home, data["preserved_output"]) == raw.encode()
+    else:
+        assert "preserved_output" not in data
 
 
 # ---------------------------------------------------------------------------
 # ivy_compile
 # ---------------------------------------------------------------------------
 
-_COMPILED = {
-    "success": False,
-    "diagnostics": [],
-    "raw_output": "ivyc: line 1\n" * 400,
-    "executable_path": None,
-}
+_COMPILED = run_result(
+    success=False, raw_output="ivyc: line 1\n" * 400, exit_message="Exit code 1"
+)
 
 
-async def _compile(tmp_path, **args) -> dict:
-    _bgp_workspace(tmp_path)
+async def _compile(tmp_path, compiled=_COMPILED, **args) -> dict:
+    bgp_workspace(tmp_path)
     mcp = get_mcp_app(workspace_root=str(tmp_path))
 
     async def _one(**_kwargs):
-        return dict(_COMPILED)
+        return dict(compiled)
 
     with (
         patch(_COMPILE_PATCH, AsyncMock(side_effect=_one)),
         patch(_COMPILE_IMPORTABLE, return_value=True),
     ):
-        return await _call(mcp, "ivy_compile", {"relative_path": _REL, **args})
+        return await _call(mcp, "ivy_compile", {"relative_path": BGP_TEST, **args})
 
 
 async def test_a_compile_naming_its_protocol_preserves_its_output_whole(tmp_path):
     data = await _compile(tmp_path, protocol="bgp")
     home = tmp_path / "protocol-testing" / "bgp"
-    assert _bytes_of(home, data["preserved_output"]) == _COMPILED["raw_output"].encode()
+    assert (
+        preserved_bytes(home, data["preserved_output"])
+        == _COMPILED["raw_output"].encode()
+    )
     assert data["raw_output"] == _COMPILED["raw_output"]
 
 
@@ -167,9 +287,34 @@ async def test_a_compile_naming_no_protocol_preserves_nothing(tmp_path):
     _not_preserved(data["preserved_output"], "no protocol named")
 
 
-async def test_a_compile_whose_protocol_names_no_home_preserves_nothing(tmp_path):
+async def test_a_compile_that_ends_before_any_output_says_so(tmp_path):
+    silent = run_result(success=False, timed_out=True, duration_seconds=2.0)
+    data = await _compile(tmp_path, silent, protocol="bgp")
+    assert data["outcome"]["reason"] == "timeout"
+    assert data["preserved_output"] == preserved.REASON_NO_OUTPUT
+
+
+async def test_a_compile_that_never_started_carries_no_field(tmp_path):
+    unstaged = run_result(
+        success=False, staging_failed="the disk is full", duration_seconds=0.0
+    )
+    data = await _compile(tmp_path, unstaged, protocol="bgp")
+    assert data["outcome"]["reason"] == "staging_failed"
+    assert "preserved_output" not in data
+
+
+async def test_a_compile_that_passes_in_silence_keeps_its_empty_output(tmp_path):
+    data = await _compile(tmp_path, run_result(duration_seconds=2.0), protocol="bgp")
+    home = tmp_path / "protocol-testing" / "bgp"
+    assert data["outcome"]["status"] == "PASS"
+    assert preserved_bytes(home, data["preserved_output"]) == b""
+
+
+async def test_a_compile_whose_protocol_names_no_home_is_refused(tmp_path):
     data = await _compile(tmp_path, protocol="quic")
-    _not_preserved(data["preserved_output"], "names no home")
+    assert data["outcome"]["reason"] == "invalid_argument"
+    assert "protocol 'quic' names no directory" in data["outcome"]["detail"]
+    assert "preserved_output" not in data
 
 
 async def test_the_compile_tool_takes_an_optional_protocol(tmp_path):
@@ -190,9 +335,9 @@ async def test_the_compile_tool_takes_an_optional_protocol(tmp_path):
 
 def _coverage_app(root: Path):
     from ivy_lsp.core.semantic.nodes import RfcRequirement
-    from tests.test_mcp_output_quality import _build_graph_with_rfc_gaps, _get_mcp_app
+    from tests.helpers.graph_views import rfc_gaps_graph
 
-    graph = _build_graph_with_rfc_gaps()
+    graph = rfc_gaps_graph()
     graph.add_rfc_requirement(
         RfcRequirement(
             id="rfc9000:9.1",
@@ -231,7 +376,7 @@ def _coverage_app(root: Path):
         "    require src ~= dst; # [rfc9000:99.1]\n"
         "}\n"
     )
-    return _get_mcp_app(requirement_graph=graph, workspace_root=str(root))
+    return get_mcp_app(requirement_graph=graph, workspace_root=str(root))
 
 
 async def _coverage(root: Path, args: dict) -> dict:
@@ -246,11 +391,14 @@ async def test_coverage_preserves_its_result_before_the_cut(tmp_path):
     assert len(data["uncoveredRfcRequirements"]) == 1
     assert data["uncovered_requirements_truncated"] is True
 
-    kept = _bytes_of(tmp_path / "protocol-testing" / "quic", data["preserved_output"])
+    kept = preserved_bytes(
+        tmp_path / "protocol-testing" / "quic", data["preserved_output"]
+    )
     whole = json.loads(kept)
     assert len(whole["uncoveredRfcRequirements"]) == 2
     assert "uncovered_requirements_truncated" not in whole
-    assert kept == json.dumps(whole, sort_keys=True, default=str).encode()
+    # Indented sorted-key JSON, so a client can page through it.
+    assert kept == whole_result.document(whole)
 
 
 async def test_coverage_preserves_the_same_digest_for_the_same_state(tmp_path):
@@ -305,15 +453,15 @@ def _sections(doc: bytes) -> dict[str, bytes]:
 
 
 def test_an_iut_run_preserves_its_three_texts_whole_in_one_document(tmp_path):
-    _root, submodule = _fake_root(tmp_path, _LOUD_PANTHER)
+    _root, submodule = panther_root(tmp_path, _LOUD_PANTHER)
     home = submodule / "protocol-testing" / "bgp"
     home.mkdir(parents=True)
-    tool = _make_iut_tool(str(submodule))
+    tool = iut_test_tool(str(submodule))
 
     result = asyncio.run(tool(protocol="bgp", test_name="My_Test", iut_name="frr_bgp"))
 
     assert len(result["test_stdout"]) == 5000, "the result's own cut stays"
-    parts = _sections(_bytes_of(home, result["preserved_output"]))
+    parts = _sections(preserved_bytes(home, result["preserved_output"]))
     assert parts["stdout"] == b"o" * 6000
     assert parts["stderr"] == b"e" * 2500
     assert parts["iut_logs"].decode() == result["iut_logs"]
@@ -321,15 +469,15 @@ def test_an_iut_run_preserves_its_three_texts_whole_in_one_document(tmp_path):
 
 
 def test_an_iut_run_whose_protocol_names_no_home_preserves_nothing(tmp_path):
-    _root, submodule = _fake_root(tmp_path, _LOUD_PANTHER)
-    tool = _make_iut_tool(str(submodule))
+    _root, submodule = panther_root(tmp_path, _LOUD_PANTHER)
+    tool = iut_test_tool(str(submodule))
     result = asyncio.run(tool(protocol="bgp", test_name="My_Test", iut_name="frr_bgp"))
     _not_preserved(result["preserved_output"], "names no home")
 
 
 def test_an_iut_refusal_before_the_run_carries_no_field(tmp_path):
-    _root, submodule = _fake_root(tmp_path)
-    tool = _make_iut_tool(str(submodule))
+    _root, submodule = panther_root(tmp_path)
+    tool = iut_test_tool(str(submodule))
     with patch("shutil.which", return_value="/usr/bin/panther"):
         result = asyncio.run(tool(protocol="coap", test_name="t", iut_name="i"))
     assert result["success"] is False
@@ -346,7 +494,7 @@ async def _delegate(tmp_path, tool: str, structured: dict) -> dict:
 
     On the production path: the suite's raw JSON switch is off for the call.
     """
-    _hold_host()
+    hold_host()
     reply = CallToolResult(
         content=[TextContent(type="text", text="rendered by the host")],
         structuredContent=structured,
@@ -358,7 +506,11 @@ async def _delegate(tmp_path, tool: str, structured: dict) -> dict:
         os.environ.pop("IVY_LSP_RAW_JSON", None)
         reset_config()
         result = await _try_sidecar_delegation(
-            tool, {"relative_path": _REL}, 60.0, call={"relative_path": _REL}
+            tool,
+            {"relative_path": BGP_TEST},
+            60.0,
+            call={"relative_path": BGP_TEST},
+            call_id="test-call-3",
         )
     reset_config()
     return reply_header(result)
@@ -383,6 +535,16 @@ async def test_a_host_result_with_no_field_says_none_came_back(tmp_path, tool):
     data = await _delegate(tmp_path, tool, {"success": True})
     _not_preserved(data["preserved_output"], "returned no preservation field")
     assert data["preserved_output"] == preserved.REASON_NO_FIELD
+
+
+@pytest.mark.parametrize("tool", _FOUR)
+async def test_a_call_the_host_ran_out_of_time_on_keeps_the_hosts_reason(
+    tmp_path, tool
+):
+    host = await _failing(tool, asyncio.TimeoutError())
+    data = await _delegate(tmp_path, tool, host)
+    assert data["outcome"]["reason"] == "timeout"
+    assert data["preserved_output"] == preserved.REASON_CUT_SHORT
 
 
 async def test_another_tools_delegated_result_gains_no_field(tmp_path):

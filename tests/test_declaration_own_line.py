@@ -26,6 +26,7 @@ from ivy_lsp.core.analysis.requirement_graph import (
     RequirementGraph,
     RequirementNode,
     StateVarNode,
+    StateWrite,
 )
 from ivy_lsp.core.parsing.reference_extraction import extract_references_regex
 from ivy_lsp.core.parsing.tiered_extractor import TieredExtractor
@@ -171,18 +172,26 @@ def test_tier3_symbols_start_on_their_declaration():
     assert first_line["handle"] == _line("action handle")
 
 
-def test_instance_and_monitor_references_take_their_own_lines():
-    lines = {
-        (ref.kind, ref.source_name): ref.line
-        for ref in extract_references_regex(SOURCE, PATH, [])
-        if ref.kind in ("instance", "monitor")
-    }
-    assert lines == {
-        ("instance", "ser"): _line("instance ser"),
-        ("instance", "clk"): _line("instance clk"),
-        ("monitor", "before send"): _line("before send"),
-        ("monitor", "after send"): _line("after send"),
-    }
+def test_a_call_reference_takes_its_own_line():
+    result = TieredExtractor(skip_tier1=True).extract(SOURCE, PATH, force_tier=2)
+    assert result.tier_used == 2
+
+    refs = extract_references_regex(SOURCE, PATH, result.symbols)
+    # Every name a body holds is a candidate (never the variable `X`): `handle`'s
+    # `up(X) := true` and `before send`'s `require up(pkt)` give theirs on their own
+    # lines too.
+    assert sorted(
+        ((r.source_name, r.source_line, r.target_name, r.line) for r in refs),
+        key=repr,
+    ) == sorted(
+        [
+            ("handle", _line("action handle"), "up", _line("up(X) := true")),
+            ("send", None, "pkt", _line("require up")),
+            ("send", None, "up", _line("require up")),
+            ("net.recv", None, "handle", _line("call handle")),
+        ],
+        key=repr,
+    )
 
 
 def test_regex_requirements_take_their_own_lines_and_ids():
@@ -190,10 +199,10 @@ def test_regex_requirements_take_their_own_lines_and_ids():
 
     by_kind = {req.kind: req for req in requirements}
     assert by_kind["require"].line == _line("require up")
-    assert by_kind["require"].id == f"{PATH}:{_line('require up')}"
+    assert by_kind["require"].id == f"{PATH}:{_line('require up')}:0"
     assert by_kind["ensure"].line == _line("ensure true")
-    assert by_kind["ensure"].id == f"{PATH}:{_line('ensure true')}"
-    assert writes == [("up", PATH, _line("up(X) := true"))]
+    assert by_kind["ensure"].id == f"{PATH}:{_line('ensure true')}:0"
+    assert writes == [StateWrite("up", PATH, _line("up(X) := true"), "handle")]
 
 
 def test_the_first_statement_of_a_block_is_not_on_the_brace_line():
@@ -226,7 +235,7 @@ def test_code_lenses_open_on_their_declaration():
         kind="require",
         formula_text="up(pkt)",
         line=_line("require up"),
-        col=0,
+        start_col=0,
         file=PATH,
         monitor_action="send",
         mixin_kind="before",
@@ -307,5 +316,7 @@ async def test_ivy_diagnostics_shows_an_unmonitored_export_on_its_own_line(tmp_p
     )
     assert (
         diagnostic["explanation"]
-        == "Either this file has no before, after or around monitor for this action, or no requirement in scope constrains it. Add a monitor with a requirement to verify its behavior."
+        == "Either this file has no before, after or around monitor for this action, "
+        "or no requirement in scope constrains it. Add a monitor with a requirement "
+        "to verify its behavior."
     )

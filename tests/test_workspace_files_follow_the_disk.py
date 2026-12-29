@@ -36,7 +36,7 @@ from ivy_lsp.mcp.context import ToolContext
 from ivy_lsp.mcp.server import McpServerState
 from ivy_lsp.mcp.tools import analysis as analysis_tools
 from tests.helpers.null_parser import NullParserAdapter
-from tests.test_pull_diagnostics import _make_server_mock, _register_handlers
+from tests.helpers.pull_diagnostics import diagnostics_handlers, diagnostics_server
 
 
 def _write(path: Path, body: str = "type t\n") -> str:
@@ -370,7 +370,7 @@ class TestAnArrivedFilesIncluders:
 def served(indexed):
     """A Language Server over :func:`indexed`, its document handlers registered."""
     model = SemanticModel()
-    server = _make_server_mock()
+    server = diagnostics_server()
     server.indexer = indexed.indexer
     server.semantic_model = model
     server.analysis_pipeline = AnalysisPipeline(
@@ -384,7 +384,7 @@ def served(indexed):
     server.event_loop = None
     published: List[lsp.PublishDiagnosticsParams] = []
     server.text_document_publish_diagnostics.side_effect = published.append
-    handlers, _ = _register_handlers(server)
+    handlers, _ = diagnostics_handlers(server)
     return SimpleNamespace(
         ws=indexed, server=server, handlers=handlers, model=model, published=published
     )
@@ -444,7 +444,7 @@ class TestAnUnopenedFileThatArrives:
 
         monitoring.follow_disk_refresh(served.server, refresh, own=new)
 
-        assert handed == []
+        assert [added for added, _removed, _includers, _loop in handed] == [[]]
 
 
 class TestAGoneFile:
@@ -538,7 +538,7 @@ class TestTheSidecarLooks:
         self, indexed
     ):
         server = MagicMock()
-        server._indexer = indexed.indexer
+        server.indexer = indexed.indexer
         handed: list = []
         server.reindex_after_disk_refresh = lambda *args: handed.append(args)
         server.event_loop = None
@@ -665,7 +665,6 @@ class TestIvyIndexsRefresh:
 
     def test_a_language_server_forgets_and_follows_what_it_found(self, indexed):
         server = MagicMock()
-        server._indexer = indexed.indexer
         server.indexer = indexed.indexer
         server.semantic_model = SemanticModel()
         server.compiler_manager = None

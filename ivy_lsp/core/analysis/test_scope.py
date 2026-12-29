@@ -6,7 +6,6 @@ computation, and scoped requirement queries.
 
 from __future__ import annotations
 
-import logging
 import os
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -26,7 +25,12 @@ from typing import (
     get_args,
 )
 
-from ivy_lsp.core.analysis.requirement_graph import RequirementGraph, RequirementNode
+from ivy_lsp.core.analysis.requirement_graph import (
+    RequirementGraph,
+    RequirementNode,
+    StateWrite,
+)
+from ivy_lsp.infra.observability import get_logger
 
 #: What a test scope is the scope of: a test entry point, which is compiled as
 #: a tester, or a verification harness, which is verified and never compiled
@@ -313,7 +317,7 @@ def classify_action_direction(
     return ActionClassification.INTERNAL
 
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class ScopedRequirementModel(RequirementGraph):
@@ -335,9 +339,8 @@ class ScopedRequirementModel(RequirementGraph):
         self._file_to_tests: Dict[str, Set[str]] = defaultdict(set)
         self._active_test: Optional[str] = None
         self._scope_cache: Dict[Tuple[str, bool], list] = {}
-        self._compilation_results: Dict[str, Any] = {}
 
-    # -- Public accessors for test scopes / compilation results ----------
+    # -- Public accessors for test scopes ---------------------------------
 
     def has_test_scope(self, test_file: str) -> bool:
         """Check if a test scope exists for the given file."""
@@ -479,18 +482,7 @@ class ScopedRequirementModel(RequirementGraph):
                 self._test_scopes.update(scopes)
             for test_file, files in getattr(other, "_file_to_tests", {}).items():
                 self._file_to_tests[test_file].update(files)
-            results = getattr(other, "_compilation_results", None)
-            if results:
-                self._compilation_results.update(results)
             self._scope_cache.clear()
-
-    def get_compilation_result(self, test_file: str) -> Any:
-        """Get the compilation result for a test file, or None."""
-        return self._compilation_results.get(test_file)
-
-    def set_compilation_result(self, test_file: str, result: Any) -> None:
-        """Store a compilation result for a test file."""
-        self._compilation_results[test_file] = result
 
     # -- Registration / mutation -------------------------------------------
 
@@ -543,7 +535,7 @@ class ScopedRequirementModel(RequirementGraph):
         Called after loading an offline index so that relative/stale paths
         stored in the pickle are resolved against *base_dir*.
         """
-        from ivy_lsp.infra.utils.path_normalize import PathResolver, remap_node_id
+        from ivy_lsp.infra.utils.path_normalize import PathResolver
 
         resolver = PathResolver(base_dir)
         canon = resolver.canonicalize
@@ -572,29 +564,7 @@ class ScopedRequirementModel(RequirementGraph):
                     self._file_to_tests[f].add(test_file)
             self._scope_cache.clear()
 
-            # Node IDs use the format "filepath:line"
-            for collection_attr in ("requirements", "properties"):
-                old_dict = getattr(self, collection_attr)
-                patched: Dict[str, Any] = {}
-                for _old_id, node in old_dict.items():
-                    node.file = canon(node.file)
-                    node.id = remap_node_id(node.id, canon)
-                    patched[node.id] = node
-                setattr(self, collection_attr, patched)
-
-            for collection in (self.actions, self.state_vars):
-                for node in collection.values():
-                    if hasattr(node, "file") and node.file:
-                        node.file = canon(node.file)
-
-            self.edges = [
-                (remap_node_id(src, canon), etype, remap_node_id(tgt, canon))
-                for src, etype, tgt in self.edges
-            ]
-            self._edge_set = set(self.edges)
-            self._rebuild_adjacency()
-
-            self._version += 1
+            self._rename_files(canon)
 
     def set_active_test(self, test_file: Optional[str]) -> None:
         """Set the active test file for scoped queries."""
@@ -713,7 +683,7 @@ class ScopedRequirementModel(RequirementGraph):
         ]
 
     def add_requirement(self, node: RequirementNode) -> None:
-        """Add a requirement and invalidate affected scope caches."""
+        """Add a requirement as the base graph does; drop the affected scope caches."""
         super().add_requirement(node)
         self._invalidate_scope_cache_for_file(node.file)
 
@@ -721,7 +691,7 @@ class ScopedRequirementModel(RequirementGraph):
         self,
         filepath: str,
         reqs: List[RequirementNode],
-        writes: Optional[List[Tuple[str, str, int]]] = None,
+        writes: Optional[List[StateWrite]] = None,
     ) -> None:
         """Bulk-add file requirements and invalidate scope caches."""
         super().add_file_requirements(filepath, reqs, writes)

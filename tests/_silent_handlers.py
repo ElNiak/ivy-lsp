@@ -2,7 +2,7 @@
 
 Ticket 16 ruling 1 (map #14): whenever a task touches a file, every *silent*
 broad ``except`` in that file must become a WARNING-or-above log call or a
-re-raise, and the task's tests must assert that none remain.
+re-raise.
 
 Definitions (verbatim from the ruling):
 
@@ -16,14 +16,19 @@ Definitions (verbatim from the ruling):
   exempted, even though it does not meet the "logs at WARNING+" bar on its
   own.
 
-This module is a reusable check; other tests call ``find_silent_broad_handlers``
-against any file they touch.
+``tests/test_silent_handlers.py`` holds every engine source file to this check,
+through ``broad_handler_sites_in_source``. That function names each broad handler
+by its enclosing function and by its place among that function's broad handlers,
+so a set of named handlers survives an edit that only moves lines. The same test
+module holds every test file to a weaker check, through
+``broad_handlers_that_do_nothing_in_source``, and both to
+``broad_suppressions_in_source``.
 """
 
 from __future__ import annotations
 
 import ast
-from typing import Collection, List, Tuple
+from typing import Collection, Dict, List, NamedTuple, Tuple
 
 _BROAD_NAMES = {"Exception", "BaseException"}
 _WARNING_PLUS_METHODS = {"warning", "error", "exception", "critical"}
@@ -173,36 +178,6 @@ def _handler_reason_if_silent(
     return f"silent broad handler ({type_desc}): neither logs WARNING+ nor raises"
 
 
-def find_silent_broad_handlers(
-    path: str,
-    *,
-    strict_debug: bool = False,
-    exempt_debug_messages: Collection[str] = (),
-) -> List[Tuple[int, str]]:
-    """Find silent broad ``except`` handlers in a Python source file.
-
-    Args:
-        path: Path to the ``.py`` file to scan.
-        strict_debug: Opt-in. When True, a DEBUG-only broad handler is also
-            reported (68 Q10), except those exempted below.
-        exempt_debug_messages: Under *strict_debug*, handlers one of whose
-            DEBUG calls has a first string argument equal to one of these
-            messages are not reported.
-
-    Returns:
-        A list of ``(lineno, reason)`` pairs, one per silent broad handler
-        found, empty when the file has none.
-    """
-    with open(path, "r") as fh:
-        source = fh.read()
-    return find_silent_broad_handlers_in_source(
-        source,
-        filename=path,
-        strict_debug=strict_debug,
-        exempt_debug_messages=exempt_debug_messages,
-    )
-
-
 def find_silent_broad_handlers_in_source(
     source: str,
     filename: str = "<string>",
@@ -210,17 +185,20 @@ def find_silent_broad_handlers_in_source(
     strict_debug: bool = False,
     exempt_debug_messages: Collection[str] = (),
 ) -> List[Tuple[int, str]]:
-    """Same as :func:`find_silent_broad_handlers` but on an in-memory source string.
+    """Find silent broad ``except`` handlers in a source text.
 
     Args:
         source: Python source text to scan.
         filename: Name attached to AST parse errors, for diagnostics only.
-        strict_debug: Opt-in; also report DEBUG-only broad handlers.
-        exempt_debug_messages: Under *strict_debug*, DEBUG messages (first
-            string argument) whose handlers stay unreported.
+        strict_debug: Opt-in. When True, a DEBUG-only broad handler is also
+            reported, except those exempted below.
+        exempt_debug_messages: Under *strict_debug*, handlers one of whose
+            DEBUG calls has a first string argument equal to one of these
+            messages are not reported.
 
     Returns:
-        A list of ``(lineno, reason)`` pairs, one per silent broad handler.
+        A list of ``(lineno, reason)`` pairs, one per silent broad handler
+        found, empty when the text has none.
     """
     tree = ast.parse(source, filename=filename)
     findings: List[Tuple[int, str]] = []
@@ -232,3 +210,136 @@ def find_silent_broad_handlers_in_source(
             if reason is not None:
                 findings.append((node.lineno, reason))
     return findings
+
+
+def broad_handlers_that_do_nothing_in_source(
+    source: str, filename: str = "<string>"
+) -> List[int]:
+    """Find the broad ``except`` handlers whose whole body does nothing.
+
+    The body holds only ``pass``, ``continue``, ``break``, a ``return`` with no value,
+    ``...`` or a string. Such a handler hands the exception to nobody: no name is bound
+    to it, nothing is counted, returned or logged.
+
+    Args:
+        source: Python source text to scan.
+        filename: Name attached to AST parse errors, for diagnostics only.
+
+    Returns:
+        The line of each one, in no promised order.
+    """
+    return [
+        node.lineno
+        for node in ast.walk(ast.parse(source, filename=filename))
+        if isinstance(node, ast.ExceptHandler)
+        and _is_broad_handler(node)
+        and all(map(_does_nothing, node.body))
+    ]
+
+
+def _does_nothing(stmt: ast.stmt) -> bool:
+    if isinstance(stmt, ast.Return):
+        return stmt.value is None
+    if isinstance(stmt, ast.Expr):
+        return isinstance(stmt.value, ast.Constant)
+    return isinstance(stmt, (ast.Pass, ast.Continue, ast.Break))
+
+
+def broad_suppressions_in_source(source: str, filename: str = "<string>") -> List[int]:
+    """Find the calls of ``suppress`` that swallow every exception.
+
+    ``contextlib.suppress(Exception)`` hides an error as an empty broad handler does.
+    A call is known by the name ``suppress``, bare or behind a dot.
+
+    Args:
+        source: Python source text to scan.
+        filename: Name attached to AST parse errors, for diagnostics only.
+
+    Returns:
+        The line of each call that names ``Exception`` or ``BaseException``, in no
+        promised order.
+    """
+    found = []
+    for node in ast.walk(ast.parse(source, filename=filename)):
+        if not isinstance(node, ast.Call):
+            continue
+        name = getattr(node.func, "attr", getattr(node.func, "id", None))
+        caught = {getattr(arg, "attr", getattr(arg, "id", None)) for arg in node.args}
+        if name == "suppress" and caught & _BROAD_NAMES:
+            found.append(node.lineno)
+    return found
+
+
+class HandlerSite(NamedTuple):
+    """One broad handler, located by the function that holds it rather than by line.
+
+    A line moves whenever code above it changes; the function and the handler's
+    place among that function's broad handlers do not.
+    """
+
+    #: The dotted names of the enclosing ``def`` and ``class`` statements,
+    #: innermost last (``Recorder.end``, ``outer.inner``), or ``<module>``.
+    function: str
+    #: The handler's position, from 1, among the broad handlers of ``function``
+    #: in source order, silent or not, so a handler that starts to warn does
+    #: not renumber the ones after it.
+    ordinal: int
+    line: int
+    silent: bool
+
+
+class _ScopeWalker(ast.NodeVisitor):
+    """Collects every broad handler with the qualified name of its scope."""
+
+    def __init__(self) -> None:
+        self.scope: List[str] = []
+        self.found: List[Tuple[str, ast.ExceptHandler]] = []
+
+    def _visit_scope(
+        self, node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef
+    ) -> None:
+        self.scope.append(node.name)
+        self.generic_visit(node)
+        self.scope.pop()
+
+    visit_FunctionDef = _visit_scope
+    visit_AsyncFunctionDef = _visit_scope
+    visit_ClassDef = _visit_scope
+
+    def visit_ExceptHandler(self, node: ast.ExceptHandler) -> None:
+        if _is_broad_handler(node):
+            self.found.append((".".join(self.scope) or "<module>", node))
+        self.generic_visit(node)
+
+
+def broad_handler_sites_in_source(
+    source: str,
+    filename: str = "<string>",
+    *,
+    strict_debug: bool = False,
+    exempt_debug_messages: Collection[str] = (),
+) -> List[HandlerSite]:
+    """Locate every broad ``except`` handler in a source text by function and ordinal.
+
+    Args:
+        source: Python source text to scan.
+        filename: Name attached to AST parse errors, for diagnostics only.
+        strict_debug: As for :func:`find_silent_broad_handlers_in_source`.
+        exempt_debug_messages: As for :func:`find_silent_broad_handlers_in_source`.
+
+    Returns:
+        One :class:`HandlerSite` per broad handler, silent or not, in source order.
+    """
+    walker = _ScopeWalker()
+    walker.visit(ast.parse(source, filename=filename))
+    counted: Dict[str, int] = {}
+    sites = []
+    # The walk reaches a handler before the ones nested in it, and the handlers of
+    # a ``try`` before its ``else``, so it is in source order already.
+    for function, node in walker.found:
+        counted[function] = counted.get(function, 0) + 1
+        reason = _handler_reason_if_silent(node, strict_debug, exempt_debug_messages)
+        sites.append(
+            HandlerSite(function, counted[function], node.lineno, reason is not None)
+        )
+    return sites

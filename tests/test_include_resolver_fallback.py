@@ -1,85 +1,57 @@
-"""Tests for include_resolver collision guard fallback."""
+"""What a file outside every layer may include in a layered workspace."""
 
 import os
 
+import pytest
+
 from ivy_lsp.core.indexer.include_resolver import IncludeResolver
+from tests.helpers.layered_workspace import staged_layers
 
 
-def test_collision_guard_blocks_when_layers_active(tmp_path):
-    """With layers active, colliding basenames do NOT fall through to workspace root."""
-    ws = tmp_path / "workspace"
-    ws.mkdir()
-
-    # Create a file in workspace root
-    target = ws / "random_value.ivy"
-    target.write_text("#lang ivy1.7\ntype random_value\n")
-
-    # Create an unmapped requesting file (not in any layer)
+@pytest.fixture
+def outsider(tmp_path):
+    """The resolver of two staged layers, and the path of a file in neither."""
+    ws, resolver = staged_layers(
+        tmp_path,
+        {
+            "apt": ([], ["random_value.ivy", "unique_file.ivy"]),
+            "quic": ([], ["random_value.ivy"]),
+        },
+    )
+    (ws / "random_value.ivy").write_text("#lang ivy1.7\ntype random_value\n")
+    (ws / "at_the_root.ivy").write_text("#lang ivy1.7\n")
     requester = ws / "standalone" / "test.ivy"
     requester.parent.mkdir()
     requester.write_text("#lang ivy1.7\ninclude random_value\n")
-
-    resolver = IncludeResolver(str(ws))
-    # Simulate collision state with layers active
-    resolver._collision_map = {
-        "random_value.ivy": [str(target), "/fake/random_value.ivy"]
-    }
-    resolver._file_to_layer = {"some_other_file": "apt"}  # non-empty = layers active
-    resolver._staging_dir = str(tmp_path / "staging")
-    os.makedirs(resolver._staging_dir, exist_ok=True)
-    staged = os.path.join(resolver._staging_dir, "random_value.ivy")
-    os.symlink(str(target), staged)
-
-    result = resolver.resolve("random_value", str(requester))
-    # With layers active, flat staging + workspace root are skipped entirely
-    assert result is None
+    yield resolver, str(requester)
+    resolver.cleanup_staging()
 
 
-def test_collision_guard_still_blocks_flat_staging_for_collisions(tmp_path):
-    """Colliding basename skips flat staging and falls through to workspace root."""
-    ws = tmp_path / "workspace"
-    ws.mkdir()
+@pytest.mark.parametrize("name", ["random_value", "unique_file", "at_the_root"])
+def test_it_gets_neither_a_layers_file_nor_the_roots(outsider, name):
+    """The flat staging folder holds each layer's file, and is not asked."""
+    resolver, requester = outsider
+    if name != "at_the_root":
+        assert os.path.exists(os.path.join(resolver.staging_dir, f"{name}.ivy"))
 
-    # Create file ONLY in staging, not workspace root
-    requester = ws / "test.ivy"
-    requester.write_text("#lang ivy1.7\ninclude colliding\n")
-
-    resolver = IncludeResolver(str(ws))
-    resolver._collision_map = {
-        "colliding.ivy": ["/a/colliding.ivy", "/b/colliding.ivy"]
-    }
-    resolver._file_to_layer = {"some_file": "apt"}
-    resolver._staging_dir = str(tmp_path / "staging")
-    os.makedirs(resolver._staging_dir, exist_ok=True)
-    staged = os.path.join(resolver._staging_dir, "colliding.ivy")
-    with open(staged, "w") as f:
-        f.write("#lang ivy1.7\n")
-
-    # Should NOT resolve via flat staging (collision blocked)
-    # AND not in workspace root either -> None
-    result = resolver.resolve("colliding", str(requester))
-    assert result is None
+    assert resolver.resolve(name, requester) is None
 
 
-def test_non_colliding_basename_resolves_via_flat_staging(tmp_path):
-    """Non-colliding basenames should still resolve from flat staging."""
-    ws = tmp_path / "workspace"
-    ws.mkdir()
+def test_it_gets_the_file_beside_it(outsider):
+    resolver, requester = outsider
+    beside = os.path.join(os.path.dirname(requester), "unique_file.ivy")
+    with open(beside, "w", encoding="utf-8") as file:
+        file.write("#lang ivy1.7\n")
 
-    target = ws / "unique_file.ivy"
-    target.write_text("#lang ivy1.7\n")
+    assert resolver.resolve("unique_file", requester) == os.path.realpath(beside)
 
-    requester = ws / "test.ivy"
-    requester.write_text("#lang ivy1.7\ninclude unique_file\n")
 
-    resolver = IncludeResolver(str(ws))
-    resolver._collision_map = {}  # no collisions
-    resolver._file_to_layer = {"some_file": "apt"}
-    resolver._staging_dir = str(tmp_path / "staging")
-    os.makedirs(resolver._staging_dir, exist_ok=True)
-    staged = os.path.join(resolver._staging_dir, "unique_file.ivy")
-    os.symlink(str(target), staged)
+def test_without_layers_it_gets_the_roots(tmp_path):
+    """The control: the workspace root is asked when no layer is staged."""
+    root = tmp_path / "unique_file.ivy"
+    root.write_text("#lang ivy1.7\n")
+    requester = tmp_path / "standalone" / "test.ivy"
 
-    result = resolver.resolve("unique_file", str(requester))
-    assert result is not None
-    assert "unique_file.ivy" in result
+    resolver = IncludeResolver(str(tmp_path))
+
+    assert resolver.resolve("unique_file", str(requester)) == os.path.realpath(root)

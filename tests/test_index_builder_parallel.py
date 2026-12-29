@@ -267,8 +267,8 @@ class TestResolverSerialization:
 
             # Basic attribute preservation
             assert restored._workspace_root == ws_root
-            assert restored._staging_dir == staging_dir
-            assert restored._exclude_paths == []
+            assert restored.staging_dir == staging_dir
+            assert restored.exclude_paths == ()
 
             # Step 4: Verify the reconstructed resolver resolves 'types'
             # from main.ivy (cross-directory include — only resolvable via staging)
@@ -305,7 +305,7 @@ class TestResolverSerialization:
         # Roundtrip
         restored = IncludeResolver.from_config(config_dict)
         assert restored._workspace_root == ws_root
-        assert restored._staging_dir is None
+        assert restored.staging_dir is None
 
         # Same-directory resolution still works (types.ivy is beside main.ivy)
         main_ivy = os.path.join(proto_dir, "main.ivy")
@@ -353,8 +353,8 @@ class TestResolverSerialization:
         resolver.create_staging_directory()
         resolver.build_layered_staging()
 
-        assert resolver._staging_dir is not None
-        assert len(resolver._partition_staging) == 2
+        assert resolver.staging_dir is not None
+        assert len(resolver.partition_staging) == 2
         assert len(resolver._file_to_partition) > 0
 
         try:
@@ -363,12 +363,12 @@ class TestResolverSerialization:
             restored = IncludeResolver.from_config(config_dict)
 
             # Staging dir must be restored
-            assert restored._staging_dir == resolver._staging_dir
+            assert restored.staging_dir == resolver.staging_dir
 
             # Partition staging maps must be rebuilt
-            assert len(restored._partition_staging) == 2, (
-                f"Expected 2 partitions, got {len(restored._partition_staging)}: "
-                f"{list(restored._partition_staging.keys())}"
+            assert len(restored.partition_staging) == 2, (
+                f"Expected 2 partitions, got {len(restored.partition_staging)}: "
+                f"{list(restored.partition_staging.keys())}"
             )
             assert (
                 len(restored._file_to_partition) > 0
@@ -379,7 +379,7 @@ class TestResolverSerialization:
             resolved = restored.resolve("core", test_ivy)
             assert resolved is not None, (
                 "Restored resolver failed to resolve 'core' from test.ivy "
-                f"(partition_staging={list(restored._partition_staging.keys())})"
+                f"(partition_staging={list(restored.partition_staging.keys())})"
             )
             assert resolved.endswith("core.ivy"), f"Expected core.ivy, got {resolved!r}"
         finally:

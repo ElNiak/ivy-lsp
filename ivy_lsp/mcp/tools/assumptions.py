@@ -3,21 +3,26 @@
 from __future__ import annotations
 
 import asyncio
-import logging
 import os
 import threading
-from typing import Any, Literal, Optional
+from typing import Any, Callable, Literal, Optional, get_args
 
 from ivy_lsp.core.adapters.compiler_adapter import CompilerAdapter
 from ivy_lsp.core.adapters.protocols import CompileResult
 from ivy_lsp.core.analysis.assumptions import audit_assumptions, collect_assumptions
-from ivy_lsp.infra.observability import trace_tool
+from ivy_lsp.infra.observability import get_logger, trace_tool
+from ivy_lsp.infra.progress import set_detail
 from ivy_lsp.mcp import outcome as _outcome
 from ivy_lsp.mcp.context import NoWorkspaceIndex
-from ivy_lsp.mcp.tools import error_response, safe_tool
+from ivy_lsp.mcp.tools import (
+    error_response,
+    file_not_found,
+    invalid_argument,
+    safe_tool,
+)
 from ivy_lsp.mcp.tools._helpers import _typed, validated_path_or_error
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 _TOOL = "ivy_assumptions"
 
@@ -26,7 +31,8 @@ _TOOL = "ivy_assumptions"
 _file_locks: dict[str, threading.Lock] = {}
 _file_locks_guard = threading.Lock()
 
-# How often a call waiting its turn looks whether it was cancelled.
+# How often a call waiting its turn looks whether it was cancelled, and a cancelled
+# call whether its work has ended.
 _TURN_POLL_S = 0.1
 
 # What a failed compile that never reported compile errors went through.
@@ -60,12 +66,13 @@ def _compile_alone(
     Args:
         manager: The compile manager.
         abs_path: The file's absolute path.
-        cancelled: Set when the call's await was cancelled (its budget ran
-            out); a call still waiting its turn then leaves without compiling.
+        cancelled: Set when the call was cancelled or its budget ran out. A call
+            still waiting its turn then leaves without compiling, and one whose
+            compile runs ends that compile.
 
     Returns:
-        The compile's result, or None when the call was cancelled first (no
-        caller reads it: the cancelled await has already raised).
+        The compile's result, or None when the call was cancelled first. A
+        cancelled call reads neither.
 
     Raises:
         _UnreadableSource: If the file cannot be read. An ``OSError`` from the
@@ -84,7 +91,9 @@ def _compile_alone(
                 source = f.read()
         except OSError as exc:
             raise _UnreadableSource(str(exc)) from exc
-        return CompilerAdapter(manager).compile(source, abs_path)
+        return CompilerAdapter(manager).compile(
+            source, abs_path, cancelled=cancelled.is_set
+        )
     finally:
         lock.release()
 
@@ -258,13 +267,37 @@ def _compile_manager(ctx: Any):
         )
 
 
+def _compiling_detail(manager: Any, abs_path: str) -> Callable[[], str]:
+    """Return the call's detail while *abs_path* compiles, read when viewed.
+
+    Args:
+        manager: The compile manager the call compiles through.
+        abs_path: The file's absolute path, the manager's key.
+
+    Returns:
+        A callable rendering ``compiling <basename>``, with
+        ``, queue position N`` while the manager reports one.
+    """
+    name = os.path.basename(abs_path)
+
+    def detail() -> str:
+        position = manager.queue_position(abs_path)
+        if position is None:
+            return f"compiling {name}"
+        return f"compiling {name}, queue position {position}"
+
+    return detail
+
+
 async def _compile_snapshot(abs_path: str, ctx: Any):
     """Compile one file through a compile manager; return its ModuleSnapshot.
 
     The compile runs in a subprocess, on the tool executor (on a sidecar, which
     has none, its event loop's default pool), keyed by the file's full path, so
     it compiles in the file's own layer directory. Calls on one file take
-    turns; calls on different files run at once.
+    turns; calls on different files run at once. A cancelled call raises once its
+    compile, and every process that one started, has ended. A second cancel ends
+    that wait, not the ending of the compile.
 
     Args:
         abs_path: The file's absolute path.
@@ -282,21 +315,38 @@ async def _compile_snapshot(abs_path: str, ctx: Any):
 
     loop = asyncio.get_running_loop()
     cancelled = threading.Event()
+    # The compile is this call's detail, never a job.
+    # Set here, on the call's own task: a sidecar's default pool does not
+    # carry the call's id.
+    set_detail(_compiling_detail(manager, abs_path))
+    # Held while the call's work runs on the executor's thread.
+    working = threading.Lock()
+
+    def work() -> Optional[CompileResult]:
+        with working:
+            return _compile_alone(manager, abs_path, cancelled)
+
     try:
-        result = await loop.run_in_executor(
-            ctx.tool_executor, _compile_alone, manager, abs_path, cancelled
-        )
+        result = await loop.run_in_executor(ctx.tool_executor, work)
     except asyncio.CancelledError:
-        # Tell a call still waiting its turn on the executor thread to leave.
+        # The cancel ends this await, not the thread. Tell the thread to stop its
+        # work, and wait until it has.
         cancelled.set()
+        while working.locked():
+            await asyncio.sleep(_TURN_POLL_S)
         raise
     except _UnreadableSource as exc:
         return None, error_response(f"Could not read {abs_path}: {exc}")
+    finally:
+        set_detail(None)
     # None comes back only to a cancelled call, whose await raised above.
     assert result is not None
     if result.module_snapshot is None:
         return None, _no_snapshot_reply(result)
     return result.module_snapshot, None
+
+
+_AssumptionsMode = Literal["list", "audit"]
 
 
 def register_assumption_tools(mcp: Any, ctx: Any) -> None:
@@ -306,7 +356,7 @@ def register_assumption_tools(mcp: Any, ctx: Any) -> None:
     @safe_tool(ctx=ctx)
     async def ivy_assumptions(
         relative_path: str,
-        mode: Literal["list", "audit"] = "audit",
+        mode: _AssumptionsMode = "audit",
     ) -> dict:
         """Reports what a spec's axioms assume, and whether a PASS can be trusted.
 
@@ -343,19 +393,31 @@ def register_assumption_tools(mcp: Any, ctx: Any) -> None:
             {axioms, axiom_count, uninterpreted_sorts, isolates, outcome} for
             list; that plus {trusted, errors, summary} for audit.
         """
-        if mode not in ("list", "audit"):
-            return error_response(f"Unknown mode '{mode}'. Valid: list, audit.")
+        if mode not in get_args(_AssumptionsMode):
+            return invalid_argument(
+                _TOOL,
+                f"Unknown mode '{mode}'. "
+                f"Valid: {', '.join(get_args(_AssumptionsMode))}.",
+            )
 
         with trace_tool(
             "ivy_assumptions", {"relative_path": relative_path, "mode": mode}
         ) as _tt:
-            abs_path, err = validated_path_or_error(ctx, relative_path)
+            abs_path, err = validated_path_or_error(ctx, relative_path, _TOOL)
             if err:
                 _tt[0] = err
                 return err
             assert abs_path is not None
             if not os.path.isfile(abs_path):
-                err = error_response(f"File not found: {relative_path}")
+                err = file_not_found(_TOOL, f"File not found: {relative_path}")
+                _tt[0] = err
+                return err
+            if not abs_path.endswith(".ivy"):
+                err = invalid_argument(
+                    _TOOL,
+                    "Invalid 'relative_path': it takes a model, and "
+                    f"{relative_path} is not an .ivy file.",
+                )
                 _tt[0] = err
                 return err
 

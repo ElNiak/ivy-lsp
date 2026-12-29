@@ -159,7 +159,7 @@ def _start(root: Path, monkeypatch, hold: _Hold):
         ),
         patch.object(server, "_create_parser", side_effect=_parser),
         patch.object(server, "_load_offline_indexes_background"),
-        patch.object(server, "_make_progress_callback", side_effect=_progress),
+        patch.object(server, "make_progress_callback", side_effect=_progress),
         patch.object(server, "_send_model_ready_notification") as ready,
     ):
         server._setup_indexer()

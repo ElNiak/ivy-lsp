@@ -2,22 +2,48 @@
 
 from __future__ import annotations
 
-import fnmatch
-import logging
+import errno
 import os
 import shutil
 import threading
 import time
 from collections import deque
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Dict, FrozenSet, Iterable, List, Optional, Tuple
+from dataclasses import dataclass, field
+from typing import (
+    TYPE_CHECKING,
+    AbstractSet,
+    Any,
+    Dict,
+    FrozenSet,
+    Iterable,
+    Iterator,
+    List,
+    Mapping,
+    Optional,
+    Set,
+    Tuple,
+)
 
 from ivy_lsp.core.environment import ivy_stdlib_dir
+from ivy_lsp.infra.observability import get_logger
+from ivy_lsp.infra.utils.folder_exclusion import (
+    excluded_folder,
+    excluded_in_one_form,
+    is_excluded_path,
+    path_in_workspace,
+    resolver_skips,
+)
+from ivy_lsp.infra.utils.linked_folders import (
+    Links,
+    linked_folder_of,
+    linked_protocol_folders,
+    place_in_workspace,
+)
 
 if TYPE_CHECKING:
     from ivy_lsp.core.staging.flat import FlatStagingStrategy
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 @dataclass(frozen=True)
@@ -31,108 +57,41 @@ class DiskRefresh:
     removed: FrozenSet[str] = frozenset()
 
 
-# Directory basenames that should be excluded from workspace scanning.
-# These patterns avoid indexing build artifacts, VCS internals, and
-# transient test outputs that produce noisy parse warnings.
-_EXCLUDED_DIR_BASENAMES = frozenset(
-    {
-        "build",
-        "dist",
-        ".git",
-        ".hg",
-        ".svn",
-        "node_modules",
-        "__pycache__",
-        ".tox",
-        ".mypy_cache",
-        ".pytest_cache",
-        ".venv",
-        "venv",
-        "submodules",
-        "test",
-        "include",
-        "doc",
-        "examples",
-        "notebooks",
-        "patches",
-    }
-)
+@dataclass
+class _FileLinks:
+    """The ``.ivy`` files that are links, as one walk of the workspace met them."""
 
-# Glob-style patterns matched against directory basenames.
-_EXCLUDED_DIR_PATTERNS = [
-    "pytest-of-*",
-    "pytest-*",
-]
+    # Each link's place in the workspace -> the real path of its file.
+    targets: Dict[str, str] = field(default_factory=dict)
+    # The files the walk also met under their own name.
+    direct: Set[str] = field(default_factory=set)
+
+    def note(self, walked: str, place: str, real: str) -> None:
+        """Put down a file the walk met at *walked*, its *place* below the root."""
+        if os.path.islink(walked):
+            self.targets[place] = real
+        else:
+            self.direct.add(real)
+
+    def places(self) -> Dict[str, str]:
+        """Return the place of each file that the walk met as a link only."""
+        found: Dict[str, str] = {}
+        for place, real in sorted(self.targets.items()):
+            if real not in self.direct:
+                found.setdefault(real, place)
+        return found
+
+    def names(self, folders: Iterable[str] = (os.curdir,)) -> Dict[str, str]:
+        """Return each link's own name -> its file, of the links below *folders*."""
+        below = tuple(folders)
+        found: Dict[str, str] = {}
+        for place, real in sorted(self.targets.items()):
+            if os.curdir in below or is_excluded_path(place, below):
+                found.setdefault(os.path.basename(place), real)
+        return found
+
 
 _STALE_THRESHOLD_SECS = 3600  # 1 hour
-
-
-def is_excluded_path(rel_path: str, exclude_paths: Iterable[str]) -> bool:
-    """Say whether *rel_path* is an excluded path or lies beneath one.
-
-    The one path-prefix rule for ``exclude_paths``: the resolver's walk prunes
-    with it and the ``ivy_status`` / ``ivy_workspace`` file counts filter with
-    it, so a count and the walk it describes cannot disagree. A sibling that
-    merely shares a name prefix (``dnsx`` beside ``dns``) is not excluded.
-
-    Args:
-        rel_path: A path relative to the workspace root.
-        exclude_paths: Workspace-relative excluded paths, without a trailing
-            separator.
-
-    Returns:
-        True when *rel_path* equals an excluded path or is a descendant of one.
-    """
-    return any(
-        rel_path == ep or rel_path.startswith(ep + os.sep) for ep in exclude_paths
-    )
-
-
-def excluded_folder(
-    path: str,
-    workspace_root: str,
-    walk_roots: Iterable[str],
-    exclude_paths: Iterable[str],
-) -> Optional[str]:
-    """Name the excluded folder that keeps *path* out of a walk of the workspace.
-
-    A path beneath one of *walk_roots* is left out when a folder between that
-    root and the path is pruned, by name or as one of *exclude_paths*, as
-    :meth:`IncludeResolver._prune_walk_dirs` decides. The resolver's
-    :meth:`IncludeResolver.excluded_by` asks it with its own roots; a caller
-    with no resolver asks it with a workspace marker's.
-
-    Args:
-        path: An absolute path.
-        workspace_root: The workspace root the roots are relative to.
-        walk_roots: The walk's roots, relative to *workspace_root*: each
-            layer's include paths, or the workspace's include paths, or ``""``.
-        exclude_paths: Workspace-relative excluded paths.
-
-    Returns:
-        The pruning folder, relative to *workspace_root*, or None when no walk
-        root holds *path* or none of its folders is pruned.
-    """
-    real = os.path.realpath(path)
-    excluded = list(exclude_paths)
-    for rel in walk_roots:
-        root = os.path.realpath(os.path.join(workspace_root, rel))
-        if not real.startswith(root + os.sep):
-            continue
-        current = root
-        parts = os.path.relpath(os.path.dirname(real), root).split(os.sep)
-        for part in [""] + [p for p in parts if p not in ("", ".")]:
-            if part:
-                current = os.path.join(current, part)
-                if part in _EXCLUDED_DIR_BASENAMES or any(
-                    fnmatch.fnmatch(part, pat) for pat in _EXCLUDED_DIR_PATTERNS
-                ):
-                    return os.path.relpath(current, workspace_root)
-            rel_dir = os.path.relpath(current, workspace_root)
-            for ep in excluded:
-                if is_excluded_path(rel_dir, [ep]):
-                    return ep
-    return None
 
 
 def discover_stdlib_modules(ivy_include_path: Optional[str] = None) -> frozenset:
@@ -191,7 +150,11 @@ class IncludeResolver:
         """Initialize resolver with workspace root and search paths."""
         self._workspace_root = os.path.realpath(workspace_root)
         self._ivy_include_path = ivy_include_path
-        self._exclude_paths = [p.rstrip(os.sep) for p in (exclude_paths or [])]
+        # The library's module names, with the directory they were listed from.
+        self._stdlib_modules: Optional[Tuple[str, frozenset]] = None
+        self._exclude_paths = excluded_in_one_form(
+            exclude_paths or (), self._workspace_root
+        )
         self._include_paths = [p.rstrip(os.sep) for p in (include_paths or [])]
         self._staging_dir: Optional[str] = None
         self._staged_files: Dict[str, str] = {}
@@ -218,9 +181,16 @@ class IncludeResolver:
         # walk ran, so the walk may have missed a file). Swapped whole, never
         # changed in place, so a check reads one walk's record.
         self._folder_mtimes: Dict[str, Optional[int]] = {}
+        # The links to .ivy files the same walk met.
+        self._file_links = _FileLinks()
         # One refresh from disk at a time: a check and a Re-index, or two
         # checks, never walk and swap the maps together.
         self._refresh_lock = threading.RLock()
+
+    @property
+    def exclude_paths(self) -> Tuple[str, ...]:
+        """The workspace-relative folders this resolver's walks leave out."""
+        return self._exclude_paths
 
     @property
     def collision_map(self) -> Dict[str, List[str]]:
@@ -237,12 +207,12 @@ class IncludeResolver:
             "staging_dir": self._staging_dir,
             "workspace_layers": [
                 {
-                    "id": l.id,
-                    "include_paths": l.include_paths,
-                    "priority": l.priority,
-                    "depends_on": l.depends_on,
+                    "id": layer.id,
+                    "include_paths": layer.include_paths,
+                    "priority": layer.priority,
+                    "depends_on": layer.depends_on,
                 }
-                for l in self._workspace_layers
+                for layer in self._workspace_layers
             ],
         }
 
@@ -264,12 +234,12 @@ class IncludeResolver:
 
         layers = [
             WorkspaceLayer(
-                id=l["id"],
-                include_paths=l.get("include_paths", []),
-                priority=l.get("priority", 1),
-                depends_on=l.get("depends_on", []),
+                id=layer["id"],
+                include_paths=layer.get("include_paths", []),
+                priority=layer.get("priority", 1),
+                depends_on=layer.get("depends_on", []),
             )
-            for l in d.get("workspace_layers", [])
+            for layer in d.get("workspace_layers", [])
         ]
         instance = cls(
             d["workspace_root"],
@@ -284,7 +254,7 @@ class IncludeResolver:
         # Rebuild partition maps from existing layer_* subdirectories so that
         # worker processes can route resolves to the correct staging dir.
         if staging_dir and os.path.isdir(staging_dir) and layers:
-            instance._layer_by_id = {l.id: l for l in layers}
+            instance._layer_by_id = {layer.id: layer for layer in layers}
             for layer in layers:
                 layer_dir = os.path.join(staging_dir, f"layer_{layer.id}")
                 if not os.path.isdir(layer_dir):
@@ -369,7 +339,6 @@ class IncludeResolver:
 
         result = self._resolve_via_layers(
             fname,
-            include_name,
             from_file,
             from_file_real,
             _partition_staging,
@@ -385,7 +354,6 @@ class IncludeResolver:
         result = self._resolve_via_flat_staging(
             fname,
             include_name,
-            from_file,
             from_file_real,
             _staging_dir,
             _file_to_layer,
@@ -419,7 +387,6 @@ class IncludeResolver:
     def _resolve_via_layers(
         self,
         fname: str,
-        include_name: str,
         from_file: str,
         from_file_real: str,
         _partition_staging: Dict[str, str],
@@ -437,7 +404,6 @@ class IncludeResolver:
 
         Args:
             fname: The include filename with .ivy extension.
-            include_name: The bare include name (without .ivy).
             from_file: Original (non-realpath) path of the including file.
             from_file_real: Realpath of the file containing the include.
             _partition_staging: Snapshot of partition_id -> staging dir.
@@ -506,7 +472,6 @@ class IncludeResolver:
         self,
         fname: str,
         include_name: str,
-        from_file: str,
         from_file_real: str,
         _staging_dir: Optional[str],
         _file_to_layer: Dict[str, str],
@@ -520,7 +485,6 @@ class IncludeResolver:
         Args:
             fname: The include filename with .ivy extension.
             include_name: The bare include name (without .ivy).
-            from_file: Original (non-realpath) path of the including file.
             from_file_real: Realpath of the file containing the include.
             _staging_dir: Snapshot of the flat staging directory path.
             _file_to_layer: Snapshot of file -> layer_id.
@@ -585,20 +549,67 @@ class IncludeResolver:
         """
         return self._resolve_via_stdlib(include_name + ".ivy")
 
+    def stdlib_modules(self) -> frozenset:
+        """Name the modules of the standard library this resolver resolves into.
+
+        The directory is listed once and again only when it is another one, so a
+        caller may ask at every edit and an empty library is said once.
+
+        Returns:
+            The module names; empty when Ivy cannot say where its library is or
+            the directory holds none.
+        """
+        std_dir = self._get_std_include_dir()
+        if std_dir is None:
+            return frozenset()
+        held = self._stdlib_modules
+        if held is None or held[0] != std_dir:
+            held = (std_dir, discover_stdlib_modules(std_dir))
+            self._stdlib_modules = held
+        return held[1]
+
+    def workspace_modules(self) -> frozenset:
+        """Name the modules of the workspace, as an include writes them.
+
+        Returns:
+            The names of the ``.ivy`` files; of the active layers' alone when
+            an active workspace is set.
+        """
+        return frozenset(
+            os.path.basename(path)[: -len(".ivy")]
+            for path in self.find_all_ivy_files(filter_active=True)
+        )
+
     def _prune_walk_dirs(self, dirpath: str, dirnames: List[str]) -> bool:
-        """Prune *dirnames* in-place and return True if *dirpath* itself should be skipped."""
-        dirnames[:] = [
-            d
-            for d in dirnames
-            if d not in _EXCLUDED_DIR_BASENAMES
-            and not any(fnmatch.fnmatch(d, pat) for pat in _EXCLUDED_DIR_PATTERNS)
-        ]
+        """Prune *dirnames* in-place; return True if *dirpath* itself is skipped."""
+        dirnames[:] = [d for d in dirnames if not resolver_skips(d)]
         if self._exclude_paths:
             rel_dir = os.path.relpath(dirpath, self._workspace_root)
             if is_excluded_path(rel_dir, self._exclude_paths):
                 dirnames.clear()
                 return True
         return False
+
+    def _excluded_below_link(self, path: str, links: Links) -> Optional[str]:
+        """Name the excluded path that holds *path* by its place below a link.
+
+        Args:
+            path: A folder or a file that was reached where the link leads, or by it.
+            links: The workspace's links, as ``linked_protocol_folders`` lists them.
+
+        Returns:
+            The entry of ``exclude_paths``; None when it holds none of them, and when
+            no protocol's link leads to a folder that holds *path*.
+        """
+        if not links or not self._exclude_paths:
+            return None
+        real = os.path.realpath(path)
+        if linked_folder_of(real, self._workspace_root, links) is None:
+            return None
+        place = place_in_workspace(real, self._workspace_root, links)
+        return next(
+            (ep for ep in self._exclude_paths if is_excluded_path(place, [ep])), None
+        )
 
     @staticmethod
     def _note_folder(
@@ -622,16 +633,86 @@ class IncludeResolver:
             return
         folders[dirpath] = mtime if mtime < walk_start else None
 
+    def _walk_ivy_files(
+        self,
+        root: str,
+        folders: Optional[Dict[str, Optional[int]]],
+        links: Optional[_FileLinks],
+        unread: Optional[List[OSError]] = None,
+    ) -> Iterator[str]:
+        """Walk *root* and yield the path of each .ivy file, below *root* as written.
+
+        A folder is pruned by its place in the workspace, whichever link *root*
+        names the workspace by. One that a protocol's link leads to is pruned by its
+        place below that link as well.
+
+        Args:
+            root: The folder to walk.
+            folders: When given, each folder the walk lists is put on it with
+                its modification time (see :meth:`_note_folder`).
+            links: When given, each file is put on it.
+            unread: When given, the error of each folder that may hold a file the
+                walk cannot reach is put on it: one that cannot be listed, and one
+                with .ivy files that cannot be entered. One that the walk would
+                prune, or that is gone, is not.
+        """
+        walk_start = time.time_ns()
+        start = path_in_workspace(root, self._workspace_root)
+        protocols = linked_protocol_folders(self._workspace_root)
+
+        def _place(folder: str) -> str:
+            return os.path.normpath(os.path.join(start, os.path.relpath(folder, root)))
+
+        def _not_listed(exc: OSError) -> None:
+            if (
+                unread is not None
+                and not isinstance(exc, FileNotFoundError)
+                and not is_excluded_path(_place(exc.filename), self._exclude_paths)
+                and self._excluded_below_link(exc.filename, protocols) is None
+            ):
+                unread.append(exc)
+
+        for dirpath, dirnames, filenames in os.walk(root, onerror=_not_listed):
+            place = _place(dirpath)
+            if self._prune_walk_dirs(
+                os.path.join(self._workspace_root, place), dirnames
+            ):
+                continue
+            if self._excluded_below_link(dirpath, protocols) is not None:
+                dirnames.clear()
+                continue
+            if folders is not None:
+                self._note_folder(folders, dirpath, walk_start)
+            if (
+                unread is not None
+                and any(fn.endswith(".ivy") for fn in filenames)
+                and not os.access(dirpath, os.X_OK)
+            ):
+                refused = errno.EACCES
+                unread.append(PermissionError(refused, os.strerror(refused), dirpath))
+            for fn in filenames:
+                if fn.endswith(".ivy"):
+                    walked = os.path.join(dirpath, fn)
+                    if links is not None:
+                        links.note(
+                            walked,
+                            os.path.normpath(os.path.join(place, fn)),
+                            os.path.realpath(walked),
+                        )
+                    yield walked
+
     def _find_source_files(
         self,
         search_root: Optional[str] = None,
         folders: Optional[Dict[str, Optional[int]]] = None,
+        links: Optional[_FileLinks] = None,
+        unread: Optional[List[OSError]] = None,
     ) -> List[str]:
         """Walk the directory tree and return all .ivy file paths, sorted.
 
         When ``include_paths`` is set and no explicit *search_root* is given,
         only the specified subdirectories are walked.  Exclusions from
-        ``exclude_paths`` and :data:`_EXCLUDED_DIR_BASENAMES` still apply
+        ``exclude_paths`` and :func:`resolver_skips` still apply
         within each included path.
 
         Args:
@@ -640,9 +721,13 @@ class IncludeResolver:
             folders: When given, each folder the flat walk lists is put on it
                 with its modification time (see :meth:`_note_folder`). A
                 layered walk records its folders itself.
+            links: When given, each file the flat walk meets is put on it.
+            unread: When given, the error of each folder that the flat walk could
+                not read is put on it (see :meth:`_walk_ivy_files`).
 
         Returns:
-            Sorted list of absolute paths to .ivy files.
+            Sorted list of absolute paths to .ivy files: their real paths, or
+            below *search_root* as it is written when one is given.
         """
         # Layer-aware discovery when v3 workspace layers are configured.
         if self._workspace_layers and search_root is None:
@@ -663,19 +748,11 @@ class IncludeResolver:
             roots = [self._workspace_root]
 
         result: List[str] = []
-        walk_start = time.time_ns()
         for root in roots:
             if not os.path.isdir(root):
                 logger.warning("Include path does not exist: %s", root)
                 continue
-            for dirpath, dirnames, filenames in os.walk(root):
-                if self._prune_walk_dirs(dirpath, dirnames):
-                    continue
-                if folders is not None:
-                    self._note_folder(folders, dirpath, walk_start)
-                for fn in filenames:
-                    if fn.endswith(".ivy"):
-                        result.append(os.path.join(dirpath, fn))
+            result.extend(self._walk_ivy_files(root, folders, links, unread))
         if not result and self._include_paths:
             logger.error(
                 "No .ivy files found: all include paths non-existent. "
@@ -683,10 +760,15 @@ class IncludeResolver:
                 [os.path.join(self._workspace_root, ip) for ip in self._include_paths],
                 self._workspace_root,
             )
-        return sorted(result)
+        if search_root:
+            return sorted(result)
+        return sorted(set(map(os.path.realpath, result)))
 
     def find_all_ivy_files(
-        self, root: Optional[str] = None, filter_active: bool = False
+        self,
+        root: Optional[str] = None,
+        filter_active: bool = False,
+        unread: Optional[List[OSError]] = None,
     ) -> List[str]:
         """Return all .ivy file paths in the workspace, sorted.
 
@@ -699,6 +781,9 @@ class IncludeResolver:
             filter_active: When True, return only files belonging to
                 currently active layers. Snapshot ``_active_layers``
                 at call time to avoid TOCTOU races.
+            unread: When given with a *root*, the error of each folder of it that
+                may hold a file and could not be read is put on it. A folder that
+                every search leaves out is not.
 
         Returns:
             Sorted list of absolute paths to .ivy files.
@@ -714,7 +799,7 @@ class IncludeResolver:
             return sorted(self._file_to_layer.keys())
         if self._staging_dir and root is None:
             return sorted(self._staged_files.values())
-        return self._find_source_files(root)
+        return self._find_source_files(root, unread=unread)
 
     def create_staging_directory(self) -> str:
         """Create a flat temp directory with one symlink per .ivy file.
@@ -730,8 +815,11 @@ class IncludeResolver:
 
         self._staging_strategy = FlatStagingStrategy()
         folders: Dict[str, Optional[int]] = {}
-        source_files = self._find_source_files(folders=folders)
+        links = _FileLinks()
+        source_files = self._find_source_files(folders=folders, links=links)
         self._folder_mtimes = {**self._folder_mtimes, **folders}
+        if not self._workspace_layers:
+            self._file_links = links
         result = self._staging_strategy.prepare(source_files, self._workspace_root)
         self._staging_dir = result.staging_dir
         self._staged_files = dict(result.staged_files)
@@ -773,7 +861,8 @@ class IncludeResolver:
             for skip_path in skipped:
                 if self._file_to_layer:
                     logger.debug(
-                        "Staging collision (layer-handled): %s (keeping %s, skipping %s)",
+                        "Staging collision (layer-handled): %s (keeping "
+                        "%s, skipping %s)",
                         basename,
                         (
                             os.path.relpath(winner, self._workspace_root)
@@ -802,6 +891,16 @@ class IncludeResolver:
             len(result.collision_map),
         )
         assert self._staging_dir is not None
+
+        # A file that is a link is included by the link's name too. A file's own
+        # name takes priority.
+        for name, target in self._file_links.names().items():
+            link_path = os.path.join(self._staging_dir, name)
+            if not os.path.lexists(link_path):
+                try:
+                    os.symlink(target, link_path)
+                except OSError as exc:
+                    logger.warning("Failed to link %s to %s: %s", name, target, exc)
 
         # Symlink stdlib files so ivy_check finds them in the staging CWD.
         # Project files take priority (skip if symlink already exists).
@@ -1026,7 +1125,7 @@ class IncludeResolver:
     def _find_source_files_by_layer(
         self, layers: Optional[List] = None
     ) -> Dict[str, List[str]]:
-        """Walk each layer's include paths independently and return files grouped by layer.
+        """Walk each layer's include paths on their own; return the files by layer.
 
         Args:
             layers: Optional list of layers to scan.  When *None*, uses
@@ -1037,13 +1136,18 @@ class IncludeResolver:
         """
         _layers = layers if layers is not None else self._workspace_layers
         folders: Dict[str, Optional[int]] = {}
-        layer_files, file_to_layer = self._walk_layers(_layers, folders)
+        links = _FileLinks()
+        layer_files, file_to_layer = self._walk_layers(_layers, folders, links)
+        self._file_links = links
         self._file_to_layer.update(file_to_layer)
         self._folder_mtimes = {**self._folder_mtimes, **folders}
         return layer_files
 
     def _walk_layers(
-        self, layers: List, folders: Optional[Dict[str, Optional[int]]] = None
+        self,
+        layers: List,
+        folders: Optional[Dict[str, Optional[int]]] = None,
+        links: Optional[_FileLinks] = None,
     ) -> Tuple[Dict[str, List[str]], Dict[str, str]]:
         """Walk each layer's include paths as they read on disk now.
 
@@ -1051,6 +1155,7 @@ class IncludeResolver:
             layers: The layers to scan.
             folders: When given, each folder the walk lists is put on it with
                 its modification time (see :meth:`_note_folder`).
+            links: When given, each file the walk meets is put on it.
 
         Returns:
             ``(layer_files, file_to_layer)``: layer_id -> its sorted absolute
@@ -1059,7 +1164,6 @@ class IncludeResolver:
         """
         layer_files: Dict[str, List[str]] = {}
         file_to_layer: Dict[str, str] = {}
-        walk_start = time.time_ns()
         for layer in layers:
             roots = [
                 os.path.join(self._workspace_root, ip) for ip in layer.include_paths
@@ -1073,16 +1177,10 @@ class IncludeResolver:
                         root,
                     )
                     continue
-                for dirpath, dirnames, filenames in os.walk(root):
-                    if self._prune_walk_dirs(dirpath, dirnames):
-                        continue
-                    if folders is not None:
-                        self._note_folder(folders, dirpath, walk_start)
-                    for fn in filenames:
-                        if fn.endswith(".ivy"):
-                            filepath = os.path.realpath(os.path.join(dirpath, fn))
-                            files.append(filepath)
-                            file_to_layer[filepath] = layer.id
+                for walked in self._walk_ivy_files(root, folders, links):
+                    filepath = os.path.realpath(walked)
+                    files.append(filepath)
+                    file_to_layer[filepath] = layer.id
             layer_files[layer.id] = sorted(files)
         return layer_files, file_to_layer
 
@@ -1092,11 +1190,11 @@ class IncludeResolver:
         Returns:
             True if no cycles detected, False otherwise.
         """
-        layer_ids = {l.id for l in self._workspace_layers}
+        layer_ids = {layer.id for layer in self._workspace_layers}
         # WHITE=0, GRAY=1, BLACK=2
         color: Dict[str, int] = {lid: 0 for lid in layer_ids}
         dep_map: Dict[str, List[str]] = {
-            l.id: l.depends_on for l in self._workspace_layers
+            layer.id: layer.depends_on for layer in self._workspace_layers
         }
 
         def _dfs(node: str, path: List[str]) -> bool:
@@ -1157,7 +1255,7 @@ class IncludeResolver:
             return
 
         # Validate dependency graph before proceeding
-        has_deps = any(l.depends_on for l in _layers)
+        has_deps = any(layer.depends_on for layer in _layers)
         deps_valid = True
         if has_deps:
             deps_valid = self._validate_layer_deps()
@@ -1168,13 +1266,14 @@ class IncludeResolver:
                 )
 
         layer_files = self._find_source_files_by_layer(layers=_layers)
-        self._layer_by_id = {l.id: l for l in _layers}
+        self._layer_by_id = {layer.id: layer for layer in _layers}
         self._partition_staging.update(
             self._relink_layers(
                 _layers,
                 layer_files,
                 has_deps and deps_valid,
                 self._get_std_include_dir(),
+                self._file_links,
             )
         )
 
@@ -1206,22 +1305,24 @@ class IncludeResolver:
         layer_files: Dict[str, List[str]],
         inject: bool,
         std_dir: Optional[str],
+        links: _FileLinks,
     ) -> Dict[str, str]:
         """Link each layer's staging directory, ``<root>/layer_<id>``, in place.
 
         A layer's directory holds its own files (the first sorted path wins a
-        basename); then, when *inject* is set, the files of its ``depends_on``
-        closure, walked breadth-first in declared order, under the basenames
-        still free; then the standard library under the names left. A directory
-        that already exists is re-linked one name at a time (see
-        ``relink_in_place``), so a compile reading it never finds a kept name
-        missing.
+        basename), each also by the name of a link to it in the layer's folders;
+        then, when *inject* is set, the files of its ``depends_on`` closure, walked
+        breadth-first in declared order, under the basenames still free; then the
+        standard library under the names left. A directory that already exists is
+        re-linked one name at a time (see ``relink_in_place``), so a compile reading
+        it never finds a kept name missing.
 
         Args:
             layers: The layers to stage.
             layer_files: layer_id -> its files, as walked.
             inject: Whether to inject the ``depends_on`` closures.
             std_dir: The standard-library directory, or None.
+            links: The files that are links, as the same walk met them.
 
         Returns:
             layer_id -> its staging directory.
@@ -1230,6 +1331,18 @@ class IncludeResolver:
 
         assert self._staging_dir is not None
         layer_by_id = {layer.id: layer for layer in layers}
+        named_files = {
+            layer_id: [
+                *((os.path.basename(path), path) for path in files),
+                *links.names(
+                    path_in_workspace(
+                        os.path.join(self._workspace_root, folder), self._workspace_root
+                    )
+                    for folder in layer_by_id[layer_id].include_paths
+                ).items(),
+            ]
+            for layer_id, files in layer_files.items()
+        }
         stdlib_links = self._stdlib_links(std_dir)
         stdlib_staged = 0
         directories: Dict[str, str] = {}
@@ -1239,8 +1352,8 @@ class IncludeResolver:
             directories[layer.id] = layer_dir
 
             own: Dict[str, str] = {}
-            for filepath in layer_files.get(layer.id, []):
-                own.setdefault(os.path.basename(filepath), filepath)
+            for basename, filepath in named_files.get(layer.id, []):
+                own.setdefault(basename, filepath)
             wanted = dict(own)
 
             # Own files take precedence, then the earlier dependency.
@@ -1258,8 +1371,7 @@ class IncludeResolver:
                     visited.add(dep_id)
                     visit_order.append(dep_id)
                     pending.extend(layer_by_id[dep_id].depends_on)
-                    for filepath in layer_files.get(dep_id, []):
-                        basename = os.path.basename(filepath)
+                    for basename, filepath in named_files.get(dep_id, []):
                         if basename not in wanted:
                             wanted[basename] = filepath
                             injected[basename] = filepath
@@ -1317,21 +1429,22 @@ class IncludeResolver:
         """
         with self._refresh_lock:
             folders: Dict[str, Optional[int]] = {}
+            links = _FileLinks()
             before = set(self.find_all_ivy_files())
             std_dir = self._get_std_include_dir()
             if self._workspace_layers:
                 layer_files, file_to_layer = self._walk_layers(
-                    self._workspace_layers, folders
+                    self._workspace_layers, folders, links
                 )
                 source_files = sorted(file_to_layer)
             else:
                 layer_files, file_to_layer = {}, {}
-                source_files = self._find_source_files(folders=folders)
+                source_files = self._find_source_files(folders=folders, links=links)
 
             staged = None
             if self._staging_strategy is not None and self._staging_dir:
                 staged = self._staging_strategy.relink(
-                    source_files, self._stdlib_links(std_dir)
+                    source_files, {**self._stdlib_links(std_dir), **links.names()}
                 )
             directories: Dict[str, str] = {}
             if self._workspace_layers and self._staging_dir and self._partition_staging:
@@ -1339,11 +1452,12 @@ class IncludeResolver:
                 if any(layer.depends_on for layer in self._workspace_layers):
                     deps_valid = self._validate_layer_deps()
                 directories = self._relink_layers(
-                    self._workspace_layers, layer_files, deps_valid, std_dir
+                    self._workspace_layers, layer_files, deps_valid, std_dir, links
                 )
 
             with self._staging_lock:
                 self._folder_mtimes = folders
+                self._file_links = links
                 if staged is not None:
                     self._staged_files = dict(staged.staged_files)
                     self._collision_map = dict(staged.collision_map)
@@ -1405,6 +1519,63 @@ class IncludeResolver:
                 return None
             return self.refresh_from_disk()
 
+    # The maps below are the resolver's own, not copies, as they are read once per
+    # row of an answer. A refresh puts new ones in their place and changes none, so a
+    # caller that needs two maps of one moment reads them under ``staging_lock``.
+
+    @property
+    def file_to_layer(self) -> Mapping[str, str]:
+        """Each file's workspace layer, by the file's real path; not to be changed."""
+        return self._file_to_layer
+
+    @property
+    def places_of_links(self) -> Mapping[str, str]:
+        """The place of each file that the last walk met as a link only.
+
+        By the file's real path: the link's path from the workspace root.
+        """
+        return self._file_links.places()
+
+    @property
+    def layer_by_id(self) -> Mapping[str, Any]:
+        """Each workspace layer by its id; not to be changed."""
+        return self._layer_by_id
+
+    @property
+    def partition_staging(self) -> Mapping[str, str]:
+        """Each partition's staging directory by its id; not to be changed."""
+        return self._partition_staging
+
+    @property
+    def staged_files(self) -> Mapping[str, str]:
+        """Each staged file's source by its base name; not to be changed."""
+        return self._staged_files
+
+    @property
+    def last_walk(self) -> Mapping[str, Optional[int]]:
+        """The folders that the last walk of the files read, each with its time then.
+
+        Every walk after a folder has moved puts a new object here, with a staging
+        folder or without one, so the same object at two moments says that no look
+        found a change in between. Not to be changed.
+        """
+        return self._folder_mtimes
+
+    @property
+    def active_layers(self) -> AbstractSet[str]:
+        """The ids of the layers that answers are kept to; empty for every layer."""
+        return self._active_layers
+
+    @property
+    def staging_dir(self) -> Optional[str]:
+        """The staging directory, or None while there is none."""
+        return self._staging_dir
+
+    @property
+    def staging_lock(self) -> threading.Lock:
+        """The lock under which a refresh puts new staging maps in place."""
+        return self._staging_lock
+
     @property
     def has_layers(self) -> bool:
         """Whether the workspace's files are walked layer by layer."""
@@ -1416,7 +1587,8 @@ class IncludeResolver:
         A path beneath one of the walk's roots (each layer's include paths, or
         the workspace's include paths or its root) is left out when a folder
         between that root and the path is pruned, by name or as one of
-        ``exclude_paths``, as :meth:`_prune_walk_dirs` decides.
+        ``exclude_paths``, as :meth:`_prune_walk_dirs` decides, or by its place
+        below a protocol's link.
 
         Args:
             path: An absolute path.
@@ -1431,7 +1603,14 @@ class IncludeResolver:
             ]
         else:
             rels = self._include_paths or [""]
-        return excluded_folder(path, self._workspace_root, rels, self._exclude_paths)
+        pruned = excluded_folder(path, self._workspace_root, rels, self._exclude_paths)
+        if pruned is not None:
+            return pruned
+        roots = [os.path.realpath(os.path.join(self._workspace_root, r)) for r in rels]
+        if not is_excluded_path(os.path.realpath(path), roots):
+            return None
+        links = linked_protocol_folders(self._workspace_root)
+        return self._excluded_below_link(path, links)
 
     def set_active_workspace(self, active_layers: set) -> None:
         """Set which workspace layers are visible to :meth:`resolve`.

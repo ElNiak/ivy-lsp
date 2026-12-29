@@ -18,17 +18,25 @@ import contextvars
 import functools
 import logging
 import os
+from pathlib import Path
 from typing import Any, Dict
 
 from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel
-from ivy_lsp.infra.utils import uri_to_path
+from ivy_lsp.infra.observability import get_logger
+from ivy_lsp.infra.utils import path_as_written, uri_to_path
+from ivy_lsp.lsp.bulk_orchestrator import run_on_shared_threads
+from ivy_lsp.lsp.client_address import client_path
 from ivy_lsp.lsp.commands_helpers import (
     _extract_param,
+    _follow_workspace_folders,
     _refresh_open_diagnostics_async,
     _ServerProxy,
 )
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
+
+# The recompiles under way: asyncio itself keeps only a weak reference to a task.
+_recompiles: set[asyncio.Task] = set()
 
 
 # ------------------------------------------------------------------
@@ -222,23 +230,27 @@ async def _handle_show_property_details(
 async def _handle_navigate_to_include(
     server: Any, params: Any = None
 ) -> Dict[str, Any]:
-    """Handle clicks on include directive code lenses."""
+    """Handle clicks on include directive code lenses.
+
+    The answer names the included file by the address the client has for it.
+    """
     include_name = _extract_param(params, "includeName")
 
     # Extract from_file for include resolution context.
     # Params may arrive flat  [includeName, fromUri]
     #                or nested [[includeName, fromUri]]
-    from_file = None
+    from_uri = None
     if isinstance(params, list) and params:
         inner = params[0] if isinstance(params[0], list) else params
         if len(inner) > 1:
             raw = inner[1]
             if isinstance(raw, str):
-                from_file = uri_to_path(raw) if raw.startswith("file://") else raw
+                from_uri = raw
     elif isinstance(params, dict):
-        uri = params.get("uri") or params.get("fromFile")
-        if uri:
-            from_file = uri_to_path(uri) if uri.startswith("file://") else uri
+        from_uri = params.get("uri") or params.get("fromFile")
+    from_file = document = from_uri or None
+    if from_uri and from_uri.startswith("file://"):
+        from_file, document = uri_to_path(from_uri), path_as_written(from_uri)
 
     if not include_name:
         return {"error": "No include name provided"}
@@ -252,7 +264,7 @@ async def _handle_navigate_to_include(
         return {"error": "No resolver available"}
 
     if not from_file:
-        workspace_root = getattr(indexer, "_workspace_root", "")
+        workspace_root = getattr(indexer, "workspace_root", "")
         from_file = workspace_root
 
     resolved = resolver.resolve(include_name, from_file)
@@ -260,7 +272,7 @@ async def _handle_navigate_to_include(
         return {"error": f"Cannot resolve include {include_name!r}"}
 
     # Validate resolved path is within workspace root
-    workspace_root = getattr(indexer, "_workspace_root", None)
+    workspace_root = getattr(indexer, "workspace_root", None)
     if workspace_root:
         real_resolved = os.path.realpath(resolved)
         real_root = os.path.realpath(workspace_root)
@@ -275,7 +287,8 @@ async def _handle_navigate_to_include(
             )
             return {"error": "Resolved path escapes workspace boundary"}
 
-    return {"resolved": resolved, "uri": "file://" + resolved}
+    address = client_path(server, resolved, document)
+    return {"resolved": address, "uri": Path(address).as_uri()}
 
 
 async def _handle_show_rfc_details(server: Any, params: Any = None) -> Dict[str, Any]:
@@ -310,11 +323,15 @@ async def _handle_recompile_all(server: Any, params: Any = None) -> Dict[str, An
     """Re-trigger bulk compilation for every test entry point.
 
     A bulk compile takes the test entry points only: a verification
-    harness has a test scope but is not compiled.  Validates that the
+    harness has a test scope but is not compiled.  The workspace's folders are
+    looked at first, so that no test is taken that is gone.  Validates that the
     pipeline, compiler manager, scoped requirement model, and entry
     points are available, and that no bulk compilation is already
     running.  Runs ``AnalysisPipeline.run_bulk_tier3()`` on an executor
-    thread and returns immediately with the test file count.
+    thread and returns immediately with the test file count.  When the
+    server's loop ends first, the compile is told to stop, and the server
+    waits for the step it is in.  When the loop's executor already refuses
+    work, the reply still says success and a warning says that nothing ran.
     """
     pipeline = getattr(server, "analysis_pipeline", None)
     if pipeline is None:
@@ -322,6 +339,9 @@ async def _handle_recompile_all(server: Any, params: Any = None) -> Dict[str, An
 
     if getattr(pipeline, "_compiler_manager", None) is None:
         return {"success": False, "error": "CompilerManager not available"}
+
+    # Before the tests are listed: one that went is none.
+    await _follow_workspace_folders(server)
 
     ps = pipeline.get_pipeline_state()
     if ps.get("bulkCompileRunning", False):
@@ -344,7 +364,7 @@ async def _handle_recompile_all(server: Any, params: Any = None) -> Dict[str, An
     def _run():
         progress_cb = None
         try:
-            progress_cb = server._make_progress_callback(
+            progress_cb = server.make_progress_callback(
                 "Ivy Recompilation",
                 "Recompiling {total} test files...",
                 "Recompiled {total} test files",
@@ -356,14 +376,24 @@ async def _handle_recompile_all(server: Any, params: Any = None) -> Dict[str, An
                 "user will not see progress updates",
                 exc_info=True,
             )
-        pipeline.run_bulk_tier3(
-            test_files,
-            progress_callback=progress_cb,
-            cancel_event=cancel_event,
-        )
+        try:
+            pipeline.run_bulk_tier3(
+                test_files,
+                progress_callback=progress_cb,
+                cancel_event=cancel_event,
+            )
+        except Exception:
+            # Logged here: the reply is long sent, and after a stop the task
+            # below no longer hears of it.
+            logger.exception("Recompilation failed")
 
-    loop = asyncio.get_running_loop()
-    loop.run_in_executor(None, _run)
+    task = asyncio.create_task(
+        run_on_shared_threads(
+            server, _run, "ivy/recompileAll", refusal_level=logging.WARNING
+        )
+    )
+    _recompiles.add(task)
+    task.add_done_callback(_recompiles.discard)
 
     return {
         "success": True,

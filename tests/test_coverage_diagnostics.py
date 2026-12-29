@@ -1,22 +1,17 @@
 """Tests for coverage hint diagnostics and pattern code actions."""
 
-import sys
-from pathlib import Path
-
 import pytest  # noqa: F401
 
-IVY_ROOT = Path(__file__).resolve().parent.parent
-if str(IVY_ROOT) not in sys.path:
-    sys.path.insert(0, str(IVY_ROOT))
-
-from ivy_lsp.core.analysis.requirement_graph import (  # noqa: E402
+from ivy_lsp.core.analysis.orphan_basis import orphan_basis
+from ivy_lsp.core.analysis.requirement_graph import (
     ActionNode,
     EdgeType,
     RequirementGraph,
     RequirementNode,
     StateVarNode,
 )
-from ivy_lsp.core.coverage_hints import compute_coverage_hints  # noqa: E402
+from ivy_lsp.core.coverage_hints import compute_coverage_hints
+from tests.helpers.declaring_model import declaring_model
 
 
 def _build_hint_graph():
@@ -27,7 +22,7 @@ def _build_hint_graph():
         kind="ensure",
         formula_text="pkt_count(C) = old + 1",
         line=12,
-        col=0,
+        start_col=0,
         file="/test/quic.ivy",
         monitor_action="send_pkt",
         mixin_kind="after",
@@ -66,7 +61,7 @@ def _build_hint_graph():
             protocol="",
         )
     )
-    graph.add_edge(r1.id, EdgeType.WRITES, "/pkt_count")
+    graph.add_edge("/send_pkt", EdgeType.WRITES, "/pkt_count")
     return graph
 
 
@@ -144,7 +139,7 @@ def test_dead_guard_detected():
         kind="require",
         formula_text="false",
         line=10,
-        col=0,
+        start_col=0,
         file="/test/frame.ivy",
         monitor_action="frame.handle",
         mixin_kind="before",
@@ -177,7 +172,7 @@ def test_normal_require_not_flagged_as_dead():
         kind="require",
         formula_text="pkt.seq_num > 0",
         line=5,
-        col=0,
+        start_col=0,
         file="/test/quic.ivy",
         monitor_action="send_pkt",
         mixin_kind="before",
@@ -205,7 +200,7 @@ def test_unused_state_var_detected():
         kind="require",
         formula_text="pkt_count(C) > 0",
         line=30,
-        col=0,
+        start_col=0,
         file="/test/quic.ivy",
         monitor_action="send_pkt",
         mixin_kind="before",
@@ -311,7 +306,7 @@ def test_orphaned_hook_detected():
         kind="require",
         formula_text="pkt.type = initial",
         line=15,
-        col=0,
+        start_col=0,
         file="/test/shim.ivy",
         monitor_action="send_ack_elicting_packet",  # typo
         mixin_kind="before",
@@ -328,10 +323,13 @@ def test_orphaned_hook_detected():
             protocol="",
         )
     )
-    # populate_actions_from_symbols backfills the typo'd action
+    # populate_actions_from_symbols backfills the typo'd action; the graph's
+    # node for it declares nothing.
     graph.populate_actions_from_symbols([])
 
-    hints = compute_coverage_hints(graph, "/test/shim.ivy")
+    hints = compute_coverage_hints(
+        graph, "/test/shim.ivy", basis=orphan_basis(declaring_model_of(graph))
+    )
     orphaned = [h for h in hints if h.code == "ivy.monitor.orphanedHook"]
     assert len(orphaned) == 1
     assert "send_ack_elicting_packet" in orphaned[0].message
@@ -345,7 +343,7 @@ def test_valid_monitor_not_flagged():
         kind="require",
         formula_text="pkt.seq > 0",
         line=20,
-        col=0,
+        start_col=0,
         file="/test/quic.ivy",
         monitor_action="send_pkt",
         mixin_kind="before",
@@ -364,7 +362,9 @@ def test_valid_monitor_not_flagged():
     )
     graph.populate_actions_from_symbols([])
 
-    hints = compute_coverage_hints(graph, "/test/quic.ivy")
+    hints = compute_coverage_hints(
+        graph, "/test/quic.ivy", basis=orphan_basis(declaring_model_of(graph))
+    )
     orphaned = [h for h in hints if h.code == "ivy.monitor.orphanedHook"]
     assert len(orphaned) == 0
 
@@ -418,3 +418,19 @@ class TestNoMonitorHasOneProducer:
             d for d in self._run() if getattr(d, "code", None) == "ivy.action.noMonitor"
         ]
         assert "constraining it" in no_monitor[0].message
+
+
+def declaring_model_of(graph):
+    """A model declaring the graph's actions, the backfilled one left out.
+
+    ``populate_actions_from_symbols`` makes a node at the monitor's own place for
+    a target no symbol declares; the model declares only the others.
+    """
+    real = type(graph)()
+    for node in graph.actions.values():
+        if not any(
+            req.file == node.file and req.line == node.line
+            for req in graph.requirements.values()
+        ):
+            real.add_action(node)
+    return declaring_model(real)

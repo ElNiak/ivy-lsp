@@ -14,6 +14,7 @@ from ivy_lsp.infra.utils import uri_to_path
 from ivy_lsp.infra.utils.name_utils import get_last_component
 from ivy_lsp.infra.utils.position_utils import make_range, word_at_position
 from ivy_lsp.infra.utils.scope_ranking import get_layer_scope
+from ivy_lsp.lsp.client_address import at_client_addresses
 
 if TYPE_CHECKING:
     from ivy_lsp.lsp.navigation.library_lookup import LibraryLookup
@@ -26,7 +27,7 @@ def _filter_files_by_layer_scope(
     filtered = []
     for fpath in all_files:
         norm = os.path.normpath(os.path.realpath(fpath))
-        file_layer = resolver._file_to_layer.get(norm)
+        file_layer = resolver.file_to_layer.get(norm)
         if file_layer is None or file_layer in layer_scope:
             filtered.append(fpath)
     return filtered
@@ -143,7 +144,7 @@ def register(server) -> None:
     ) -> Optional[List[lsp.Location]]:
         """Handle textDocument/references requests."""
         uri = params.text_document.uri
-        server._last_active_uri = uri
+        server.last_active_uri = uri
         doc = server.workspace.get_text_document(uri)
         if server.indexer is None:
             return None
@@ -154,13 +155,17 @@ def register(server) -> None:
         loop = asyncio.get_running_loop()
         result = await loop.run_in_executor(
             None,
-            lambda: find_references(
-                server.indexer,
-                filepath,
-                params.position,
-                lines,
-                include_decl,
-                library=library,
+            lambda: at_client_addresses(
+                server,
+                find_references(
+                    server.indexer,
+                    filepath,
+                    params.position,
+                    lines,
+                    include_decl,
+                    library=library,
+                ),
+                uri,
             ),
         )
 

@@ -1,0 +1,6 @@
+#!/bin/sh
+# git hook. Refuses a commit on the guarded branch early, with the command to run, when
+# its content has not passed the full tests. It runs no check and starts no test.
+branch=$(git config commitguard.branch) || exit 0
+[ "$(git symbolic-ref -q HEAD)" = "refs/heads/$branch" ] || exit 0
+exec python3 -I "$(dirname "$0")/commit_guard.py" pre-commit

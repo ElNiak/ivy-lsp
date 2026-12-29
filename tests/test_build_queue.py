@@ -16,44 +16,29 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 import re
 import threading
 import time
 from unittest.mock import AsyncMock
 
 import pytest
-from _silent_handlers import find_silent_broad_handlers
 
 from ivy_lsp.core.parsing import parser_session
 from ivy_lsp.mcp import outcome as oc
-from tests.test_lazy_builder_deadline import _STARTED as _DEADLINE_STARTED
-from tests.test_lazy_builder_deadline import (
-    GatedBuild,
-    _capture_info,
-    _join_builder_threads,
+from tests.helpers.build_lock import (
+    assert_fixture_asks_for_the_lock,
+    build_lock_is_free,
 )
-from tests.test_lazy_builder_deadline import (
-    _track_started_threads as _track_deadline_threads,
+from tests.helpers.lazy_builds import GatedBuild, capture_server_log
+from tests.helpers.prewarm_runs import assert_invariants, run_prewarm
+from tests.helpers.started_threads import (
+    STARTED,
+    join_builder_threads,
+    track_started_threads,
+    wait_for,
 )
-from tests.test_lazy_builder_deadline import _wait_for, make_state
-from tests.test_mcp_prewarm_sentinels import _assert_invariants, _run_prewarm
-from tests.test_mcp_prewarm_sentinels import (
-    _track_started_threads as _track_prewarm_threads,
-)
-from tests.test_mcp_prewarm_sentinels import make_state as make_prewarm_state
 
 pytestmark = pytest.mark.unit
-
-# Imported fixtures register under the names they are bound to here; listed so linters
-# keep them.
-_FIXTURES = (
-    _capture_info,
-    _track_deadline_threads,
-    _track_prewarm_threads,
-    make_state,
-    make_prewarm_state,
-)
 
 _BUDGET = 0.2
 _SERVER_LOGGER = "ivy_lsp.mcp.server"
@@ -64,6 +49,22 @@ _ACQUIRED_RE = (
     r"(?:its (?P<budget>[\d.]+) s reporting deadline starts now|"
     r"it has no reporting deadline)"
 )
+
+
+@pytest.fixture(autouse=True)
+def _track_started_threads(monkeypatch):
+    yield from track_started_threads(monkeypatch)
+
+
+@pytest.fixture
+def make_state(make_budgeted_state):
+    """The state factory of ``tests/helpers/lazy_builds.py``."""
+    return make_budgeted_state
+
+
+@pytest.fixture(autouse=True)
+def _capture_info(caplog):
+    capture_server_log(caplog)
 
 
 # Release events of every build a test holds; set at teardown so a failing test cannot
@@ -83,14 +84,17 @@ def _gated(result) -> GatedBuild:
 
 
 @pytest.fixture(autouse=True)
-def _build_lock_is_free(_track_deadline_threads, _track_prewarm_threads):
+def _build_lock_is_free(_track_started_threads):
     """Start with the process-wide build lock free, and leave it free.
 
-    Depends on both thread trackers so it is torn down first, while they still list the
+    Depends on the thread tracker so it is torn down first, while it still lists the
     builder threads its join must wait for.
     """
     try:
-        _wait_for(lambda: not parser_session._ivy_build_lock.locked(), timeout=10.0)
+        wait_for(lambda: parser_session.build_lock_holder() is None, timeout=10.0)
+        # A lock leaked with its holder's name cleared reads as free above. This also
+        # fails when releasing the lock does not free it.
+        assert build_lock_is_free()
     except AssertionError:
         pytest.fail(
             "the build lock was still held when this test started "
@@ -102,15 +106,20 @@ def _build_lock_is_free(_track_deadline_threads, _track_prewarm_threads):
     for event in _HELD:
         event.set()
     _HELD.clear()
-    _join_builder_threads()
+    join_builder_threads()
+    holder = parser_session.build_lock_holder()
     assert (
-        not parser_session._ivy_build_lock.locked()
-    ), f"this test left the build lock held by {parser_session.build_lock_holder()}"
+        holder is None and build_lock_is_free()
+    ), f"this test left the build lock held by {holder}"
+
+
+def test_the_fixture_fails_a_test_that_meets_or_leaves_a_held_lock(request):
+    assert_fixture_asks_for_the_lock(request, _build_lock_is_free, None)
 
 
 def _own_records(caplog) -> list[logging.LogRecord]:
     """Records from this test's threads only: the current one and those it started."""
-    own = {t.ident for t in _DEADLINE_STARTED} | {threading.get_ident()}
+    own = {t.ident for t in STARTED} | {threading.get_ident()}
     return [r for r in caplog.records if r.thread in own]
 
 
@@ -165,7 +174,7 @@ def _queue_second(budget: float = _BUDGET):
         build_b, holder="requirement_graph", subject="BuildB", budget=budget
     )
     assert asyncio.run(builder_b.get_or_wait(0.0)) is None
-    _wait_for(lambda: builder_b.get_status().get("state") == "queued")
+    wait_for(lambda: builder_b.get_status().get("state") == "queued")
     return build_b, builder_b
 
 
@@ -200,7 +209,7 @@ def test_a_second_build_queues_behind_the_first_and_its_clock_starts_at_acquisit
     assert builder_b.get_status() == {"state": "building"}
 
     # Provoked now: B's DEADLINE comes a full budget after its acquisition line.
-    _wait_for(lambda: bool(_starting_with(caplog, "[BuildB-DEADLINE]")))
+    wait_for(lambda: bool(_starting_with(caplog, "[BuildB-DEADLINE]")))
     ((acquired, _match),) = _acquisitions(caplog, "BuildB")
     (deadline,) = _starting_with(caplog, "[BuildB-DEADLINE]")
     assert deadline.created - acquired.created >= _BUDGET - 0.02
@@ -208,7 +217,7 @@ def test_a_second_build_queues_behind_the_first_and_its_clock_starts_at_acquisit
     assert records.index(acquired) < records.index(deadline)
 
     build_b.release.set()
-    _join_builder_threads()
+    join_builder_threads()
     assert builder_b.value == "B"
     (late,) = _starting_with(caplog, "[BuildB-LATE]")
     landed_at = int(re.search(r"landed at (\d+) s", late.getMessage())[1])
@@ -231,7 +240,7 @@ def test_get_while_queued_waits_through_the_queue_and_returns_the_landed_value()
         name="queued-caller",
     )
     caller.start()
-    _wait_for(lambda: builder_b.get_status().get("state") == "queued")
+    wait_for(lambda: builder_b.get_status().get("state") == "queued")
     time.sleep(0.3)
     assert caller.is_alive(), "get() returned while its build was still queued"
 
@@ -256,7 +265,7 @@ def test_a_queued_status_with_nobody_holding_the_lock_names_no_one(monkeypatch):
 
     build_a.release.set()
     build_b.release.set()
-    _join_builder_threads()
+    join_builder_threads()
     assert (builder_a.value, builder_b.value) == ("A", "B")
 
 
@@ -270,11 +279,11 @@ def test_get_or_wait_on_a_queued_build_returns_none_and_starts_nothing():
     assert asyncio.run(builder_b.get_or_wait(0.1)) is None
     assert asyncio.run(builder_b.get()) is None
     assert build_b.calls == 0
-    assert [t.name for t in _DEADLINE_STARTED].count("requirement_graph-build") == 1
+    assert [t.name for t in STARTED].count("requirement_graph-build") == 1
 
     build_a.release.set()
     build_b.release.set()
-    _join_builder_threads()
+    join_builder_threads()
     assert build_b.calls == 1
     assert builder_b.value == "B"
 
@@ -298,16 +307,16 @@ def test_a_build_invalidated_while_queued_adopts_the_current_generation_and_land
         _build_b, holder="requirement_graph", subject="BuildB", budget=30.0
     )
     assert asyncio.run(builder_b.get_or_wait(0.0)) is None
-    _wait_for(lambda: builder_b.get_status().get("state") == "queued")
+    wait_for(lambda: builder_b.get_status().get("state") == "queued")
 
     builder_b.invalidate()
-    assert builder_b._building is True
+    assert builder_b.get_status()["state"] == "queued"
     assert builder_b.is_current_build() is True, "a queued build is current"
 
     build_a.release.set()
-    _wait_for(lambda: "current_inside" in seen)
+    wait_for(lambda: "current_inside" in seen)
     release_b.set()
-    _join_builder_threads()
+    join_builder_threads()
 
     assert seen["current_inside"] is True
     assert builder_b.value == "B"
@@ -330,7 +339,7 @@ def test_a_running_build_invalidated_after_acquisition_is_still_superseded(caplo
     builder_b.invalidate()
     assert builder_b.is_current_build() is False
     build_b.release.set()
-    _join_builder_threads()
+    join_builder_threads()
 
     assert builder_b.value is None
     superseded = [
@@ -352,7 +361,7 @@ def test_an_uncontended_build_logs_its_acquisition_line_with_no_wait(caplog):
     )
 
     assert asyncio.run(builder.get()) == "A"
-    _join_builder_threads()
+    join_builder_threads()
 
     ((record, match),) = _acquisitions(caplog, "BuildA")
     assert record.levelno == logging.INFO
@@ -369,7 +378,7 @@ def test_a_contended_build_names_the_holder_and_a_positive_wait(caplog):
     build_b.release.set()
     time.sleep(0.3)
     build_a.release.set()
-    _join_builder_threads()
+    join_builder_threads()
 
     ((record, match),) = _acquisitions(caplog, "BuildB")
     assert record.levelno == logging.INFO
@@ -388,14 +397,14 @@ def test_a_build_with_no_budget_says_it_has_no_reporting_deadline(caplog):
     )
 
     assert asyncio.run(builder.get()) == "A"
-    _join_builder_threads()
+    join_builder_threads()
 
     ((record, _match),) = _acquisitions(caplog, "BuildA")
     assert record.getMessage().endswith("; it has no reporting deadline")
 
 
 def test_a_builder_without_a_gate_behaves_as_before(caplog):
-    """No gate: no queue, no acquisition line; generation and clock stamped at start."""
+    """No gate: no queue and no acquisition line; the clock starts with the build."""
     from ivy_lsp.infra.utils.lazy_builder import LazyAsyncBuilder
 
     build = _gated("A")
@@ -404,16 +413,31 @@ def test_a_builder_without_a_gate_behaves_as_before(caplog):
     )
     assert asyncio.run(builder.get_or_wait(0.0)) is None
     assert builder.get_status() == {"state": "building"}
-    assert builder._active.generation == 0
-    assert isinstance(builder._active.started, float)
-    assert not parser_session._ivy_build_lock.locked()
+    assert parser_session.build_lock_holder() is None
 
     build.release.set()
-    _join_builder_threads()
+    join_builder_threads()
     assert builder.value == "A"
     assert not [
         r for r in _own_records(caplog) if "acquired the build lock" in r.getMessage()
     ]
+
+
+def test_a_builder_without_a_gate_takes_its_generation_when_it_starts():
+    """``invalidate()`` supersedes it at once, where a queued build stays current."""
+    from ivy_lsp.infra.utils.lazy_builder import LazyAsyncBuilder
+
+    build = _gated("A")
+    builder = LazyAsyncBuilder(build, timeout=30.0, name="semantic_model")
+    assert asyncio.run(builder.get_or_wait(0.0)) is None
+    assert builder.is_current_build() is True
+
+    builder.invalidate()
+    assert builder.is_current_build() is False
+
+    build.release.set()
+    join_builder_threads()
+    assert builder.value is None
 
 
 # --- McpServerState: both builders on the gate, no cross-wait -------------------------
@@ -437,14 +461,14 @@ def test_a_queued_graph_build_never_blocks_the_model_build_holding_the_lock(make
         assert asyncio.run(state.get_model_or_none(0.0)) is None
         assert model.started.wait(5)
         assert asyncio.run(state._graph_builder.get_or_wait(0.0)) is None
-        _wait_for(lambda: state._graph_builder.get_status().get("state") == "queued")
+        wait_for(lambda: state._graph_builder.get_status().get("state") == "queued")
         assert state._graph_builder.get_status()["behind"] == "semantic_model"
         assert state.get_model_status() == {"state": "building"}
         assert graph_calls == []
     finally:
         model.release.set()
-    _wait_for(lambda: state._graph_builder.value is not None)
-    _join_builder_threads()
+    wait_for(lambda: state._graph_builder.value is not None)
+    join_builder_threads()
 
     assert state._model_builder.value is model.result
     assert graph_calls == [True], "the graph built before the model had landed"
@@ -460,12 +484,12 @@ def test_a_model_build_queued_behind_the_graph_names_requirement_graph(make_stat
         assert asyncio.run(state._graph_builder.get_or_wait(0.0)) is None
         assert graph.started.wait(5)
         assert asyncio.run(state.get_model_or_none(0.0)) is None
-        _wait_for(lambda: state.get_model_status().get("state") == "queued")
+        wait_for(lambda: state.get_model_status().get("state") == "queued")
         assert state.get_model_status()["behind"] == "requirement_graph"
     finally:
         graph.release.set()
-    _wait_for(lambda: state.semantic_model is not None)
-    _join_builder_threads()
+    wait_for(lambda: state.semantic_model is not None)
+    join_builder_threads()
 
 
 # --- the replaced third test (68's departure on plan task 26 Step 1) ------------------
@@ -480,11 +504,9 @@ def test_past_the_model_deadline_the_graph_stage_starts_but_its_build_queues(
     model thread exits"): past the model's deadline the graph *stage* starts, and the
     graph build's acquisition line follows the model thread's landing.
     """
-    state = make_prewarm_state()
-    state._model_builder._timeout = _BUDGET
     # The graph gets the same short budget: a graph clock started at queue time (not at
     # acquisition) would then pass it while queued and log a graph DEADLINE below.
-    state._graph_builder._timeout = _BUDGET
+    state = make_prewarm_state(budget=_BUDGET)
     release = _held(threading.Event())
     graph_calls: list[int] = []
 
@@ -527,7 +549,7 @@ def test_past_the_model_deadline_the_graph_stage_starts_but_its_build_queues(
     observer = threading.Thread(target=_observe, name="queue-observer")
     observer.start()
     try:
-        pairs = _run_prewarm(state, caplog)
+        pairs = run_prewarm(state, caplog)
     finally:
         release.set()
         observer.join(timeout=30)
@@ -549,7 +571,7 @@ def test_past_the_model_deadline_the_graph_stage_starts_but_its_build_queues(
         "[MCP-PREWARM-FAILED]",
     ], tokens
     assert not any(t == "[INDEX-GRAPH-DEADLINE]" for t in tokens)
-    _assert_invariants(tokens)
+    assert_invariants(tokens)
 
     server_records = [r for r in caplog.records if r.name == _SERVER_LOGGER]
     messages = [r.getMessage() for r in server_records]
@@ -618,22 +640,3 @@ def test_get_model_or_error_refuses_a_queued_model_without_waiting_for_it():
     assert "waiting for the requirement_graph build" in error["message"]
     assert asyncio.run(get_model_if_ready(ctx)) is None
     ctx.get_model_or_none.assert_not_called()
-
-
-# --- ticket 16 ruling 1 ---------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    "rel",
-    [
-        "ivy_lsp/infra/utils/lazy_builder.py",
-        "ivy_lsp/core/parsing/parser_session.py",
-        "ivy_lsp/mcp/server.py",
-        "ivy_lsp/mcp/tools/_helpers.py",
-        "ivy_lsp/mcp/tools/__init__.py",
-    ],
-)
-def test_no_silent_broad_handlers_in_slice_b_files(rel):
-    path = os.path.join(os.path.dirname(__file__), "..", rel)
-
-    assert find_silent_broad_handlers(path) == []

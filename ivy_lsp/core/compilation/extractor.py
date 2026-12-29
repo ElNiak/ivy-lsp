@@ -11,11 +11,7 @@ On any exception it returns a failed ``CompiledModuleIR`` via
 
 from __future__ import annotations
 
-import logging
 from typing import Any, Dict, FrozenSet, List, Literal, Optional, Set, Tuple, cast
-
-_RequirementKind = Literal["require", "ensure", "assume", "assert"]
-_MixinKind = Literal["before", "after", "around", "implement", "direct"]
 
 from ivy_lsp.core.compilation.ir import (
     ActionIR,
@@ -27,8 +23,12 @@ from ivy_lsp.core.compilation.ir import (
     SortIR,
     SymbolIR,
 )
+from ivy_lsp.infra.observability import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
+
+_RequirementKind = Literal["require", "ensure", "assume", "assert"]
+_MixinKind = Literal["before", "after", "around", "implement", "direct"]
 
 # Action body type names that map to requirement kinds.
 _REQUIREMENT_TYPES: Dict[str, _RequirementKind] = {
@@ -152,9 +152,7 @@ def _extract(
     export_names = _relname_set(exports_raw)
     import_names = _relname_set(imports_raw)
 
-    actions = _extract_actions(
-        actions_dict, public_actions_raw, export_names, import_names
-    )
+    actions = _extract_actions(actions_dict, export_names, import_names)
     public_actions = _safe_set_of_str(public_actions_raw)
 
     # --- mixins ---
@@ -367,7 +365,6 @@ def _symbol_to_ir(
 
 def _extract_actions(
     actions_dict: Dict[str, Any],
-    public_actions: set,
     export_names: FrozenSet[str],
     import_names: FrozenSet[str],
 ) -> Dict[str, ActionIR]:
@@ -376,9 +373,7 @@ def _extract_actions(
 
     for name, action_obj in actions_dict.items():
         try:
-            result[name] = _action_to_ir(
-                name, action_obj, public_actions, export_names, import_names
-            )
+            result[name] = _action_to_ir(name, action_obj, export_names, import_names)
         except Exception:
             logger.debug("Failed to extract action %s", name, exc_info=True)
             result[name] = ActionIR(name=str(name))
@@ -389,7 +384,6 @@ def _extract_actions(
 def _action_to_ir(
     name: str,
     action_obj: Any,
-    public_actions: set,
     export_names: FrozenSet[str],
     import_names: FrozenSet[str],
 ) -> ActionIR:
@@ -505,13 +499,19 @@ def _isolate_to_ir(name: str, iso_obj: Any) -> IsolateIR:
 
     if hasattr(iso_obj, "verified") and callable(iso_obj.verified):
         try:
-            verified = tuple(str(getattr(v, "relname", v)) for v in iso_obj.verified())  # type: ignore[union-attr]
+            verified = tuple(
+                str(getattr(v, "relname", v))
+                for v in iso_obj.verified()  # type: ignore[union-attr]
+            )
         except Exception:
             logger.debug("Failed to get verified for %s", name, exc_info=True)
 
     if hasattr(iso_obj, "present") and callable(iso_obj.present):
         try:
-            present = tuple(str(getattr(p, "relname", p)) for p in iso_obj.present())  # type: ignore[union-attr]
+            present = tuple(
+                str(getattr(p, "relname", p))
+                for p in iso_obj.present()  # type: ignore[union-attr]
+            )
         except Exception:
             logger.debug("Failed to get present for %s", name, exc_info=True)
 

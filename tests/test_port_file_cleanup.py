@@ -20,15 +20,13 @@ The real ``_write_port_file`` is never exercised: it hard-codes ``/tmp``.
 from __future__ import annotations
 
 import logging
-import os
 import signal
 import threading
 import types
 
 import pytest
-from _silent_handlers import find_silent_broad_handlers
 
-from tests.test_signal_handler import CHILD_PORT, run_lsp_child, spy_calls
+from tests.helpers.entry_point import CHILD_PORT, run_lsp_child, spy_calls
 
 pytestmark = pytest.mark.unit
 
@@ -201,7 +199,7 @@ class TestServerKeepsTheExactPath:
         # The indexer's root names yet another directory.
         indexer_root = tmp_path / "indexer-root"
         indexer_root.mkdir()
-        server._indexer = types.SimpleNamespace(_workspace_root=str(indexer_root))
+        server._indexer = types.SimpleNamespace(workspace_root=str(indexer_root))
 
         server._stop_mcp_sidecar()
 
@@ -381,16 +379,3 @@ class TestSessionSlotOwnershipInAChild:
         )
 
         assert spy_calls(files) == []
-
-
-class TestNoSilentBroadHandlers:
-    """Ticket 16 ruling 1: no silent broad ``except`` in a file 05 touches."""
-
-    @pytest.mark.parametrize(
-        "relpath",
-        [("mcp", "sidecar.py"), ("lsp", "server.py")],
-        ids=["sidecar.py", "server.py"],
-    )
-    def test_file_has_no_silent_broad_handlers(self, relpath):
-        path = os.path.join(os.path.dirname(__file__), "..", "ivy_lsp", *relpath)
-        assert find_silent_broad_handlers(path) == []

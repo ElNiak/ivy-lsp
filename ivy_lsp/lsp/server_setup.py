@@ -23,10 +23,11 @@ from ivy_lsp.infra.observability import (
     LogCategory,
     LogEvent,
     StructuredLogAdapter,
+    get_logger,
     timed_phase,
 )
 from ivy_lsp.infra.observability.session import pinned_session_id
-from ivy_lsp.infra.utils import uri_to_path
+from ivy_lsp.infra.utils import path_as_written
 from ivy_lsp.lsp.lsp_log_handler import LspLogHandler
 
 if TYPE_CHECKING:
@@ -36,12 +37,13 @@ if TYPE_CHECKING:
     from ivy_lsp.core.indexer.include_resolver import IncludeResolver
     from ivy_lsp.lsp._protocols import IvyServerHost
 
-    class _SetupBase(IvyServerHost, _LS): ...  # type: ignore[misc]
+    class _SetupBase(IvyServerHost, _LS):  # type: ignore[misc]
+        ...
 
 else:
     _SetupBase = object
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 slog = StructuredLogAdapter(logger, {})
 
 
@@ -85,7 +87,7 @@ class ServerSetupMixin(_SetupBase):
 
         ws_folders = self.workspace.folders
         if ws_folders:
-            ws_root = uri_to_path(list(ws_folders.values())[0].uri)
+            ws_root = path_as_written(list(ws_folders.values())[0].uri)
         else:
             ws_root = os.getcwd()
 
@@ -488,16 +490,19 @@ class ServerSetupMixin(_SetupBase):
         """
         from ivy_lsp.core.indexer.workspace_indexer import WorkspaceIndexer
 
-        progress_cb = self._make_progress_callback(
+        progress_cb = self.make_progress_callback(
             "Ivy Deep Index",
             "Parsing {total} test files...",
             "Indexed {total} test files",
         )
+        settings = get_config()
         try:
             self._indexer = WorkspaceIndexer(
                 ws_root,
                 self._parser,
                 resolver,
+                persistent_cache=settings.persistent_cache,
+                cache_dir=settings.cache_dir,
                 progress_callback=progress_cb,
                 done_callback=self._start_bulk_analysis,
             )
@@ -627,21 +632,24 @@ class ServerSetupMixin(_SetupBase):
             Every protocol's stored graph merged, or None.
         """
         from ivy_lsp.core.parsing.tiered_extractor import tier1_available
+        from ivy_lsp.core.workspace.context import NO_STORED_INDEX
         from ivy_lsp.mcp.model_builder import merge_stored_requirement_graphs
 
         if ws_ctx is not None and not ws_ctx.indexes_loaded():
             reason = "the stored indexes are still loading"
-        elif ws_ctx is None or not ws_ctx.has_index():
-            reason = "no stored index"
+        elif ws_ctx is None:
+            reason = NO_STORED_INDEX
         else:
             merge = merge_stored_requirement_graphs(
-                ws_ctx.protocol_indexes, ws_root, tier1_available()
+                ws_ctx.protocol_indexes, ws_root, tier1_available
             )
             if merge.graph is not None:
                 return merge.graph
-            reason = "a protocol's stored graph cannot be used: " + ", ".join(
-                merge.skipped
-            )
+            reason = NO_STORED_INDEX
+            if merge.skipped:
+                reason = "a protocol's stored graph cannot be used: " + ", ".join(
+                    merge.skipped
+                )
         logger.info("Stored start not taken (%s): scanning the workspace", reason)
         return None
 
@@ -697,7 +705,7 @@ class ServerSetupMixin(_SetupBase):
                         # CompilerManager needs the persistent path.
                         if self._indexer:
                             compiler_staging_dir = getattr(
-                                self._indexer.resolver, "_staging_dir", None
+                                self._indexer.resolver, "staging_dir", None
                             )
                         if compiler_staging_dir is None:
                             logger.warning(
@@ -751,14 +759,17 @@ class ServerSetupMixin(_SetupBase):
                     enrichment = NullAstEnrichmentAdapter()
                     compiler = NullCompilerAdapter()
                     logger.warning(
-                        "Full-mode adapters unavailable; falling back to null adapters. "
-                        "Tier 2/3 analysis will be inactive."
+                        "Full-mode adapters unavailable; falling back to null "
+                        "adapters. Tier 2/3 analysis will be inactive."
                     )
                     self.window_show_message(
                         lsp.ShowMessageParams(
                             type=lsp.MessageType.Warning,
-                            message="Ivy full-mode adapters unavailable (missing Z3 or ivy). "
-                            "Type enrichment, compilation, and semantic diagnostics are disabled.",
+                            message=(
+                                "Ivy full-mode adapters unavailable (missing Z3 or "
+                                "ivy). Type enrichment, compilation, and semantic "
+                                "diagnostics are disabled."
+                            ),
                         )
                     )
             else:
@@ -797,8 +808,10 @@ class ServerSetupMixin(_SetupBase):
             self.window_show_message(
                 lsp.ShowMessageParams(
                     type=lsp.MessageType.Warning,
-                    message="Semantic analysis initialization failed. "
-                    "Hover enrichment, RFC code lenses, and semantic diagnostics unavailable.",
+                    message=(
+                        "Semantic analysis initialization failed. Hover enrichment, "
+                        "RFC code lenses, and semantic diagnostics unavailable."
+                    ),
                 )
             )
         # Here, and never where the deep index starts: _create_indexer starts it

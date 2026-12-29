@@ -30,22 +30,25 @@ semantics: a coarse RFC tag such as ``[rfc9000:4]`` browses toward every
 
 from __future__ import annotations
 
-import logging
 import os
 from typing import Annotated, Any, Dict, List
 
 from pydantic import Field
 
-from ivy_lsp.mcp.tools import error_response, safe_tool
+from ivy_lsp.infra.observability import get_logger
+from ivy_lsp.infra.utils.linked_folders import linked_protocol_folders
+from ivy_lsp.mcp.tools import invalid_argument, safe_tool, whole_result
 from ivy_lsp.mcp.tools._helpers import (
     deep_index_ended_early,
+    folder_not_searched,
     infer_protocol_from_path,
     one_based_line,
     read_req_graph,
     req_graph_unavailable,
+    root_relative,
 )
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 _FIELDS = ("description", "formula_text", "id")
 
@@ -110,6 +113,7 @@ def build_corpus(graph: Any, root: str) -> List[Dict[str, Any]]:
     from ivy_lsp.core.analysis.requirement_graph import EdgeType
 
     snap = graph.snapshot()
+    links = linked_protocol_folders(root)
     records: List[Dict[str, Any]] = []
     for node in snap.requirements.values():
         req_ids = [
@@ -121,7 +125,7 @@ def build_corpus(graph: Any, root: str) -> List[Dict[str, Any]]:
             snap.rfc_requirements[r].text for r in req_ids if r in snap.rfc_requirements
         ]
         try:
-            rel = os.path.relpath(node.file, root)
+            rel = root_relative(root, node.file, links)
         except ValueError:
             # Different drives on Windows; the absolute path is the only
             # honest answer, and a wrong-looking id beats a fabricated one.
@@ -146,6 +150,18 @@ def build_corpus(graph: Any, root: str) -> List[Dict[str, Any]]:
             }
         )
     return records
+
+
+def _protocol_folders_named(root: str, wanted: str) -> list[str]:
+    """The folders under ``protocol-testing/`` that have this case-folded name.
+
+    A disk that tells letter case apart can hold several.
+    """
+    try:
+        entries = os.listdir(os.path.join(root, "protocol-testing"))
+    except OSError:
+        return []
+    return [entry for entry in entries if entry.casefold() == wanted]
 
 
 def register_search_tools(mcp: Any, ctx: Any) -> None:
@@ -208,22 +224,27 @@ def register_search_tools(mcp: Any, ctx: Any) -> None:
 
         Returns {query, protocol, corpus_size, described_records,
         total_matches, count, truncated, results: [{id, kind, formula_text,
-        description, req_ids, file, line, protocol}]}.
+        description, req_ids, file, line, protocol}]}, and warnings when the
+        protocol's folder is not searched.
         """
         if not q.strip():
-            return error_response(
+            return invalid_argument(
+                "ivy_search",
                 "ivy_search requires a non-blank q. A blank query searched "
-                "nothing, and reporting zero results would imply it did."
+                "nothing, and reporting zero results would imply it did.",
             )
         if limit < 1:
-            return error_response(
+            return invalid_argument(
+                "ivy_search",
                 f"limit must be at least 1 (got {limit}); a non-positive "
-                "limit returns nothing while the corpus is perfectly readable."
+                "limit returns nothing while the corpus is perfectly readable.",
             )
 
         # A search waits for the deep index: until it ends, a test entry
         # point's records hold the scan's text and its test scopes are not
-        # built again, so the corpus would change under the caller.
+        # built again, so the corpus would change under the caller. An early end is
+        # read on both sides of the graph: a Re-index can start in between.
+        ended_early = deep_index_ended_early(ctx)
         graph, graph_status = await read_req_graph(ctx, wait_for_deep_index=True)
         if graph is None:
             # Not an empty corpus. The graph is missing while it builds, while
@@ -245,13 +266,30 @@ def register_search_tools(mcp: Any, ctx: Any) -> None:
             )
 
         records = build_corpus(graph, ctx.root)
+        warnings: list[str] = []
         if protocol:
             wanted = protocol.casefold()
+            covered = sorted({rec["protocol"] for rec in records} - {""})
             records = [rec for rec in records if rec["protocol"].casefold() == wanted]
+            folders = _protocol_folders_named(ctx.root, wanted)
+            if not records and not folders:
+                # A misspelt name, not a protocol with no record: zero hits would
+                # read as an answer about a protocol the workspace does not have.
+                return invalid_argument(
+                    "ivy_search",
+                    f"Invalid 'protocol': {protocol!r} names no directory under "
+                    "protocol-testing/. The corpus covers: "
+                    f"{', '.join(covered) or 'no protocol'}.",
+                )
+            # Zero hits would else read as a fact about the protocol's model.
+            for name in folders:
+                left_out = folder_not_searched(ctx, f"protocol-testing/{name}")
+                if left_out is not None:
+                    warnings.append(left_out)
 
         # Manifest loading is a separate best-effort step from graph building
-        # (model_builder.py:561-575 wires COVERS only `if
-        # graph.rfc_requirements`), so a fully populated corpus can carry no
+        # (model_builder's _load_manifests_and_wire_coverage wires COVERS only
+        # `if graph.rfc_requirements`), so a fully populated corpus can carry no
         # descriptions at all. That state is byte-identical to a genuine miss
         # unless it is counted: every record still matches on formula and id,
         # so nothing else in this payload moves. Same axis as corpus_size and
@@ -268,7 +306,11 @@ def register_search_tools(mcp: Any, ctx: Any) -> None:
             "truncated": len(matches) > limit,
             "results": matches[:limit],
         }
-        ended_early = deep_index_ended_early(ctx)
+        if warnings:
+            result["warnings"] = warnings
+        if len(matches) > limit:
+            whole_result.remember_uncut(result, "results", matches)
+        ended_early = ended_early or deep_index_ended_early(ctx)
         if ended_early is not None:
             result["deep_index_ended_early"] = ended_early
         if records and not described:

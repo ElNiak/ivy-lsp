@@ -31,6 +31,7 @@ from ivy_lsp.mcp import server as server_mod
 from ivy_lsp.mcp.client import LostInFlight
 from ivy_lsp.mcp.tools import _try_sidecar_delegation, safe_tool
 from tests.helpers.reply import reply_header
+from tests.helpers.sidecar_health import serve_health
 
 pytestmark = pytest.mark.unit
 
@@ -115,7 +116,10 @@ async def _delegate(result, kwargs=None):
         return_value=result,
     ):
         return await _try_sidecar_delegation(
-            "ivy_verify", kwargs or {"test_file": "t.ivy"}, 900.0
+            "ivy_verify",
+            kwargs or {"test_file": "t.ivy"},
+            900.0,
+            call_id="test-call-21",
         )
 
 
@@ -234,7 +238,9 @@ async def test_a_cancel_during_the_wait_writes_cancelled_and_propagates(delegato
 
     with patch("ivy_lsp.mcp.tools.call_sidecar_once", side_effect=hang):
         task = asyncio.ensure_future(
-            _try_sidecar_delegation("ivy_verify", {"test_file": "t.ivy"}, 900.0)
+            _try_sidecar_delegation(
+                "ivy_verify", {"test_file": "t.ivy"}, 900.0, call_id="test-call-22"
+            )
         )
         await asyncio.sleep(0.05)
         task.cancel()
@@ -285,7 +291,9 @@ async def test_no_rows_for_a_tool_that_always_runs_locally(delegator):
         "ivy_lsp.mcp.tools.call_sidecar_once", new_callable=AsyncMock
     ) as mock_call:
         assert (
-            await _try_sidecar_delegation("ivy_workflow_state", {"action": "get"}, 10.0)
+            await _try_sidecar_delegation(
+                "ivy_workflow_state", {"action": "get"}, 10.0, call_id="test-call-23"
+            )
             is None
         )
 
@@ -360,10 +368,8 @@ async def test_health_session_is_null_when_the_host_resolved_none():
 async def test_the_monitor_keeps_the_hosts_session_with_the_port(monkeypatch):
     root = "/ws"
 
-    async def fetch(port):
-        return {"workspace_root": root, "claude_code_pid": None, "session_id": _HOST}
-
-    monkeypatch.setattr(sidecar_client, "_fetch_health", fetch)
+    body = {"workspace_root": root, "claude_code_pid": None, "session_id": _HOST}
+    serve_health(monkeypatch, lambda _port: body)
     monkeypatch.setattr(sidecar_client, "read_port_file", lambda **_kw: _PORT)
 
     route = await server_mod._qualifying_route("hash", root, None, None)
@@ -378,10 +384,8 @@ async def test_the_monitor_keeps_the_own_hosts_session_with_its_port(monkeypatch
     root = "/ws"
     owner = 4242
 
-    async def fetch(port):
-        return {"workspace_root": root, "claude_code_pid": owner, "session_id": _HOST}
-
-    monkeypatch.setattr(sidecar_client, "_fetch_health", fetch)
+    body = {"workspace_root": root, "claude_code_pid": owner, "session_id": _HOST}
+    serve_health(monkeypatch, lambda _port: body)
     monkeypatch.setattr(sidecar_client, "read_session_slot", lambda _h, _p: _PORT)
 
     route = await server_mod._qualifying_route("hash", root, owner, None)
@@ -395,10 +399,8 @@ async def test_an_older_host_without_the_field_is_held_and_named_null(monkeypatc
     root = "/ws"
     sidecar_client.set_sidecar_host_session(_PORT, "stale")
 
-    async def fetch(port):
-        return {"workspace_root": root, "claude_code_pid": None}
-
-    monkeypatch.setattr(sidecar_client, "_fetch_health", fetch)
+    body = {"workspace_root": root, "claude_code_pid": None}
+    serve_health(monkeypatch, lambda _port: body)
     monkeypatch.setattr(sidecar_client, "read_port_file", lambda **_kw: _PORT)
 
     route = await server_mod._qualifying_route("hash", root, None, None)

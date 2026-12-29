@@ -4,8 +4,9 @@ An **Ivy run** opens the file through its staged copy (a compile, through a
 compile folder mirroring it) and starts Ivy under the server's own
 interpreter. Its output is parsed once, and each diagnostic keeps the file Ivy
 named for it. **Readiness** is whether that interpreter can import the Ivy
-module a run would start; a run that is not ready starts nothing and says why.
-``CONTEXT.md`` holds both terms.
+module a run would start. A check, a compile or a model display that is not
+ready starts nothing and says why; the public-action probe, an Ivy run too,
+does not read readiness. ``CONTEXT.md`` holds both terms.
 
 The interpreter is the one seam: :class:`Interpreter` answers whether a module
 is importable and runs a command line. :class:`ServerInterpreter` is this
@@ -17,27 +18,37 @@ own them.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import sys
 from dataclasses import dataclass
+from itertools import dropwhile
 from typing import Any, Callable, Protocol, Sequence, TypedDict
 
+from ivy_lsp.core import public_action_probe
 from ivy_lsp.core.compile_folder import prepare_compile_folder
 from ivy_lsp.core.environment import detect_z3_dir, ivy_entry_importable
 from ivy_lsp.core.verification import resolve_staging_path, staging_target_for
-from ivy_lsp.infra.observability import LogCategory, log_phase, timed_phase
-from ivy_lsp.infra.utils.async_subprocess import run_ivy_subprocess
+from ivy_lsp.infra.observability import LogCategory, get_logger, log_phase, timed_phase
+from ivy_lsp.infra.utils.async_subprocess import ending_with_server, run_ivy_subprocess
 from ivy_lsp.infra.utils.ivy_output import (
     extract_error_summary,
     parse_check_results,
     parse_ivy_output,
 )
 
-log = logging.getLogger(__name__)
+log = get_logger(__name__)
+
+# Lines of the probe's output (the result line excluded) kept in its result.
+_PROBE_TAIL_LINES = 40
+
+# One isolate's entry in an ``ok`` probe: exactly these keys.
+_PROBE_ENTRY_KEYS = frozenset({"actions", "skipped", "skip_detail", "error", "crashed"})
 
 # Each run's Ivy entry point: the module the interpreter must import, and the
-# function its prelude calls.
+# function its prelude calls. The probe has none: its prelude calls the engine's
+# own module, which imports ``ivy.ivy_check``.
 _ENTRIES: dict[str, tuple[str, str]] = {
     "check": ("ivy_check", "main"),
     "compile": ("ivy_to_cpp", "ivyc"),
@@ -101,8 +112,9 @@ class ServerInterpreter:
     """This server's own interpreter, the one its Ivy runs start in.
 
     Ivy is started as ``<this interpreter> -c "from ivy.<module> import ..."``,
-    never through a console script on PATH and never with ``-m``, which would
-    import the entry module twice and register Ivy's parameters twice.
+    or, for the probe, by importing :mod:`ivy_lsp.core.public_action_probe` the
+    same way: never through a console script on PATH and never with ``-m``, which
+    would import the entry module twice and register Ivy's parameters twice.
     """
 
     def __init__(self) -> None:
@@ -132,11 +144,14 @@ class ServerInterpreter:
     ) -> ProcessRun:
         """Run *argv* through the engine's subprocess runner.
 
+        The run ends by itself once this server dies
+        (:func:`~ivy_lsp.infra.utils.async_subprocess.ending_with_server`).
+
         The runner reports a kill at the timeout only in its message, so this
         is the one place that message is read.
 
         Args:
-            argv: The command line.
+            argv: The command line, ``[interpreter, "-c", program, ...]``.
             cwd: The working directory.
             env: The whole environment, or None to inherit this process's.
             timeout: Wall-clock seconds before the process is killed.
@@ -147,7 +162,12 @@ class ServerInterpreter:
             How the process ended.
         """
         result = await run_ivy_subprocess(
-            argv, name=name, timeout=timeout, cwd=cwd, env=env, use_semaphore=slot
+            ending_with_server(argv),
+            name=name,
+            timeout=timeout,
+            cwd=cwd,
+            env=env,
+            use_semaphore=slot,
         )
         return ProcessRun(
             ok=result.success,
@@ -163,7 +183,8 @@ class Readiness(TypedDict):
 
     Attributes:
         ready: For each run (``check``, ``compile``, ``show``), whether the
-            interpreter can import its Ivy module.
+            interpreter can import its Ivy module. The probe has no key: its
+            caller reads ``check``'s.
         interpreter: The interpreter's path.
         refusal: None when every run is ready; otherwise the one sentence a
             caller shows, naming each Ivy module that does not import.
@@ -189,18 +210,24 @@ RunResult = TypedDict(
         "diagnostic_count": int,
         # One line on what went wrong, or "".
         "error_summary": str,
-        # The output, stripped.
+        # The output, without the blank lines around it.
         "raw_output": str,
         # Wall-clock seconds, to 0.01.
         "duration_seconds": float,
         # The run was killed at its timeout.
         "timed_out": bool,
+        # How the process ended, as the interpreter words it; "" when nothing
+        # started.
+        "exit_message": str,
         # The run was not ready and started nothing.
         "cannot_run": bool,
         # A check's PASS and FAIL counts; None for other runs.
         "check_results": dict[str, Any] | None,
         # A compile's target; None for other runs.
         "target": str | None,
+        # Why a compile's folder could not be prepared, so nothing started;
+        # None for every other run.
+        "staging_failed": str | None,
     },
 )
 
@@ -222,24 +249,27 @@ def _readiness_of(interpreter: Interpreter) -> Readiness:
     ready = {
         run: interpreter.importable(module) for run, (module, _) in _ENTRIES.items()
     }
-    missing = [f"ivy.{_ENTRIES[run][0]}" for run, ok in ready.items() if not ok]
-    refusal = None
-    if missing:
-        verb = "is" if len(missing) == 1 else "are"
-        refusal = (
-            f"Ivy cannot run here: {', '.join(missing)} {verb} not importable by "
-            f"this server's interpreter ({interpreter.executable}), and every Ivy "
-            "run starts in that interpreter, so Ivy must be installed into it."
-        )
+    missing = [run for run, ok in ready.items() if not ok]
     return {
         "ready": ready,
         "interpreter": interpreter.executable,
-        "refusal": refusal,
+        "refusal": _refusal_of(interpreter, missing) if missing else None,
     }
 
 
+def _refusal_of(interpreter: Interpreter, runs: Sequence[str]) -> str:
+    """The sentence naming the Ivy modules *runs* need and cannot import."""
+    missing = [f"ivy.{_ENTRIES[run][0]}" for run in runs]
+    verb = "is" if len(missing) == 1 else "are"
+    return (
+        f"Ivy cannot run here: {', '.join(missing)} {verb} not importable by "
+        f"this server's interpreter ({interpreter.executable}), and every Ivy "
+        "run starts in that interpreter, so Ivy must be installed into it."
+    )
+
+
 def readiness() -> Readiness:
-    """Return whether this server's interpreter can start each Ivy run, read now.
+    """Return whether this server can start a check, a compile and a show, read now.
 
     Returns:
         The readiness of :class:`ServerInterpreter`. Nothing is cached: an Ivy
@@ -271,11 +301,132 @@ def document_diagnostics(result: RunResult, document: str) -> list[dict[str, Any
     ]
 
 
-class IvyRunner:
-    """Runs Ivy's checker, compiler and model display on one file at a time.
+def _as_text(lines: Sequence[str]) -> str:
+    """*lines* as one text, without the blank lines around it.
 
-    One runner serves one host. It reads the workspace when each run starts, so
-    a resolver built after the runner is the one a run stages through.
+    The first line keeps its indentation: a traceback is read by it.
+    """
+    return "\n".join(dropwhile(lambda line: not line.strip(), lines)).rstrip()
+
+
+def _probe_result(run: ProcessRun) -> dict[str, Any]:
+    """Read one probe's process into :meth:`IvyRunner.probe`'s closed shape."""
+    marker = public_action_probe.RESULT_MARKER
+    output = [line for line in run.output_lines if not line.startswith(marker)]
+    # The tail opens at the first traceback when that is further back, so a reader
+    # can always tell a crash from a probe that only printed no result, and finds
+    # an exception of Ivy's that a later one of the chain came out of. One behind a
+    # prefix, or an exception group's, opens it too.
+    opened = [i for i, line in enumerate(output) if "Traceback (" in line]
+    tail_start = max(0, min([len(output) - _PROBE_TAIL_LINES, *opened[:1]]))
+    result_lines = [line for line in run.output_lines if line.startswith(marker)]
+
+    status: str = "unparseable"
+    isolates: dict[str, dict[str, Any]] = {}
+    message: str | None
+    if run.timed_out:
+        status = "timeout"
+        message = f"the public-action probe did not finish: {run.message}"
+    elif not result_lines:
+        message = f"the public-action probe printed no result line ({run.message})"
+    else:
+        try:
+            status, isolates, message = _decode_probe_result(result_lines[-1])
+        except ValueError as exc:
+            message = f"the public-action probe's result line is malformed: {exc}"
+
+    return {
+        "status": status,
+        "isolates": isolates,
+        "message": message,
+        # The result line stays out: its JSON can quote Ivy's error, which the
+        # unanchored diagnostic patterns would read with the marker as a file.
+        "diagnostics": parse_ivy_output("\n".join(output)),
+        "duration_seconds": round(run.duration, 2),
+        "raw_output_tail": _as_text(output[tail_start:]),
+    }
+
+
+def _decode_probe_result(
+    line: str,
+) -> tuple[str, dict[str, dict[str, Any]], str | None]:
+    """Decode the probe's result line into ``(status, isolates, message)``.
+
+    Args:
+        line: The last output line carrying the probe's result marker.
+
+    Returns:
+        ``("ok", isolates, None)`` or ``("load_failed", {}, message)``.
+
+    Raises:
+        ValueError: The line is not the probe's shape; the message names what
+            is wrong (``json.JSONDecodeError`` is a ``ValueError``).
+    """
+    payload = json.loads(line[len(public_action_probe.RESULT_MARKER) :])
+    if not isinstance(payload, dict):
+        raise ValueError("not a JSON object")
+    status = payload.get("status")
+    if status == "load_failed":
+        child_message = payload.get("message")
+        if not isinstance(child_message, str):
+            raise ValueError("load_failed carries no message")
+        return (
+            status,
+            {},
+            f"the public-action probe stopped on Ivy's error: {child_message}",
+        )
+    if status != "ok":
+        raise ValueError(f"unknown status {status!r}")
+
+    raw_isolates = payload.get("isolates")
+    if not isinstance(raw_isolates, dict):
+        raise ValueError("ok carries no isolates object")
+    isolates: dict[str, dict[str, Any]] = {}
+    for name, entry in raw_isolates.items():
+        if not isinstance(entry, dict) or set(entry) != _PROBE_ENTRY_KEYS:
+            raise ValueError(
+                f"isolate {name!r} is not "
+                "{actions, skipped, skip_detail, error, crashed}"
+            )
+        actions, skipped = entry["actions"], entry["skipped"]
+        skip_detail, error = entry["skip_detail"], entry["error"]
+        crashed = entry["crashed"]
+        if not isinstance(actions, list) or not all(
+            isinstance(action, str) for action in actions
+        ):
+            raise ValueError(f"isolate {name!r}: actions is not a list of names")
+        if skipped is not None and not (
+            isinstance(skipped, str) and skipped in public_action_probe.SKIP_REASONS
+        ):
+            raise ValueError(f"isolate {name!r}: unknown skip reason {skipped!r}")
+        if (skipped is None) != (skip_detail is None) or not isinstance(
+            skip_detail, (str, type(None))
+        ):
+            raise ValueError(f"isolate {name!r}: skip_detail does not match skipped")
+        if not isinstance(error, (str, type(None))):
+            raise ValueError(f"isolate {name!r}: error is not a message")
+        if not isinstance(crashed, (str, type(None))):
+            raise ValueError(f"isolate {name!r}: crashed is not a message")
+        if crashed is not None and (
+            actions or skipped is not None or error is not None
+        ):
+            raise ValueError(f"isolate {name!r}: a crashed isolate is something else")
+        if (skipped is not None or error is not None) and actions:
+            raise ValueError(
+                f"isolate {name!r}: a skipped or failed isolate lists actions"
+            )
+        if skipped is not None and error is not None:
+            raise ValueError(f"isolate {name!r}: both skipped and failed")
+        isolates[name] = dict(entry)
+    return status, isolates, None
+
+
+class IvyRunner:
+    """Runs Ivy's checker, compiler, model display and public-action probe.
+
+    Each call is one run on one file. One runner serves one host. It reads the
+    workspace when each run starts, so a resolver built after the runner is the
+    one a run stages through.
     """
 
     def __init__(
@@ -291,8 +442,25 @@ class IvyRunner:
         self._read_workspace = workspace
 
     def readiness(self) -> Readiness:
-        """Return whether this runner's interpreter can start each run, read now."""
+        """Return whether a check, a compile and a show can start here, read now."""
         return _readiness_of(self._interpreter)
+
+    def refusal(self, run: str) -> str | None:
+        """Return the sentence *run* would be refused with, asked now.
+
+        Unlike the sentence of :meth:`readiness`, it names only the module
+        *run* needs, whatever else does not import.
+
+        Args:
+            run: ``"check"``, ``"compile"`` or ``"show"``.
+
+        Returns:
+            None when *run* can start; otherwise the ``error_summary`` its
+            result would carry.
+        """
+        if self._interpreter.importable(_ENTRIES[run][0]):
+            return None
+        return _refusal_of(self._interpreter, [run])
 
     async def check(
         self,
@@ -326,8 +494,9 @@ class IvyRunner:
             how it ended and keeps what the partial output revealed.
         """
         tool = "ivy_check"
-        if not self._can_start("check"):
-            return self._cannot_run(tool, path)
+        refusal = self.refusal("check")
+        if refusal is not None:
+            return self._cannot_run(tool, path, refusal)
         args = []
         if not coi:
             args.append("coi=false")
@@ -364,7 +533,7 @@ class IvyRunner:
             summary = f"{run.message}. {summary}" if summary else run.message
         result = self._shape(
             run,
-            text.strip(),
+            _as_text(run.output_lines),
             diagnostics,
             summary,
             success=check_results["failed"] == 0,
@@ -393,7 +562,8 @@ class IvyRunner:
         included. When the folder cannot be prepared -- the workspace marker
         puts *path* in a layer the server has no folder linking it for -- the
         compiler never runs and the result is a failed run whose
-        ``error_summary`` gives the cause; it never raises.
+        ``staging_failed`` and ``error_summary`` give the cause; it never
+        raises.
 
         Args:
             path: The ``.ivy`` file to compile.
@@ -405,8 +575,9 @@ class IvyRunner:
             The run's result.
         """
         tool = "ivyc"
-        if not self._can_start("compile"):
-            return self._cannot_run(tool, path, target=target)
+        refusal = self.refusal("compile")
+        if refusal is not None:
+            return self._cannot_run(tool, path, refusal, target=target)
         args = [f"target={target}"]
         if isolate:
             args.append(f"isolate={isolate}")
@@ -447,7 +618,7 @@ class IvyRunner:
                 )
             finally:
                 folder.remove()
-            text = "\n".join(run.output_lines).strip()
+            text = _as_text(run.output_lines)
             diagnostics = parse_ivy_output(text)
 
         result = self._shape(
@@ -485,8 +656,9 @@ class IvyRunner:
             The run's result.
         """
         tool = "ivy_show"
-        if not self._can_start("show"):
-            return self._cannot_run(tool, path)
+        refusal = self.refusal("show")
+        if refusal is not None:
+            return self._cannot_run(tool, path, refusal)
         args = []
         if not coi:
             args.append("coi=false")
@@ -503,7 +675,7 @@ class IvyRunner:
             run = await self._launch(
                 "show", path, args, self._read_workspace(), timeout=timeout, slot=False
             )
-            text = "\n".join(run.output_lines).strip()
+            text = _as_text(run.output_lines)
             diagnostics = parse_ivy_output(text)
 
         result = self._shape(
@@ -512,8 +684,111 @@ class IvyRunner:
         self._log_completed(tool, result, {"filepath": path, "isolate": isolate})
         return result
 
-    def _can_start(self, run: str) -> bool:
-        return self._interpreter.importable(_ENTRIES[run][0])
+    async def probe(self, path: str, *, timeout: float = 120.0) -> dict[str, Any]:
+        """Return every isolate's public actions, as Ivy's checker would check them.
+
+        The public-action probe. One process loads the file once and walks the
+        checker's own per-isolate loop with no solver call; the child's code
+        and its result line are :mod:`ivy_lsp.core.public_action_probe`'s. The
+        file is opened as :meth:`check` opens it, through its staged copy.
+        Nothing is cached here. The caller reads readiness first: a probe
+        started where Ivy is not importable is ``unparseable``.
+
+        Args:
+            path: The ``.ivy`` file to probe.
+            timeout: Wall-clock seconds before the probe is killed.
+
+        Returns:
+            A dict with exactly these keys, whatever the status:
+
+            - ``status``, one of:
+
+              - ``"ok"``: the file loaded, and ``isolates`` holds every
+                isolate, including any whose ``create_isolate`` failed (see
+                ``error``).
+              - ``"timeout"``: the probe was killed at *timeout*. This wins
+                even over a result line printed before the kill.
+              - ``"load_failed"``: the module itself did not load. (Read as
+                FAIL ``diagnostic_error``, as a check reads a model that fails
+                to load.)
+              - ``"unparseable"``: the probe ended with no result line, or with
+                one that is not its shape: a crash, Ivy's usage exit, a missing
+                file, or a child from another revision. Never an empty success.
+            - ``isolates``: on ``ok``, ``{name: entry}``; otherwise ``{}``.
+              Every entry has exactly the keys ``actions``, ``skipped``,
+              ``skip_detail``, ``error`` and ``crashed``, and is one of four kinds:
+
+              - checkable: ``actions`` lists the isolate's public actions as
+                sorted bare names (``ext:`` stripped); the other four are
+                None.
+              - skipped, because the checker never checks an action there:
+                ``actions`` is ``[]``, ``skipped`` is a key of
+                :data:`~ivy_lsp.core.public_action_probe.SKIP_REASONS`
+                (``extract``, ``trusted``, ``isolate_proof``, or ``method`` for
+                a non-``ic`` method such as ``mc``), and ``skip_detail`` is the
+                phrase to quote, naming the method for ``method``.
+              - failed: ``actions`` is ``[]`` and ``error`` is Ivy's own error,
+                which ``create_isolate`` raised, or printed before it exited,
+                for this isolate alone. It is not in ``diagnostics``;
+                :func:`parse_ivy_output` reads it.
+              - crashed: ``actions`` is ``[]`` and ``crashed`` is the exception
+                of Python's that ``create_isolate`` died on for this isolate
+                alone, or says how Ivy exited there with no error printed. It
+                says nothing of the model.
+
+              Under ``#lang ivy1.7`` the isolate ``this`` is always present and
+              never skipped.
+            - ``message``: None on ``ok``. Otherwise one sentence saying what
+              happened; on ``load_failed`` it carries Ivy's error.
+            - ``diagnostics``: :func:`parse_ivy_output` of the output with the
+              result line excluded (Ivy's warnings on ``ok``, its error on
+              ``load_failed``).
+            - ``duration_seconds``: wall-clock seconds, to 0.01.
+            - ``raw_output_tail``: the output's last lines, result line
+              excluded, from the first traceback on where that is more.
+        """
+        with timed_phase(
+            log,
+            category=LogCategory.PERFORMANCE,
+            phase="verification",
+            name="public_action_probe",
+            channel="tool",
+            payload={"filepath": path},
+        ):
+            where = self._read_workspace()
+            staged = resolve_staging_path(
+                path, where.staging_dir, resolver=where.resolver
+            )
+            argv = [
+                self._interpreter.executable,
+                "-c",
+                f"import sys; from {public_action_probe.__name__} import main; "
+                "sys.exit(main())",
+                os.path.basename(staged),
+            ]
+            run = await self._interpreter.run(
+                argv,
+                cwd=os.path.dirname(staged),
+                env=None,
+                timeout=timeout,
+                slot=True,
+                name="public_action_probe",
+            )
+
+        result = _probe_result(run)
+        log_phase(
+            log,
+            category=LogCategory.DIAGNOSTIC,
+            phase="verification",
+            message="public-action probe completed",
+            data={
+                "filepath": path,
+                "status": result["status"],
+                "isolate_count": len(result["isolates"]),
+            },
+            level=logging.INFO,
+        )
+        return result
 
     async def _launch(
         self,
@@ -576,13 +851,17 @@ class IvyRunner:
             "raw_output": "",
             "duration_seconds": 0.0,
             "timed_out": False,
+            "exit_message": "",
             "cannot_run": False,
             "check_results": None,
             "target": target,
+            "staging_failed": cause,
         }
 
-    def _cannot_run(self, tool: str, path: str, target: str | None = None) -> RunResult:
-        refusal = self.readiness()["refusal"] or ""
+    @staticmethod
+    def _cannot_run(
+        tool: str, path: str, refusal: str, target: str | None = None
+    ) -> RunResult:
         log_phase(
             log,
             category=LogCategory.DIAGNOSTIC,
@@ -599,9 +878,11 @@ class IvyRunner:
             "raw_output": "",
             "duration_seconds": 0.0,
             "timed_out": False,
+            "exit_message": "",
             "cannot_run": True,
             "check_results": None,
             "target": target,
+            "staging_failed": None,
         }
 
     @staticmethod
@@ -625,9 +906,11 @@ class IvyRunner:
             "raw_output": raw_output,
             "duration_seconds": round(run.duration, 2),
             "timed_out": run.timed_out,
+            "exit_message": run.message,
             "cannot_run": False,
             "check_results": check_results,
             "target": target,
+            "staging_failed": None,
         }
 
     @staticmethod

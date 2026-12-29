@@ -9,37 +9,12 @@ from __future__ import annotations
 
 import json
 import shutil
-import sys
-from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
-from unittest.mock import MagicMock
 
 import pytest
 import yaml
 
-IVY_ROOT = Path(__file__).resolve().parent.parent
-if str(IVY_ROOT) not in sys.path:
-    sys.path.insert(0, str(IVY_ROOT))
-
-
-@dataclass
-class MockToolContext:
-    root: str
-    active_workspace: Any = None
-    workspace_groups: dict = field(default_factory=dict)
-    include_resolver: Any = field(default_factory=MagicMock)
-
-    def build_context_metadata(self) -> dict:
-        """Minimal mock matching ToolContext.build_context_metadata()."""
-        ctx: dict = {}
-        ws = self.active_workspace
-        if ws is None or not getattr(ws, "active_group", None):
-            return ctx
-        ctx["workspace"] = ws.active_group
-        ctx["layers"] = sorted(ws.active_layers)
-        ctx["set_by"] = getattr(ws, "set_by", "unknown")
-        return ctx
+from tests.helpers.workflow_state_tool import MockToolContext, registered_workflow_state
 
 
 def _make_ctx_with_protocol(tmp_path: Path, protocol: str) -> MockToolContext:
@@ -49,30 +24,10 @@ def _make_ctx_with_protocol(tmp_path: Path, protocol: str) -> MockToolContext:
     return MockToolContext(root=str(tmp_path))
 
 
-def _register_and_capture(ctx: MockToolContext):
-    from ivy_lsp.mcp.tools.workflow_state import register_workflow_state_tools
-
-    mcp = MagicMock()
-    tool_fn = None
-
-    def capture_tool():
-        def decorator(fn):
-            nonlocal tool_fn
-            tool_fn = fn
-            return fn
-
-        return decorator
-
-    mcp.tool = capture_tool
-    register_workflow_state_tools(mcp, ctx)
-    assert tool_fn is not None
-    return tool_fn
-
-
 @pytest.fixture
 def workflow_tool(tmp_path):
     ctx = _make_ctx_with_protocol(tmp_path, "bgp")
-    tool_fn = _register_and_capture(ctx)
+    tool_fn = registered_workflow_state(ctx)
     return tool_fn, ctx, tmp_path
 
 

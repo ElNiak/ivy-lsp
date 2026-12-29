@@ -252,7 +252,7 @@ class TestCompiledModelCommand:
 
     def test_a_changed_include_reads_as_no_cached_compilation(self, tmp_path):
         """The command serves a compile only while its include closure holds."""
-        from test_compile_queue_manager import _queue
+        from tests.helpers.compile_queue import compile_queue
 
         lib = tmp_path / "lib.ivy"
         lib.write_text("#lang ivy1.7\ntype l\n")
@@ -261,7 +261,7 @@ class TestCompiledModelCommand:
         top.write_text(source)
         params = FakeParams(uri=top.as_uri())
         server, handler = self._setup_server()
-        with _queue(timeout=5.0) as (mgr, h):
+        with compile_queue(timeout=5.0) as (mgr, h):
             server.compiler_manager = mgr
             h.plan(str(top), finish_after=0.0)
             mgr.compile_sync(source, str(top))

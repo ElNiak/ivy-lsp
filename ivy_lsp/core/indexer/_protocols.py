@@ -30,7 +30,13 @@ class WorkspaceIndexerHost(Protocol):
     _exports_lock: threading.Lock
     _reindex_lock: threading.Lock
     _scope_recompute_lock: threading.Lock
+    _navigation_locks: Dict[str, threading.Lock]
+    _navigation_guard: threading.Lock
     _stop_requested: threading.Event
+
+    # -- Rows parsed for navigation alone (written under _navigation_guard) --
+    _navigation_rows: Dict[str, Optional[List["IvySymbol"]]]
+    _navigation_writes: Dict[str, int]
 
     # -- Re-index bookkeeping (guarded by _reindex_lock) --
     _reindex_generations: Dict[str, int]
@@ -68,15 +74,18 @@ class WorkspaceIndexerHost(Protocol):
     def _clear_source_cache(self) -> None: ...
     def _wire_requirement_graph(self) -> None: ...
     def _compute_test_scopes(self, dirty_files: Optional[set] = None) -> None: ...
+
     def _extract_file_requirements(
         self, filepath: str, result: Any, source: str
     ) -> bool: ...
+
     def _extract_file_exports_imports(
         self, filepath: str, result: Any, source: str
     ) -> None: ...
     def _extract_includes(self, source: str) -> List[str]: ...
     def _read_for_index(self, filepath: str) -> Optional[str]: ...
     def _parse_for_index(self, filepath: str, source: str) -> "ParsedFile": ...
+
     def _write_parsed_file(
         self, filepath: str, parsed: Optional["ParsedFile"]
     ) -> None: ...

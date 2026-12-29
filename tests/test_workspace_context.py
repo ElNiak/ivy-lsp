@@ -4,24 +4,31 @@ from __future__ import annotations
 
 import builtins
 import dataclasses
-import gzip
 import io
 import json
 import os
-import pickle
+import subprocess
+import sys
 import time
 
 import pytest
+from _protocol_tree import write_gzip_pickle
 
+from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel
+from ivy_lsp.core.semantic.model import SemanticModel
+from ivy_lsp.core.semantic.nodes import TypeNode
 from ivy_lsp.core.workspace.context import (
-    FileChange,
+    NO_STORED_INDEX,
     ProtocolIndex,
     StalenessInfo,
     WorkspaceContext,
     _load_json,
     _load_pickle,
+    read_stored_manifests,
 )
 from ivy_lsp.lsp.index_builder import INDEX_FORMAT_VERSION
+from ivy_lsp.mcp.model_builder import stored_index_faults
+from tests.helpers.mcp_child import ivy_lsp_root
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -105,12 +112,6 @@ def _make_includes_json(index_dir, edges):
 def _make_exports_json(index_dir, exports_data):
     """Write an exports.json file."""
     (index_dir / "exports.json").write_text(json.dumps(exports_data))
-
-
-def _make_pickle_gz(path, obj):
-    """Write a gzipped pickle file."""
-    with gzip.open(str(path), "wb") as f:
-        pickle.dump(obj, f, protocol=pickle.HIGHEST_PROTOCOL)
 
 
 # ---------------------------------------------------------------------------
@@ -529,12 +530,13 @@ class TestCorruptPickleRecovery:
     def test_valid_pickle_loads(self, ws):
         """Valid pickle.gz loads correctly."""
         index_dir = _make_manifest(ws, "quic")
-        model_data = {"nodes": ["a", "b"], "edges": []}
-        _make_pickle_gz(index_dir / "semantic_model.pickle.gz", model_data)
+        model = SemanticModel()
+        model.add_node(TypeNode("t", "t", "t", "types.ivy", 1))
+        write_gzip_pickle(index_dir / "semantic_model.pickle.gz", model)
 
         ctx = WorkspaceContext.load(str(ws))
         idx = ctx.protocol_indexes["quic"]
-        assert idx.semantic_model == model_data
+        assert idx.semantic_model.get_node("t") == model.get_node("t") is not None
 
     def test_missing_pickle_is_none(self, ws):
         """Missing pickle file -> field is None (not an error)."""
@@ -679,9 +681,9 @@ class TestLoadPickleHelper:
 
     def test_valid_pickle(self, tmp_path):
         p = tmp_path / "obj.pickle.gz"
-        obj = {"key": [1, 2, 3]}
-        _make_pickle_gz(p, obj)
-        assert _load_pickle(str(p), "test", "proto") == obj
+        write_gzip_pickle(p, ScopedRequirementModel())
+        loaded = _load_pickle(str(p), "requirement_graph", "proto")
+        assert isinstance(loaded, ScopedRequirementModel)
 
     def test_missing_pickle(self, tmp_path):
         assert _load_pickle(str(tmp_path / "nope.pickle.gz"), "test", "proto") is None
@@ -782,3 +784,91 @@ class TestFileChangeStaleness:
         }
         info = WorkspaceContext._check_staleness(manifest, str(tmp_path))
         assert info.file_changes[0].cached_sha256 is None
+
+
+class TestAClosedFolderIsTheReason:
+    """A protocol whose files a closed folder hides says which folder to open."""
+
+    @pytest.fixture
+    def folder(self, tmp_path):
+        """A protocol's folder with its one source in ``src/``."""
+        folder = tmp_path / "protocol-testing" / "quic"
+        (folder / "src").mkdir(parents=True)
+        (folder / "src" / "types.ivy").write_text("#lang ivy1.7\ntype t\n")
+        return folder
+
+    @staticmethod
+    def _told(folder):
+        return f"{folder} cannot be read or entered. Change its permissions."
+
+    @pytest.mark.parametrize("closed", ["", "src"], ids=["whole", "its-folder"])
+    def test_a_protocol_without_a_stored_index(self, folder, tmp_path, closed):
+        """No build can give it one before the folder is open."""
+        shut = folder / closed
+        shut.chmod(0)
+        try:
+            [stored] = read_stored_manifests(str(tmp_path))
+        finally:
+            shut.chmod(0o755)
+        assert stored.refusal == self._told(shut)
+        assert stored.protocol in stored_index_faults([stored])
+
+        [stored] = read_stored_manifests(str(tmp_path))
+        assert stored.refusal == NO_STORED_INDEX
+
+    def test_an_index_that_lists_no_file(self, folder, tmp_path, caplog):
+        _make_manifest(tmp_path, "quic", files_meta={}, with_source=False)
+        shut = folder / "src"
+        shut.chmod(0)
+        try:
+            [stored] = read_stored_manifests(str(tmp_path))
+            loaded = WorkspaceContext.load(str(tmp_path)).protocol_indexes["quic"]
+        finally:
+            shut.chmod(0o755)
+        assert (stored.staleness, stored.reason) == ("stale_major", self._told(shut))
+        assert loaded.staleness.reason == self._told(shut)
+        told = f"protocol quic is out of date: {self._told(shut)}"
+        [line] = [m for m in caplog.messages if "is out of date" in m]
+        assert line.endswith(told), "no build can help before the folder is open"
+
+        [stored] = read_stored_manifests(str(tmp_path))
+        assert (stored.staleness, stored.reason) == ("stale_major", None)
+
+    def test_a_closed_folder_that_is_excluded_is_no_reason(self, folder, tmp_path):
+        """No build looks into it, so opening it would change nothing."""
+        marker = {"version": 3, "exclude_paths": ["protocol-testing/quic/src"]}
+        (tmp_path / ".ivyworkspace").write_text(json.dumps(marker))
+        (folder / "src").chmod(0)
+        try:
+            assert read_stored_manifests(str(tmp_path)) == []
+        finally:
+            (folder / "src").chmod(0o755)
+
+    def test_a_load_without_the_optional_mcp_package(self, folder, tmp_path):
+        """The Language Server loads the indexes too, and needs no MCP package."""
+        _make_manifest(tmp_path, "quic", files_meta={}, with_source=False)
+        for name in ("apt", "tls"):
+            _make_manifest(tmp_path, name, files_meta={"a.ivy": {}})
+        script = (
+            "import sys\n"
+            "sys.modules['mcp'] = None\n"
+            "from ivy_lsp.core.workspace.context import WorkspaceContext\n"
+            "loaded = WorkspaceContext.load(sys.argv[1])\n"
+            "print(sorted(loaded.protocol_indexes), loaded.indexes_loaded())\n"
+            "print(loaded.protocol_indexes['quic'].staleness.reason)\n"
+        )
+        shut = folder / "src"
+        shut.chmod(0)
+        try:
+            run = subprocess.run(
+                [sys.executable, "-c", script, str(tmp_path)],
+                capture_output=True,
+                text=True,
+                env={**os.environ, "PYTHONPATH": ivy_lsp_root()},
+            )
+        finally:
+            shut.chmod(0o755)
+        assert run.returncode == 0, run.stderr
+        loaded, reason = run.stdout.splitlines()
+        assert loaded == "['apt', 'quic', 'tls'] True"
+        assert str(shut) in reason

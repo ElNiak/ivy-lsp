@@ -23,11 +23,13 @@ edges, the stored scopes and the scopes in the stored requirement graph hold the
 Another protocol's export lines count towards a stored scope's kind and its actions; their row is not
 stored. The manifest lists every file outside the protocol that the stored graph names, with its
 modification time and digest, beside the protocol's own files, and both staleness checks count a
-removed or changed one, in their total as in their changes. A file outside the workspace root is left
-out and logged. A stored scope loads with canonical absolute paths. (Since 2026-10-24 a stored index
-holds its test scopes only in its requirement graph, whose readers canonicalize their paths, and no
-`scopes/` folder is written or read; that change kept the format number.) The stored-index format
-number is raised.
+removed or changed one, in their total as in their changes. A file outside the workspace root and
+outside every protocol is left out and logged; one of a protocol whose folder is a link is stored by
+the link's path (`../quic/...`), wherever the link leads. A file of a standard library inside the
+workspace root keeps its real place there, also where a protocol's link leads to it. A stored scope
+loads with canonical absolute paths. (Since 2026-10-24 a stored index holds its test scopes only in
+its requirement graph, whose readers canonicalize their paths, and no `scopes/` folder is written or
+read; that change kept the format number.) The stored-index format number is raised.
 
 **Alternatives not taken.**
 
@@ -52,7 +54,7 @@ protocol's index is loaded too: its export rows come from its own index. A chang
 protocol's file, or to a standard-library file, that a stored graph names makes the including
 protocol's index stale. A new file that would win a resolution elsewhere is not noticed until a
 rebuild, as inside one protocol. With the standard library installed outside the workspace root, a
-stored graph holds none of its files, while a scan's does. A tool's `scope=` argument reads a stored
-scope by the same absolute paths it compares files with. (Since 2026-10-24 no MCP tool takes `scope=`:
-a test is named by its path, and its closure is read from the requirement graph.) Stored indexes of
-the previous format are not loaded and must be rebuilt.
+stored graph holds none of its files, unless a protocol's link leads to them, while a scan's does. A
+tool's `scope=` argument reads a stored scope by the same absolute paths it compares files with.
+(Since 2026-10-24 no MCP tool takes `scope=`: a test is named by its path, and its closure is read
+from the requirement graph.) Stored indexes of the previous format are not loaded and must be rebuilt.

@@ -9,6 +9,7 @@ Covers:
 - LRU cache eviction
 """
 
+import asyncio
 import json
 import sys
 import types
@@ -17,7 +18,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 import yaml
 
-from tests.helpers.mcp_helpers import extract_text, get_mcp_app
+from ivy_lsp.infra.progress import progress
+from tests.helpers.mcp_helpers import CapturingMcp, extract_text, get_mcp_app
+from tests.helpers.run_result import run_result
+from tests.helpers.scripted_interpreter import ScriptedInterpreter
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -26,7 +30,7 @@ from tests.helpers.mcp_helpers import extract_text, get_mcp_app
 # ivy_verify gates on ivy.ivy_check being importable (Engine Landing 19), not
 # on a console script on PATH; patching it makes these tests independent of
 # whether the test interpreter has Ivy.
-_IMPORTABLE_PATCH = "ivy_lsp.mcp.tools.verification.ivy_entry_importable"
+_IMPORTABLE_PATCH = "ivy_lsp.core.ivy_run.ServerInterpreter.importable"
 
 
 # ---------------------------------------------------------------------------
@@ -65,20 +69,6 @@ class TestCacheMaxSize:
 # ---------------------------------------------------------------------------
 
 
-class _CapturingMcp:
-    """Captures the handlers ``register_verification_tools`` registers."""
-
-    def __init__(self) -> None:
-        self.tools: dict = {}
-
-    def tool(self, *args, **kwargs):
-        def _decorator(fn):
-            self.tools[fn.__name__] = fn
-            return fn
-
-        return _decorator
-
-
 class TestCompileRunsNatively:
     @pytest.mark.asyncio
     async def test_a_context_carrying_an_executor_still_compiles_natively(
@@ -100,20 +90,14 @@ class TestCompileRunsNatively:
         ctx = ToolContext(root=str(tmp_path))
         ctx.executor = executor
         ctx.base_path = str(tmp_path)
-        mcp = _CapturingMcp()
+        mcp = CapturingMcp()
         verification.register_verification_tools(mcp, ctx)
 
-        native = {
-            "success": True,
-            "diagnostics": [],
-            "diagnostic_count": 0,
-            "error_summary": "",
-            "raw_output": "",
-        }
+        native = run_result(target="test")
         with (
             patch(_IMPORTABLE_PATCH, return_value=True),
             patch(
-                "ivy_lsp.mcp.tools.verification.shared_ivy_compile",
+                "ivy_lsp.core.ivy_run.IvyRunner.compile",
                 new_callable=AsyncMock,
                 return_value=native,
             ) as native_compile,
@@ -127,6 +111,256 @@ class TestCompileRunsNatively:
         assert data["success"] is True
         assert "fallback" not in data
         assert "fallback_reason" not in data
+
+
+# ---------------------------------------------------------------------------
+# The three tools run Ivy through one runner
+# ---------------------------------------------------------------------------
+
+_CHECK_REPLY = [
+    "success",
+    "diagnostics",
+    "diagnostic_count",
+    "error_summary",
+    "check_results",
+    "raw_output",
+    "duration_seconds",
+]
+_COMPILE_REPLY = [
+    "success",
+    "diagnostics",
+    "diagnostic_count",
+    "error_summary",
+    "raw_output",
+    "target",
+    "duration_seconds",
+    "exit_message",
+]
+_SHOW_REPLY = [
+    "success",
+    "diagnostics",
+    "diagnostic_count",
+    "error_summary",
+    "raw_output",
+    "duration_seconds",
+]
+
+
+def _tools_on(interpreter, tmp_path) -> dict:
+    """Register the tools with every Ivy run on the scripted interpreter.
+
+    The workspace has a staging root and no layer, so each run opens the file
+    through the root's copy.
+    """
+    from ivy_lsp.mcp.context import ToolContext
+    from ivy_lsp.mcp.tools import verification
+
+    async def _no_graph(timeout: float = 0.0):
+        return None
+
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    for folder in (tmp_path, staging):
+        (folder / "model.ivy").write_text("#lang ivy1.7\n")
+    ctx = ToolContext(root=str(tmp_path), staging_dir=str(staging))
+    ctx.get_req_graph_or_none = _no_graph
+    mcp = CapturingMcp()
+    with patch.object(verification, "ServerInterpreter", return_value=interpreter):
+        verification.register_verification_tools(mcp, ctx)
+    return mcp.tools
+
+
+async def _call_on(interpreter, tmp_path, tool: str, **kwargs) -> dict:
+    """Call *tool* on ``model.ivy``, every Ivy run on the scripted interpreter."""
+    handler = _tools_on(interpreter, tmp_path)[tool]
+    result = await handler(relative_path="model.ivy", **kwargs)
+    return getattr(result, "structuredContent", result)
+
+
+@pytest.mark.parametrize(
+    "tool, kwargs, arguments, keys",
+    [
+        (
+            "ivy_verify",
+            {"isolate": "iso", "action": "send", "seed": 7, "compact": False},
+            ["isolate=iso", "action=send", "seed=7"],
+            _CHECK_REPLY,
+        ),
+        ("ivy_verify", {"compact": False}, [], _CHECK_REPLY),
+        (
+            "ivy_compile",
+            {"target": "repl", "isolate": "iso"},
+            ["target=repl", "isolate=iso"],
+            _COMPILE_REPLY,
+        ),
+        ("ivy_model_info", {"isolate": "iso"}, ["isolate=iso"], _SHOW_REPLY),
+        ("ivy_model_info", {}, ["coi=false"], _SHOW_REPLY),
+    ],
+)
+async def test_a_tool_runs_ivy_through_the_runner_and_keeps_its_reply(
+    tmp_path, tool, kwargs, arguments, keys
+):
+    """The command line it starts, and the run's keys its reply opens with."""
+    interpreter = ScriptedInterpreter("OK")
+
+    data = await _call_on(interpreter, tmp_path, tool, **kwargs)
+
+    (call,) = interpreter.calls
+    assert call.argv[3:] == [*arguments, "model.ivy"]
+    if tool != "ivy_compile":
+        assert call.cwd == str(tmp_path / "staging")
+    assert list(data)[: len(keys)] == keys
+    assert {"timed_out", "cannot_run", "staging_failed"}.isdisjoint(data)
+    assert ("exit_message" in data) is (tool == "ivy_compile")
+
+
+async def test_a_run_reads_the_resolver_the_context_holds_when_it_starts(tmp_path):
+    """A resolver set after registration is the one the next run stages through."""
+    from ivy_lsp.mcp.context import ToolContext
+    from ivy_lsp.mcp.tools import verification
+
+    layer = tmp_path / "layer"
+    layer.mkdir()
+    for folder in (tmp_path, layer):
+        (folder / "model.ivy").write_text("#lang ivy1.7\n")
+    interpreter = ScriptedInterpreter("OK")
+    ctx = ToolContext(root=str(tmp_path))
+    mcp = CapturingMcp()
+    with patch.object(verification, "ServerInterpreter", return_value=interpreter):
+        verification.register_verification_tools(mcp, ctx)
+
+    ctx.include_resolver = types.SimpleNamespace(
+        file_to_layer={str((tmp_path / "model.ivy").resolve()): "p"},
+        partition_staging={"p": str(layer)},
+    )
+    await mcp.tools["ivy_verify"](relative_path="model.ivy", isolate="this")
+
+    assert [call.cwd for call in interpreter.calls] == [str(layer)]
+
+
+@pytest.mark.parametrize("tool", ["ivy_verify", "ivy_compile"])
+async def test_a_reply_says_a_run_was_killed_at_its_timeout(tmp_path, tool):
+    interpreter = ScriptedInterpreter(
+        ok=False, message="Timed out after 9.0s", timed_out=True
+    )
+
+    data = await _call_on(interpreter, tmp_path, tool)
+
+    assert data["timed_out"] is True
+    assert data["outcome"]["reason"] == "timeout"
+
+
+async def test_a_compile_reply_says_its_folder_could_not_be_prepared(tmp_path):
+    from ivy_lsp.core import ivy_run
+    from ivy_lsp.core.compile_folder import CompileFolder
+
+    interpreter = ScriptedInterpreter()
+    refused = CompileFolder(failure="disk full")
+    with patch.object(ivy_run, "prepare_compile_folder", return_value=refused):
+        data = await _call_on(interpreter, tmp_path, "ivy_compile")
+
+    assert interpreter.calls == []
+    assert data["staging_failed"] == "disk full"
+    assert data["outcome"]["reason"] == "staging_failed"
+
+
+_ENTRY_OF = {
+    "ivy_verify": "ivy_check",
+    "ivy_compile": "ivy_to_cpp",
+    "ivy_model_info": "ivy_show",
+}
+
+
+@pytest.mark.parametrize("tool, module", _ENTRY_OF.items())
+async def test_a_tool_is_refused_only_for_its_own_ivy_module(tmp_path, tool, module):
+    """The two modules it does not start may be missing: the tool still runs."""
+    others = set(_ENTRY_OF.values()) - {module}
+    interpreter = ScriptedInterpreter("OK", missing=others)
+
+    data = await _call_on(interpreter, tmp_path, tool)
+
+    assert [call.name for call in interpreter.calls] == [
+        "ivyc" if tool == "ivy_compile" else module
+    ]
+    assert data["success"] is True
+
+
+async def test_a_refusal_names_every_module_that_does_not_import(tmp_path):
+    interpreter = ScriptedInterpreter(missing={"ivy_check", "ivy_show"})
+
+    data = await _call_on(interpreter, tmp_path, "ivy_verify")
+
+    assert interpreter.calls == []
+    assert data["outcome"]["reason"] == "environment_missing"
+    assert data["message"] == (
+        "Ivy cannot run here: ivy.ivy_check, ivy.ivy_show are not importable by "
+        "this server's interpreter (/scripted/bin/python), and every Ivy run starts "
+        "in that interpreter, so Ivy must be installed into it."
+    )
+
+
+class _InterpreterLosingIvy(ScriptedInterpreter):
+    """Ivy imports when a tool reads readiness, and is gone when its run starts.
+
+    Attributes:
+        losing: The module that goes missing after its first reading, or None.
+    """
+
+    def __init__(self, losing: str) -> None:
+        super().__init__("OK")
+        self.losing: str | None = losing
+        self._readings = 0
+
+    def importable(self, module: str) -> bool:
+        if module == self.losing:
+            self._readings += 1
+            if self._readings > 1:
+                self.missing.add(module)
+        return super().importable(module)
+
+
+@pytest.mark.parametrize(
+    "tool, kwargs",
+    [
+        ("ivy_verify", {}),
+        ("ivy_verify", {"isolate": "iso"}),
+        ("ivy_verify", {"isolate": "iso", "action": "send"}),
+        ("ivy_compile", {}),
+        ("ivy_model_info", {}),
+    ],
+)
+async def test_a_run_that_finds_ivy_gone_answers_as_the_gate_does(
+    tmp_path, tool, kwargs
+):
+    """Nothing started, so the reply is the refusal, never a run cut short."""
+    for name in ("gate", "run"):
+        (tmp_path / name).mkdir()
+    gated = ScriptedInterpreter(missing={_ENTRY_OF[tool]})
+    refusal = await _call_on(gated, tmp_path / "gate", tool, **kwargs)
+    interpreter = _InterpreterLosingIvy(_ENTRY_OF[tool])
+
+    data = await _call_on(interpreter, tmp_path / "run", tool, **kwargs)
+
+    assert interpreter.calls == []
+    assert (data["outcome"]["status"], data["outcome"]["reason"]) == (
+        "ERROR",
+        "environment_missing",
+    )
+    assert data == refusal
+
+
+async def test_a_verify_that_finds_ivy_gone_holds_up_no_later_call(tmp_path):
+    """Its in-flight slot is released: the same call runs at once, Ivy back."""
+    interpreter = _InterpreterLosingIvy("ivy_check")
+    verify = _tools_on(interpreter, tmp_path)["ivy_verify"]
+    await verify(relative_path="model.ivy")
+    assert interpreter.calls == []
+
+    interpreter.losing = None
+    interpreter.missing.clear()
+    await asyncio.wait_for(verify(relative_path="model.ivy"), timeout=10)
+
+    assert len(interpreter.calls) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -253,6 +487,8 @@ def _verify_result(summary):
         },
         "raw_output": "",
         "duration_seconds": 0.5,
+        "timed_out": False,
+        "cannot_run": False,
     }
 
 
@@ -278,7 +514,7 @@ class TestVerifyJournalsResult:
             {"name": "iso_b", "passed": 0, "failed": 1, "by_type": {}},
         ]
         with patch(
-            "ivy_lsp.mcp.tools.verification.shared_ivy_check",
+            "ivy_lsp.core.ivy_run.IvyRunner.check",
             new_callable=AsyncMock,
             return_value=_verify_result(summary),
         ):
@@ -294,6 +530,9 @@ class TestVerifyJournalsResult:
                         )
                     )
                 )
+                # The first run's record ages out (progress_retention), so the
+                # second call is the verify cache's hit, not a recovery.
+                progress.clear()
                 second = json.loads(
                     extract_text(
                         await mcp.call_tool(
@@ -322,7 +561,7 @@ class TestVerifyJournalsResult:
         mcp = get_mcp_app(workspace_root=str(tmp_path))
         summary = [{"name": "iso_a", "passed": 1, "failed": 0, "by_type": {}}]
         with patch(
-            "ivy_lsp.mcp.tools.verification.shared_ivy_check",
+            "ivy_lsp.core.ivy_run.IvyRunner.check",
             new_callable=AsyncMock,
             return_value=_verify_result(summary),
         ):
@@ -357,7 +596,7 @@ class TestVerifyJournalsResult:
         mcp = get_mcp_app(workspace_root=str(tmp_path))
         summary = [{"name": "iso_a", "passed": 1, "failed": 0, "by_type": {}}]
         with patch(
-            "ivy_lsp.mcp.tools.verification.shared_ivy_check",
+            "ivy_lsp.core.ivy_run.IvyRunner.check",
             new_callable=AsyncMock,
             return_value=_verify_result(summary),
         ):
@@ -411,6 +650,8 @@ def _failing_result_with_counterexample():
         },
         "raw_output": _CEX_OUTPUT,
         "duration_seconds": 0.5,
+        "timed_out": False,
+        "cannot_run": False,
     }
 
 
@@ -430,7 +671,7 @@ class TestCompactKeepsCounterexample:
         mcp = get_mcp_app(workspace_root=str(tmp_path))
 
         with patch(
-            "ivy_lsp.mcp.tools.verification.shared_ivy_check",
+            "ivy_lsp.core.ivy_run.IvyRunner.check",
             new_callable=AsyncMock,
             return_value=_failing_result_with_counterexample(),
         ):

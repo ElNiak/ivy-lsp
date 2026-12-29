@@ -16,8 +16,8 @@ function records its range sort as its return sort; a relation records none; an
 action keeps its return as written. A node's arity is the number of parameters read.
 A row whose reading recorded no keyword converts as it always has.
 
-The ``RETURNS_TYPE`` edge reads the sort after a return clause's last colon, and the
-hover the model answers when no row does writes Ivy's syntax.
+A call in a monitor's body is a call by the action it watches, and the hover the
+model answers when no row does writes Ivy's syntax.
 """
 
 import os
@@ -310,7 +310,7 @@ def _cases():
 
 
 class TestEachKeywordOnEachReading:
-    """One node per declaration, its kind from the keyword, its parts from the detail."""
+    """A node per declaration, its kind from the keyword, its parts from the detail."""
 
     @_cases()
     def test_the_node_reads_as_its_declaration(self, body, name, tier, want):
@@ -395,7 +395,7 @@ class TestMonitorRows:
 
 
 class TestTheLexerLine:
-    """The lexer scan's source line is read only when it states the row's declaration."""
+    """The lexer scan's source line is read only if it states the row's declaration."""
 
     def test_a_row_nested_on_its_parents_line_reads_no_parameters(self):
         rows = _rows("object o = { relation q(X:t) }", LEXER_SCAN)
@@ -443,54 +443,20 @@ def _edges(model, node, edge_type):
 
 
 class TestEdges:
-    """RETURNS_TYPE reads the sort after the clause's last colon; MONITORS stays."""
+    """A monitor's call is a call by the action it watches, not by its body."""
 
-    def test_an_undotted_return_sort_gets_its_edge(self, tmp_path):
-        model, path = _built(
+    def test_a_generated_bodys_call_is_a_call_by_its_action(self, tmp_path):
+        model, _ = _built(
             tmp_path,
-            "type endpoint_id\naction send(x:t) returns (pid:endpoint_id) = {\n}",
+            "action log(x:t)\naction send(x:t) = {\n}\n"
+            "after send {\n    call log(x)\n}",
         )
         (send,) = _nodes(model, "send")
-        assert _edges(model, send, SemanticEdgeType.RETURNS_TYPE) == [
-            f"{path}:3:endpoint_id:type"
-        ]
-
-    def test_a_functions_range_sort_gets_its_edge(self, tmp_path):
-        model, path = _built(tmp_path, "function f(X:t) : t")
-        (f,) = _nodes(model, "f")
-        assert _edges(model, f, SemanticEdgeType.RETURNS_TYPE) == [f"{path}:2:t:type"]
-
-    def test_a_dotted_return_sort_keeps_its_edge(self, tmp_path):
-        model, path = _built(
-            tmp_path,
-            "object packet = {\n    type quic_packet\n}\n"
-            "action recv returns (ppkt:packet.quic_packet) = {\n}",
-        )
-        (recv,) = _nodes(model, "recv")
-        assert _edges(model, recv, SemanticEdgeType.RETURNS_TYPE) == [
-            f"{path}:4:packet.quic_packet:type"
-        ]
-
-    def test_an_aliased_sort_gets_its_parameter_edge(self, tmp_path):
-        model, path = _built(tmp_path, "alias aid = t\naction a(x:aid)")
-        (action,) = _nodes(model, "a")
-        assert _edges(model, action, SemanticEdgeType.HAS_PARAM) == [
-            f"{path}:3:aid:type"
-        ]
-
-    def test_a_generated_body_still_monitors_its_action(self, tmp_path):
-        model, path = _built(tmp_path, "action send(x:t) = {\n}\nafter send {\n}")
-        (send,) = _nodes(model, "send")
+        (log,) = _nodes(model, "log")
         (body,) = _nodes(model, "send[afterN]")
-        assert send.line == 3
-        assert _edges(model, body, SemanticEdgeType.MONITORS) == [send.id]
-
-    def test_an_object_contains_its_action_not_a_monitor_of_it(self, tmp_path):
-        model, path = _built(
-            tmp_path, "object o = {\n    action c(x:t)\n}\nafter o.c {\n}"
-        )
-        (o,) = _nodes(model, "o")
-        assert _edges(model, o, SemanticEdgeType.CONTAINS) == [f"{path}:4:o.c:symbol"]
+        assert send.line == 4
+        assert _edges(model, send, SemanticEdgeType.CALLS) == [log.id]
+        assert model.get_outgoing(body.id) == []
 
 
 def _fallback_hover(body, word):
@@ -512,6 +478,38 @@ def _fallback_hover(body, word):
     )
     assert hover is not None
     return hover.contents.value
+
+
+@pytest.mark.parametrize("tier", [PARSER, LEXER_SCAN, REGULAR_EXPRESSION_SCAN])
+def test_every_row_carries_tier_2_and_outlives_a_tier_1(tier):
+    """One label, whichever reading made the row; Tier 1 replaces only its own."""
+    model = _model(_rows("action send(x:t)", tier), tier)
+
+    model.update_file(FILENAME, [], [], "tier1")
+
+    [send], [sort] = _nodes(model, "send"), _nodes(model, "t")
+    assert (type(send), type(sort)) == (SymbolNode, TypeNode)
+    assert (send.tier, sort.tier) == ("tier2", "tier2")
+
+
+def test_a_row_read_by_its_detail_carries_tier_2_too():
+    """A row that records no keyword, one of each kind the detail tells apart."""
+    kinds = {
+        "a_type": SymbolKind.Class,
+        "a_function": SymbolKind.Function,
+        "a_module": SymbolKind.Module,
+        "a_variable": SymbolKind.Variable,
+    }
+    rows = [
+        IvySymbol(name=name, kind=kind, range=(line, 0, line, 9), file_path="/ws/f.ivy")
+        for line, (name, kind) in enumerate(kinds.items())
+    ]
+
+    model = _model(rows, PARSER)
+
+    assert {name: node.tier for name in kinds for node in _nodes(model, name)} == {
+        name: "tier2" for name in kinds
+    }
 
 
 class TestHoverFromTheModel:

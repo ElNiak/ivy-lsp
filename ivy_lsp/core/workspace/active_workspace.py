@@ -1,9 +1,9 @@
 """Active workspace state tracking for the Ivy LSP server.
 
 Tracks which protocol workspace (group of layers) is currently "active"
-for the session. This drives scoped symbol resolution, diagnostic filtering,
-and coverage tools so they only operate over the relevant subset of ``.ivy``
-files instead of the entire repository.
+for the session. Replies name that group, include-name collisions are ranked by
+it, and it chooses the model ``ivy_rfc`` shows. Calls go to a Language Server,
+which reads its scope alone, only while it started with the same one.
 
 Typical usage::
 
@@ -12,13 +12,13 @@ Typical usage::
     # Set the active workspace from a test file
     ws = ActiveWorkspace.from_test_file(
         test_file="/path/to/quic_tests/test_client.ivy",
-        file_to_layer=resolver._file_to_layer,
+        file_to_layer=resolver.file_to_layer,
         workspace_groups=ws_config.workspace_groups,
         workspace_layers=ws_config.workspace_layers,
     )
 
     # Check whether a file is in scope
-    allowed, reason = ws.is_file_allowed(filepath, resolver._file_to_layer)
+    allowed, reason = ws.is_file_allowed(filepath, resolver.file_to_layer)
 
     # Keep it as this session's own choice, and restore it at a later start
     ws.save(str(selection_file_path(session_id, workspace_root)))
@@ -33,19 +33,19 @@ resolved against the workspace root's groups; with none set, from no workspace.
 from __future__ import annotations
 
 import json
-import logging
 import os
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from ivy_lsp.infra.config import starting_workspace
+from ivy_lsp.infra.observability import get_logger
 from ivy_lsp.infra.observability.session import resolve_session_log_dir
 from ivy_lsp.infra.utils.serialization import write_atomic
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 # State file format version — bump when the schema changes in a breaking way.
 _STATE_VERSION = 1
@@ -136,13 +136,7 @@ class ActiveWorkspace:
                 data = json.load(f)
             if not isinstance(data, dict):
                 raise ValueError(f"a JSON {type(data).__name__}, not an object")
-            return cls(
-                active_group=data.get("active_group"),
-                active_layers=set(data.get("active_layers", [])),
-                active_tests=list(data.get("active_tests", [])),
-                granularity=data.get("granularity", "none"),
-                set_by=data.get("set_by", "cleared"),
-            )
+            return cls.from_state(data)
         except Exception as exc:
             logger.warning(
                 "Workspace selection file %s cannot be read (%s); this session "
@@ -152,6 +146,47 @@ class ActiveWorkspace:
                 exc,
             )
             return None
+
+    @classmethod
+    def from_state(cls, data: Mapping[str, Any]) -> ActiveWorkspace:
+        """Build a selection from its :meth:`state`, as a file or a ``_meta`` holds it.
+
+        Args:
+            data: The selection's fields; a missing one reads as a cleared
+                selection's.
+
+        Returns:
+            The selection.
+
+        Raises:
+            TypeError: When a field cannot be read as its type.
+        """
+        layers = data.get("active_layers", [])
+        tests = data.get("active_tests", [])
+        if isinstance(layers, str) or isinstance(tests, str):
+            raise TypeError("active_layers and active_tests are lists, not strings")
+        return cls(
+            active_group=data.get("active_group"),
+            active_layers=set(layers),
+            active_tests=list(tests),
+            granularity=data.get("granularity", "none"),
+            set_by=data.get("set_by", "cleared"),
+        )
+
+    def state(self) -> dict[str, Any]:
+        """The selection's fields as :meth:`from_state` reads them back.
+
+        Returns:
+            ``active_group``, ``active_layers`` (sorted), ``active_tests``,
+            ``granularity`` and ``set_by``.
+        """
+        return {
+            "active_group": self.active_group,
+            "active_layers": sorted(self.active_layers),
+            "active_tests": list(self.active_tests),
+            "granularity": self.granularity,
+            "set_by": self.set_by,
+        }
 
     @classmethod
     def from_starting_workspace(
@@ -385,11 +420,7 @@ class ActiveWorkspace:
         """
         data = {
             "version": _STATE_VERSION,
-            "active_group": self.active_group,
-            "active_layers": sorted(self.active_layers),
-            "active_tests": self.active_tests,
-            "granularity": self.granularity,
-            "set_by": self.set_by,
+            **self.state(),
             "timestamp": datetime.now(tz=timezone.utc).isoformat(),
         }
         write_atomic(state_file_path, json.dumps(data, indent=2))
@@ -460,7 +491,7 @@ def restore_session_selection(
     session_id: Optional[str],
     environ: Optional[Mapping[str, str]] = None,
 ) -> ActiveWorkspace:
-    """The selection a server starts with: its session's own, else the starting workspace.
+    """The selection a server starts with: its session's, else the starting workspace.
 
     The session's own file is read when there is one, a cleared one
     included. A session with no file has never chosen and takes the

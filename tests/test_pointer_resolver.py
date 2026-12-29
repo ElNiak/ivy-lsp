@@ -10,8 +10,10 @@ pointer.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
+import os
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,6 +23,7 @@ import yaml
 
 from ivy_lsp.mcp.tools import pointer_resolver as pr
 from tests import record_fixtures as fx
+from tests.helpers.access_denied import deny_entering, deny_listing
 
 
 @pytest.fixture
@@ -96,12 +99,88 @@ def test_a_missing_journal_row_says_so(root):
     assert "ffffffffffff" in got.reason
 
 
-def test_an_unreadable_journal_is_a_reason_not_an_error(root):
+@pytest.mark.parametrize(
+    "text, said",
+    [
+        ("[unclosed\n", "cannot parse journal at {path}: "),
+        ("a: 1\n", "journal at {path} parsed to dict, expected a list"),
+    ],
+    ids=["no-yaml", "no-list"],
+)
+def test_a_broken_journal_gives_the_reason_it_cannot_be_read(root, text, said):
+    """It is no closed folder, so no remedy is named; what is wrong still is."""
     state = fx.state(root)
     state.mkdir(parents=True)
-    (state / "workflow-journal.yaml").write_text("[unclosed\n")
-    got = _resolve(root, "journal_row", {"home": "bgp", "event_id": "aaaaaaaaaaaa"})
+    path = state / "workflow-journal.yaml"
+    path.write_text(text)
+    pointer = {"home": "bgp", "event_id": "aaaaaaaaaaaa"}
+
+    got = _resolve(root, "journal_row", pointer)
+
     assert isinstance(got, pr.Unresolvable)
+    assert got.reason.startswith(
+        "no event aaaaaaaaaaaa in the bgp journal or its archive "
+        f"({said.format(path=path)}"
+    )
+    assert pr.journal_payload(_ctx(root), pointer) == got
+
+
+@pytest.mark.parametrize("closed", [".", "journal-archive"])
+def test_a_journal_in_a_closed_folder_names_that_folder_once(root, monkeypatch, closed):
+    _journal(root, [_row("aaaaaaaaaaaa", {"x": 1})])
+    for day in ("2026-10-01", "2026-10-02"):
+        _journal(root, [_row("cccccccccccc", {"y": 2})], archive=f"{day}.yaml")
+    folder = fx.state(root) / closed
+    deny_entering(monkeypatch, folder)
+    pointer = {"home": "bgp", "event_id": "cccccccccccc"}
+
+    expected = pr.Unresolvable(
+        "no event cccccccccccc in the bgp journal or its archive "
+        f"({folder} cannot be read or entered. Change its permissions.)"
+    )
+    assert _resolve(root, "journal_row", pointer) == expected
+    assert pr.journal_payload(_ctx(root), pointer) == expected
+
+
+def test_an_archive_that_may_not_be_listed_is_named(root, monkeypatch):
+    _journal(root, [_row("cccccccccccc", {"y": 2})], archive="2026-10-01.yaml")
+    archive = fx.state(root) / "journal-archive"
+    deny_listing(monkeypatch, archive)
+    pointer = {"home": "bgp", "event_id": "cccccccccccc"}
+
+    expected = pr.Unresolvable(
+        f"journal_row unreadable: {archive} cannot be read or entered. "
+        "Change its permissions."
+    )
+    assert _resolve(root, "journal_row", pointer) == expected
+    assert pr.journal_payload(_ctx(root), pointer) == expected
+
+
+@pytest.mark.parametrize(
+    ("said", "given"),
+    [
+        ("Input/output error", "Input/output error: '{archive}'"),
+        ("Input/output error\non the second disk", "Input/output error"),
+    ],
+)
+def test_an_archive_that_fails_for_another_cause_gives_it_and_no_remedy(
+    root, monkeypatch, said, given
+):
+    """The first line of it, when the system says more."""
+    _journal(root, [_row("cccccccccccc", {"y": 2})], archive="2026-10-01.yaml")
+    archive = fx.state(root) / "journal-archive"
+
+    def broken(folder):
+        raise OSError(errno.EIO, said, folder)
+
+    monkeypatch.setattr(os, "listdir", broken)
+    pointer = {"home": "bgp", "event_id": "cccccccccccc"}
+
+    expected = pr.Unresolvable(
+        f"journal_row unreadable: [Errno 5] {given.format(archive=archive)}"
+    )
+    assert _resolve(root, "journal_row", pointer) == expected
+    assert pr.journal_payload(_ctx(root), pointer) == expected
 
 
 def test_payload_bytes_is_independent_of_key_order():
@@ -175,6 +254,30 @@ def test_a_missing_determination_does_not_resolve(root):
 def test_a_malformed_determination_id_does_not_resolve(root):
     got = _resolve(root, "determination", {"home": "bgp", "id": "../../etc"})
     assert isinstance(got, pr.Unresolvable)
+
+
+def test_a_determination_in_a_closed_folder_names_that_folder(root, monkeypatch):
+    fx.determination(root, "d-000000000001")
+    folder = fx.state(root) / "determinations"
+    deny_entering(monkeypatch, folder)
+
+    got = _resolve(root, "determination", {"home": "bgp", "id": "d-000000000001"})
+
+    assert got == pr.Unresolvable(
+        f"determination unreadable: {folder} cannot be read or entered. "
+        "Change its permissions."
+    )
+
+
+def test_a_determination_that_is_a_folder_gives_the_systems_own_reason(root):
+    path = fx.state(root) / "determinations" / "d-000000000001.yaml"
+    path.mkdir(parents=True)
+
+    got = _resolve(root, "determination", {"home": "bgp", "id": "d-000000000001"})
+
+    assert got == pr.Unresolvable(
+        f"determination unreadable: [Errno 21] Is a directory: '{path}'"
+    )
 
 
 # ---------------------------------------------------------------------------

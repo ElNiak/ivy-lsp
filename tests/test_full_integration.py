@@ -10,6 +10,8 @@ import os
 import re
 import tempfile
 
+from lsprotocol import types as lsp
+
 from ivy_lsp.core.semantic.edges import SemanticEdgeType
 from ivy_lsp.core.semantic.model import SemanticModel
 from ivy_lsp.core.semantic.nodes import (
@@ -25,8 +27,9 @@ from ivy_lsp.core.semantic.rfc_annotations import (
     parse_rfc_tags,
 )
 from ivy_lsp.lsp.diagnostics.compute import compute_semantic_diagnostics
-from ivy_lsp.lsp.navigation.hover import _enrich_with_semantic_model
+from ivy_lsp.lsp.navigation.hover import get_hover_info
 from ivy_lsp.lsp.ui.code_lens import compute_code_lenses
+from tests.helpers.navigation_requests import index_files
 
 # --- Test Data ---
 
@@ -234,12 +237,12 @@ class TestSemanticModelPopulation:
         model = self._build_model()
         model.add_edge(
             "/tmp/test.ivy:8:send_packet",
-            SemanticEdgeType.READS,
+            SemanticEdgeType.CALLS,
             "state:conn_state",
         )
         outgoing = model.get_outgoing("/tmp/test.ivy:8:send_packet")
         assert len(outgoing) == 1
-        assert outgoing[0][0] == SemanticEdgeType.READS
+        assert outgoing[0][0] == SemanticEdgeType.CALLS
 
 
 class TestSemanticDiagnosticsIntegration:
@@ -295,34 +298,36 @@ class TestSemanticDiagnosticsIntegration:
 class TestHoverEnrichmentIntegration:
     """Verify hover enrichment with semantic model."""
 
-    def test_hover_shows_rfc_info(self):
+    def test_hover_shows_rfc_info(self, tmp_path):
+        """A name on a tagged line shows the requirement its tag names."""
+        indexer = index_files(tmp_path, {"send.ivy": MINIMAL_IVY_SOURCE})
+        path = tmp_path / "send.ivy"
         model = SemanticModel()
-        ann = RfcAnnotation(
-            id="/tmp/test.ivy:2:0",
-            file="test.ivy",
-            line=2,
-            tags=["rfc9000:4.1"],
+        for ann in parse_file_rfc_annotations(MINIMAL_IVY_SOURCE, str(path)):
+            model.add_node(ann)
+        model.add_node(
+            RfcRequirement(
+                id="rfc9000:4.1",
+                rfc="RFC9000",
+                section="4.1",
+                text="senders MUST NOT send data beyond limit",
+                level="MUST",
+            )
         )
-        req = RfcRequirement(
-            id="rfc9000:4.1",
-            rfc="RFC9000",
-            section="4.1",
-            text="senders MUST NOT send data beyond limit",
-            level="MUST",
-        )
-        model.add_node(ann)
-        model.add_node(req)
+        lines = MINIMAL_IVY_SOURCE.splitlines()
+        tagged = next(n for n, text in enumerate(lines) if "rfc9000:4.1" in text)
 
-        from lsprotocol import types as lsp
-
-        result = _enrich_with_semantic_model(
-            "base",
-            "test.ivy",
-            lsp.Position(2, 0),
-            model,
+        hover = get_hover_info(
+            indexer,
+            str(path),
+            lsp.Position(tagged, lines[tagged].index("conn_state")),
+            lines,
+            semantic_model=model,
         )
-        assert "RFC9000" in result
-        assert "MUST" in result
+
+        assert hover is not None
+        assert "relation conn_state" in hover.contents.value
+        assert "**RFC9000 4.1** (MUST)" in hover.contents.value
 
 
 class TestCodeLensIntegration:

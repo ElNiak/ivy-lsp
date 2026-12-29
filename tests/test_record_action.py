@@ -13,6 +13,7 @@ import os
 import subprocess
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -21,39 +22,35 @@ import yaml
 from ivy_lsp.mcp.context import ToolContext
 from ivy_lsp.mcp.server import create_mcp_app
 from ivy_lsp.mcp.tools.record_schema import RECORD_VALUE_ENUMS
-from tests.test_tool_workflow_state import (  # noqa: E402
-    MockToolContext,
-    _register_and_capture,
-)
+from tests.helpers.access_denied import deny_entering, deny_reading, lock_file
+from tests.helpers.broken_folder import BROKEN_FOLDERS, broken_folder, deny_writing
+from tests.helpers.record_acts import journal_rows as _rows
+from tests.helpers.record_acts import record_act as _act
+from tests.helpers.record_acts import stored_record as _record
+from tests.helpers.unreadable_yaml import UNREADABLE_VALUES, kind_said
+from tests.helpers.workflow_state_tool import MockToolContext
+from tests.record_fixtures import state as _state
 
 QREC = "q-0123456789ab"
 
 
 @pytest.fixture
-def tool(tmp_path):
-    for home in ("bgp", "quic"):
-        (tmp_path / "protocol-testing" / home).mkdir(parents=True)
-    ctx = MockToolContext(root=str(tmp_path))
-    return _register_and_capture(ctx), tmp_path
+def tool(record_tool):
+    """The workflow-state handler and its workspace root, under a short name."""
+    return record_tool
 
 
-def _state(tmp_path: Path, home: str = "bgp") -> Path:
-    return tmp_path / "protocol-testing" / home / ".panther-ivy"
-
-
-def _record(tmp_path: Path, kind_dir: str, rid: str, home: str = "bgp") -> dict:
-    return yaml.safe_load(
-        (_state(tmp_path, home) / kind_dir / f"{rid}.yaml").read_text()
+def _set_close(tmp_path: Path, tid: str, close: object) -> Path:
+    """Write *close* into a ticket by hand, whatever its shape; the ticket's file."""
+    path = _state(tmp_path) / "tickets" / f"{tid}.yaml"
+    path.write_text(
+        yaml.safe_dump({**_record(tmp_path, "tickets", tid), "close": close})
     )
+    return path
 
 
-def _rows(tmp_path: Path, home: str = "bgp") -> list[dict]:
-    journal = _state(tmp_path, home) / "workflow-journal.yaml"
-    return yaml.safe_load(journal.read_text()) if journal.exists() else []
-
-
-async def _act(fn, act: str, protocol: str | None = "bgp", **state):
-    return await fn(action="record", act=act, protocol=protocol, state=state)
+#: Runs a test once per ``close`` that closes nothing: null, and a text.
+CLOSES_NOTHING = pytest.mark.parametrize("close", [None, "settled by hand"])
 
 
 async def _open(fn, kind: str = "work", text: str = "a ticket", **state) -> str:
@@ -103,6 +100,90 @@ async def test_open_ticket_appends_its_journal_row(tool):
         "effort_id": None,
         "by": "session",
     }
+
+
+@BROKEN_FOLDERS
+async def test_a_ticket_is_not_opened_over_a_broken_tickets_folder(
+    tool, shape, fault, remedy
+):
+    fn, tmp = tool
+    folder = _state(tmp) / "tickets"
+    folder.parent.mkdir()
+    broken_folder(folder, shape)
+
+    result = await _act(fn, "open_ticket", kind="work", text="x")
+
+    assert result["success"] is False, result
+    assert result["message"] == (
+        f"open_ticket refused: {folder} {fault}, so no ticket can be filed in the "
+        f"home of protocol 'bgp'. {remedy}. Nothing was written."
+    )
+    assert _rows(tmp) == []
+
+
+@pytest.mark.parametrize("permission", [os.W_OK, os.X_OK], ids=["write", "enter"])
+@pytest.mark.parametrize("denied", ["tickets", ".panther-ivy"])
+async def test_a_ticket_is_not_opened_where_none_can_be_written(
+    tool, monkeypatch, denied, permission
+):
+    fn, tmp = tool
+    folder = _state(tmp)
+    if denied == "tickets":
+        folder = folder / "tickets"
+        folder.mkdir(parents=True)
+    deny_writing(monkeypatch, folder, permission)
+
+    result = await _act(fn, "open_ticket", kind="work", text="x")
+
+    assert result["success"] is False, result
+    assert result["message"] == (
+        f"open_ticket refused: {folder} cannot be written to, so no ticket can be "
+        "filed in the home of protocol 'bgp'. Change its permissions or unlock it. "
+        "Nothing was written."
+    )
+    assert list(_state(tmp).rglob("*.yaml")) == []
+
+
+@BROKEN_FOLDERS
+async def test_a_ticket_in_an_effort_names_a_broken_efforts_folder(
+    tool, shape, fault, remedy
+):
+    fn, tmp = tool
+    folder = _state(tmp) / "efforts"
+    folder.parent.mkdir()
+    broken_folder(folder, shape)
+
+    eid = "e-000000000001"
+    result = await _act(fn, "open_ticket", kind="work", text="x", effort=eid)
+
+    assert result["success"] is False, result
+    assert result["message"] == (
+        f"open_ticket refused: {folder} {fault}, so effort {eid} cannot be read. "
+        f"{remedy}."
+    )
+    assert _rows(tmp) == []
+
+
+@pytest.mark.parametrize("closed", ["efforts", "efforts/e-000000000001.yaml"])
+async def test_a_ticket_in_an_effort_names_what_is_closed(tool, monkeypatch, closed):
+    """The folder that may not be entered, never a path below it; else the file."""
+    fn, tmp = tool
+    path = _state(tmp) / "efforts" / "e-000000000001.yaml"
+    path.parent.mkdir(parents=True)
+    path.write_text("id: e-000000000001\n")
+    if closed == "efforts":
+        deny_entering(monkeypatch, path.parent)
+    else:
+        deny_reading(monkeypatch, path)
+
+    result = await _act(fn, "open_ticket", kind="work", text="x", effort=path.stem)
+
+    assert result["success"] is False, result
+    assert result["message"] == (
+        f"open_ticket refused: {_state(tmp) / closed} cannot be read or entered, so "
+        f"effort {path.stem} cannot be read. Change its permissions."
+    )
+    assert _rows(tmp) == []
 
 
 async def test_open_ticket_without_protocol_is_refused(tool):
@@ -436,6 +517,21 @@ async def test_a_claim_is_taken_once_every_blocker_is_closed(tool):
     assert result["success"] is True
 
 
+@CLOSES_NOTHING
+async def test_a_blocker_whose_close_is_no_mapping_blocks(tool, close):
+    fn, tmp = tool
+    blocker = await _open(fn)
+    tid = await _open(fn, blockers=[{"home": "bgp", "id": blocker}])
+    _set_close(tmp, blocker, close)
+
+    result = await _act(fn, "claim", ticket_id=tid)
+
+    assert result["success"] is False, result
+    assert (
+        result["message"] == f"claim refused: ticket {tid} is blocked by bgp/{blocker}"
+    )
+
+
 async def test_a_blocker_in_another_home_is_read(tool):
     fn, tmp = tool
     other = await _act(fn, "open_ticket", protocol="quic", kind="work", text="q")
@@ -464,6 +560,19 @@ async def test_a_claim_of_a_closed_ticket_is_refused(tool):
     result = await _act(fn, "claim", ticket_id=tid)
     assert result["success"] is False
     assert "closed" in result["message"]
+
+
+@CLOSES_NOTHING
+async def test_a_ticket_whose_close_is_no_mapping_is_claimed_and_released(tool, close):
+    fn, tmp = tool
+    tid = await _open(fn)
+    _set_close(tmp, tid, close)
+
+    claimed = await _act(fn, "claim", ticket_id=tid)
+    assert claimed["success"] is True, claimed
+    released = await _act(fn, "release", ticket_id=tid, note="n")
+    assert released["success"] is True, released
+    assert _record(tmp, "tickets", tid)["close"] == close
 
 
 async def test_the_user_does_not_claim(tool):
@@ -602,6 +711,59 @@ async def test_close_writes_the_close_and_its_row(tool):
         "by": "holder",
         "cites": [],
     }
+
+
+@UNREADABLE_VALUES
+async def test_an_act_on_an_unreadable_ticket_is_refused(tool, value):
+    fn, tmp = tool
+    tid = await _open(fn)
+    path = _state(tmp) / "tickets" / f"{tid}.yaml"
+    path.write_bytes(b"text: " + value)
+    result = await _act(fn, "close", ticket_id=tid, word="done")
+    assert result["success"] is False
+    refusal = f"close refused: ticket {tid} is unreadable: {kind_said(value)}"
+    assert refusal in result["message"]
+    assert path.read_bytes() == b"text: " + value
+
+
+async def test_an_act_on_a_ticket_behind_a_link_to_nothing_is_refused(tool):
+    fn, tmp = tool
+    tid = await _open(fn)
+    link = _state(tmp) / "tickets" / f"{tid}.yaml"
+    link.rename(tmp / "kept")
+    link.symlink_to(tmp / "gone")
+
+    result = await _act(fn, "note", ticket_id=tid, text="x")
+
+    assert result["success"] is False
+    refusal = f"note refused: ticket {tid} is unreadable: [Errno 2] "
+    assert result["message"].startswith(refusal)
+    assert str(link) in result["message"]
+
+
+async def test_an_act_on_a_ticket_the_home_does_not_hold_is_refused(tool):
+    fn, _ = tool
+    tid = "t-0000000000ff"
+    result = await _act(fn, "note", ticket_id=tid, text="x")
+    assert result["message"] == f"note refused: no ticket {tid} in this home"
+
+
+@pytest.mark.parametrize("close", ["settled by hand", "", ["done"], False])
+async def test_a_close_that_is_no_mapping_is_not_replaced(tool, close):
+    fn, tmp = tool
+    tid = await _open(fn)
+    path = _set_close(tmp, tid, close)
+    before, rows = path.read_bytes(), _rows(tmp)
+
+    result = await _act(fn, "close", ticket_id=tid, word="done")
+
+    assert result["success"] is False, result
+    assert result["message"] == (
+        f"close refused: ticket {tid} holds a 'close' that is not a mapping, and it "
+        "is not replaced: correct or remove it in the ticket's file"
+    )
+    assert path.read_bytes() == before
+    assert _rows(tmp) == rows
 
 
 async def test_a_close_with_an_unknown_word_is_refused(tool):
@@ -819,6 +981,98 @@ async def test_an_effort_with_open_tickets_does_not_close(tool):
     assert effort["closed_citations"][0]["pointer"] == {"row_id": QREC}
 
 
+async def test_a_ticket_whose_close_is_null_keeps_its_effort_open(tool):
+    fn, tmp = tool
+    eid = await _open_effort(fn)
+    tid = await _open(fn, effort=eid)
+    _set_close(tmp, tid, None)
+    closing = {"effort_id": eid, "by": "user", "record_id": QREC}
+
+    refused = await _act(fn, "close_effort", **closing)
+
+    assert refused["success"] is False, refused
+    assert f"still holds open tickets {tid}: close each" in refused["message"]
+    assert "closed_at" not in _record(tmp, "efforts", eid)
+    closed = await _act(fn, "close", ticket_id=tid, word="done")
+    assert closed["success"] is True, closed
+    assert (await _act(fn, "close_effort", **closing))["success"] is True
+
+
+async def _close_effort_over(tool, tickets: str) -> tuple[str, str, dict]:
+    """Close an effort over tickets that cannot be read; its id, message and record."""
+    fn, tmp = tool
+    eid = await _open_effort(fn)
+    folder = _state(tmp) / "tickets"
+    if tickets == "a file in the folder's place":
+        folder.write_text("")
+    elif tickets == "a folder link to nothing":
+        folder.symlink_to(tmp / "gone")
+    else:
+        done = await _open(fn, effort=eid)
+        await _act(fn, "close", ticket_id=done, word="done")
+        ticket = folder / "t-0000000000aa.yaml"
+        if tickets == "a ticket link to nothing":
+            ticket.symlink_to(tmp / "gone")
+        else:
+            ticket.write_text("text: [unclosed\n")
+    result = await _act(fn, "close_effort", effort_id=eid, by="user", record_id=QREC)
+    assert result["success"] is False
+    return eid, result["message"], _record(tmp, "efforts", eid)
+
+
+@pytest.mark.parametrize(
+    "tickets, fault",
+    [
+        ("a file in the folder's place", "is not a folder. Move or remove it."),
+        (
+            "a folder link to nothing",
+            "is a link that leads nowhere. Repair or remove the link.",
+        ),
+    ],
+    ids=["a-file", "a-link-to-nothing"],
+)
+async def test_an_effort_does_not_close_over_an_unreadable_tickets_folder(
+    tool, tickets, fault
+):
+    eid, message, effort = await _close_effort_over(tool, tickets)
+    assert message == (
+        f"close_effort refused: effort {eid} may still hold open tickets that "
+        f"cannot be read: every ticket: unreadable: {_state(tool[1]) / 'tickets'} "
+        f"{fault}"
+    )
+    assert "closed_at" not in effort
+
+
+@pytest.mark.parametrize("ticket", ["a ticket link to nothing", "broken YAML"])
+async def test_an_effort_does_not_close_over_an_unreadable_ticket(tool, ticket):
+    eid, message, effort = await _close_effort_over(tool, ticket)
+    assert message.startswith(
+        f"close_effort refused: effort {eid} may still hold open tickets that "
+        "cannot be read: ticket t-0000000000aa: unreadable: "
+    )
+    assert "closed_at" not in effort
+
+
+async def test_a_refused_close_of_an_effort_names_every_unreadable_ticket(tool):
+    fn, tmp = tool
+    eid = await _open_effort(fn)
+    tids = [await _open(fn), await _open(fn)]
+    for tid in tids:
+        (_state(tmp) / "tickets" / f"{tid}.yaml").write_text("[bad\n")
+    result = await _act(fn, "close_effort", effort_id=eid, by="user", record_id=QREC)
+    assert result["success"] is False
+    assert [tid in result["message"] for tid in tids] == [True, True], result
+
+
+async def test_an_effort_closes_in_a_home_with_no_tickets_folder(tool):
+    fn, tmp = tool
+    eid = await _open_effort(fn)
+    result = await _act(fn, "close_effort", effort_id=eid, by="user", record_id=QREC)
+    assert result["success"] is True, result
+    assert _record(tmp, "efforts", eid)["closed_at"]
+    assert not (_state(tmp) / "tickets").exists()
+
+
 async def test_only_the_user_closes_an_effort(tool):
     fn, tmp = tool
     eid = await _open_effort(fn)
@@ -1022,3 +1276,177 @@ async def test_a_refused_act_returns_no_timestamp(tool):
     refused = await _act(fn, "claim", ticket_id="t-000000000000")
     assert refused["success"] is False
     assert "at" not in refused
+
+
+# ---------------------------------------------------------------------------
+# A folder, a claim or a closing time that cannot be used
+# ---------------------------------------------------------------------------
+
+
+@BROKEN_FOLDERS
+async def test_an_effort_is_not_opened_over_a_broken_efforts_folder(
+    tool, shape, fault, remedy
+):
+    fn, tmp = tool
+    folder = _state(tmp) / "efforts"
+    folder.parent.mkdir()
+    broken_folder(folder, shape)
+
+    result = await _act(fn, "open_effort", goal="g", by="user", record_id=QREC)
+
+    assert result["success"] is False, result
+    assert result["message"] == (
+        f"open_effort refused: {folder} {fault}, so no effort can be filed in the "
+        f"home of protocol 'bgp'. {remedy}. Nothing was written."
+    )
+
+
+@BROKEN_FOLDERS
+async def test_an_act_on_a_ticket_names_the_broken_tickets_folder(
+    tool, shape, fault, remedy
+):
+    fn, tmp = tool
+    tid = await _open(fn)
+    folder = _state(tmp) / "tickets"
+    folder.rename(tmp / "kept")
+    broken_folder(folder, shape)
+
+    result = await _act(fn, "note", ticket_id=tid, text="x")
+
+    assert result["success"] is False, result
+    assert result["message"] == (
+        f"note refused: {folder} {fault}, so no ticket can be filed in the home of "
+        f"protocol 'bgp'. {remedy}. Nothing was written."
+    )
+
+
+@pytest.mark.parametrize(
+    "act, fields",
+    [
+        ("claim", {}),
+        ("close", {"word": "done"}),
+        ("note", {"text": "a note"}),
+        ("amend_ticket", {"text": "other"}),
+    ],
+)
+async def test_an_act_names_the_folder_its_ticket_cannot_be_written_in(
+    tool, monkeypatch, act, fields
+):
+    fn, tmp = tool
+    tid = await _open(fn)
+    folder = _state(tmp) / "tickets"
+    before, rows = (folder / f"{tid}.yaml").read_bytes(), _rows(tmp)
+    deny_writing(monkeypatch, folder)
+
+    result = await _act(fn, act, ticket_id=tid, **fields)
+
+    assert result["success"] is False, result
+    assert result["message"] == (
+        f"{act} refused: {folder} cannot be written to, so no ticket can be filed in "
+        "the home of protocol 'bgp'. Change its permissions or unlock it. Nothing "
+        "was written."
+    )
+    assert (folder / f"{tid}.yaml").read_bytes() == before
+    assert _rows(tmp) == rows
+
+
+@pytest.mark.parametrize(
+    "act, fields",
+    [
+        ("close_effort", {"by": "user", "record_id": QREC}),
+        ("set_goal", {"goal": "h", "by": "user", "record_id": QREC}),
+        ("amend_effort", {"fog": "f"}),
+    ],
+)
+async def test_an_act_names_the_effort_file_it_cannot_replace(
+    tool, monkeypatch, act, fields
+):
+    fn, tmp = tool
+    eid = await _open_effort(fn)
+    path = _state(tmp) / "efforts" / f"{eid}.yaml"
+    before = path.read_bytes()
+    lock_file(monkeypatch, path)
+
+    result = await _act(fn, act, effort_id=eid, **fields)
+
+    assert result["success"] is False, result
+    assert result["message"] == (
+        f"{act} refused: {path} is locked against any change, so effort {eid} cannot "
+        "be written again. Unlock the file. Nothing was written."
+    )
+    assert path.read_bytes() == before
+
+
+def _spoil(path: Path, **values: object) -> bytes:
+    """Write *values* into a record by hand, whatever their shape; its new bytes."""
+    path.write_text(yaml.safe_dump({**yaml.safe_load(path.read_text()), **values}))
+    return path.read_bytes()
+
+
+async def test_a_null_claim_is_no_claim(tool):
+    fn, tmp = tool
+    tid = await _open(fn)
+    path = _state(tmp) / "tickets" / f"{tid}.yaml"
+    before, rows = _spoil(path, claim=None), _rows(tmp)
+
+    released = await _act(fn, "release", ticket_id=tid, note="stop here")
+
+    assert released["success"] is False, released
+    assert released["message"] == f"release refused: ticket {tid} is not claimed"
+    assert (path.read_bytes(), _rows(tmp)) == (before, rows)
+    claimed = await _act(fn, "claim", ticket_id=tid)
+    assert claimed["success"] is True, claimed
+    assert _record(tmp, "tickets", tid)["claim"]["at"] == claimed["at"]
+
+
+@pytest.mark.parametrize("act", ["claim", "release"])
+@pytest.mark.parametrize("claim", ["taken by hand", "", ["s-1"], False])
+async def test_a_claim_that_is_no_mapping_is_not_replaced(tool, act, claim):
+    fn, tmp = tool
+    tid = await _open(fn)
+    path = _state(tmp) / "tickets" / f"{tid}.yaml"
+    before, rows = _spoil(path, claim=claim), _rows(tmp)
+    fields = {"note": "stop here"} if act == "release" else {}
+
+    result = await _act(fn, act, ticket_id=tid, **fields)
+
+    assert result["success"] is False, result
+    assert result["message"] == (
+        f"{act} refused: ticket {tid} holds a 'claim' that is not a mapping, and it "
+        "is not replaced: correct or remove it in the ticket's file"
+    )
+    assert (path.read_bytes(), _rows(tmp)) == (before, rows)
+
+
+async def test_an_effort_whose_closing_time_is_null_is_open_and_closes(tool):
+    fn, tmp = tool
+    eid = await _open_effort(fn)
+    _spoil(_state(tmp) / "efforts" / f"{eid}.yaml", closed_at=None)
+
+    result = await _act(fn, "close_effort", effort_id=eid, by="user", record_id=QREC)
+
+    assert result["success"] is True, result
+    assert _record(tmp, "efforts", eid)["closed_at"] == result["at"]
+
+
+@pytest.mark.parametrize(
+    "closed_at, why",
+    [
+        ("", "holds a 'closed_at' that is not a time, and it is not replaced"),
+        (False, "holds a 'closed_at' that is not a time, and it is not replaced"),
+        ("in the spring", "is already closed"),
+        (datetime(2026, 10, 11, 10), "is already closed"),
+    ],
+    ids=["empty", "false", "text", "unquoted-time"],
+)
+async def test_a_closing_time_that_is_there_is_not_replaced(tool, closed_at, why):
+    fn, tmp = tool
+    eid = await _open_effort(fn)
+    path = _state(tmp) / "efforts" / f"{eid}.yaml"
+    before = _spoil(path, closed_at=closed_at)
+
+    result = await _act(fn, "close_effort", effort_id=eid, by="user", record_id=QREC)
+
+    assert result["success"] is False, result
+    assert result["message"].startswith(f"close_effort refused: effort {eid} {why}")
+    assert path.read_bytes() == before

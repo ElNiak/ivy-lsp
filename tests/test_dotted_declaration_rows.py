@@ -192,8 +192,9 @@ FIRST_PART_KEPT = {
 
 INSTANCE_EXPORTS = "instance lower : m\nimport lower.send\nexport lower.recv"
 
-# Dotted exports and imports Ivy's parser reads: (source, the statement's text, its Event
-# row's path). ``m`` is declared nowhere, so Ivy's parser does not expand ``lower``.
+# Dotted exports and imports Ivy's parser reads: (source, the statement's text, its
+# Event row's path). ``m`` is declared nowhere, so Ivy's parser does not expand
+# ``lower``.
 DOTTED_EXPORTS = {
     "an import under an instance": (
         INSTANCE_EXPORTS,
@@ -242,7 +243,8 @@ DOTTED_EXPORTS = {
     ),
 }
 
-# Dotted exports in a module body, where Ivy's parser gives no row: the lexer scan's own.
+# Dotted exports in a module body, where Ivy's parser gives no row: the lexer scan's
+# own.
 DOTTED_EXPORTS_IN_MODULE_BODIES = {
     "no prefix declared": (
         "module m = {\n    export a.b\n}",

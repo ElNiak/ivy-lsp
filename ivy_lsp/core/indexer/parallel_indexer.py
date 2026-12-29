@@ -2,18 +2,28 @@
 
 from __future__ import annotations
 
-import logging
 import multiprocessing
 import os
 import sys
 import threading
-from concurrent.futures import BrokenExecutor, ProcessPoolExecutor
+from concurrent.futures import BrokenExecutor, Future, ProcessPoolExecutor
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional
 
 from ivy_lsp.core.environment import canonical_root_for_workers
+from ivy_lsp.infra.observability import get_logger
+from ivy_lsp.infra.utils.process import (
+    POOL_REFUSALS,
+    no_worker_left,
+    submit_to_pool,
+    wait_in_pool,
+)
+from ivy_lsp.infra.utils.process import worker_init as _worker_init
 
-logger = logging.getLogger(__name__)
+if TYPE_CHECKING:
+    from ivy_lsp.core.analysis.requirement_graph import StateWrite
+
+logger = get_logger(__name__)
 
 
 @dataclass
@@ -30,11 +40,8 @@ class WorkerResult:
     # process boundary (see ivy_lsp/infra/utils/process.py), so no AST or
     # other live object may be attached here.
     requirements: List[dict] = field(default_factory=list)
-    writes: List[Tuple[str, str, int]] = field(default_factory=list)
+    writes: List[StateWrite] = field(default_factory=list)
     exports: Optional[dict] = None
-
-
-from ivy_lsp.infra.utils.process import worker_init as _worker_init
 
 
 def worker_parse_file(
@@ -58,7 +65,7 @@ def worker_parse_file(
     try:
         with open(filepath) as f:
             source = f.read()
-    except OSError as e:
+    except (OSError, UnicodeDecodeError) as e:
         return WorkerResult(
             filepath=filepath, success=False, symbols=[], errors=[str(e)]
         )
@@ -121,7 +128,7 @@ def worker_parse_file(
         # not null out the other's result, which never even ran and
         # would likely have succeeded independently.
         requirements: List[dict] = []
-        writes: List[Tuple[str, str, int]] = []
+        writes: List[StateWrite] = []
         exports: Optional[dict] = None
         extraction_errors: List[str] = []
         try:
@@ -183,6 +190,9 @@ class ParallelDeepIndexer:
     # Below this count, serial is faster than spawn overhead
     SERIAL_THRESHOLD = 3
 
+    # A WARNING names a file that has no result after this long a wait
+    SLOW_RESULT_SECONDS = 60
+
     def __init__(
         self,
         num_workers: int = 0,
@@ -200,7 +210,25 @@ class ParallelDeepIndexer:
         self,
         filepaths: List[str],
     ) -> Dict[str, WorkerResult]:
-        """Parse files in parallel and return results keyed by path."""
+        """Parse files in parallel and return results keyed by path.
+
+        Args:
+            filepaths: The files to parse.
+
+        Returns:
+            Each file's result. After a stop, or when the pool broke, some files
+            have none.
+
+        Raises:
+            OSError: The system refuses the process pool, one of its workers or one of
+                its two threads (the one that manages it, the one that feeds its queue),
+                and no stop was asked for. No result is returned, so the caller can
+                read every file itself. Python 3.13 breaks the pool for the last of
+                these instead, and nothing is raised.
+            NotImplementedError: The same, on a system with too few semaphores.
+            RuntimeError: The interpreter is shutting down, so the pool may take no
+                more files. No result is returned.
+        """
         if self._stop_event is not None and self._stop_event.is_set():
             return {}
 
@@ -216,55 +244,65 @@ class ParallelDeepIndexer:
         try:
             # Spawn, never fork: a worker forked from this threaded server can
             # inherit a held lock and hang, and the server then never exits.
-            with ProcessPoolExecutor(
-                max_workers=self._num_workers,
-                mp_context=multiprocessing.get_context("spawn"),
-                initializer=_worker_init,
-                initargs=(parent_path, canonical_root),
-            ) as pool:
+            with (
+                ProcessPoolExecutor(
+                    max_workers=self._num_workers,
+                    mp_context=multiprocessing.get_context("spawn"),
+                    initializer=_worker_init,
+                    initargs=(parent_path, canonical_root),
+                ) as pool,
+                no_worker_left(pool),
+            ):
                 futures = {}
                 for f in filepaths:
                     if self._stop_event is not None and self._stop_event.is_set():
                         break
                     try:
-                        futures[pool.submit(worker_parse_file, f, cfg)] = f
-                    except RuntimeError:
-                        # Interpreter shutting down — stop submitting
+                        futures[submit_to_pool(pool, worker_parse_file, f, cfg)] = f
+                    except POOL_REFUSALS:
+                        # The caller reads every file. NotImplementedError is a
+                        # RuntimeError, so this clause comes first.
+                        raise
+                    except RuntimeError as e:
+                        # Interpreter shutting down: the caller's run ends too.
+                        if "shutdown" in str(e).lower():
+                            raise
+                        # A broken pool takes no more files: stop submitting.
                         break
-                # A broken pool fails every file still pending in it; say so
-                # once per pool, not once per file.
+                # A broken pool gives no result for any file still pending in it;
+                # say so once per pool, not once per file.
                 pool_break_logged = False
                 for future in futures:
                     filepath = futures[future]
-                    if self._stop_event is not None and self._stop_event.is_set():
+                    if not self._wait_for_result(pool, future, filepath):
                         future.cancel()
                         continue
                     try:
-                        results[filepath] = future.result(timeout=60)
-                    except Exception as e:
-                        if not isinstance(e, BrokenExecutor):
-                            logger.warning(
-                                "Parallel indexer worker failed for %s: %s: %s",
-                                filepath,
-                                type(e).__name__,
-                                e,
-                            )
-                        elif not pool_break_logged:
+                        results[filepath] = future.result()
+                    except BrokenExecutor as e:
+                        if not pool_break_logged:
                             pool_break_logged = True
                             logger.warning(
                                 "Parallel indexer pool broke at %s (%s: %s); "
-                                "every file still pending in it fails",
+                                "no file still pending in it has a result",
                                 filepath,
                                 type(e).__name__,
                                 e,
                             )
+                    except Exception as e:
+                        logger.warning(
+                            "Parallel indexer worker failed for %s: %s: %s",
+                            filepath,
+                            type(e).__name__,
+                            e,
+                        )
                         results[filepath] = WorkerResult(
                             filepath=filepath,
                             success=False,
                             symbols=[],
                             errors=[str(e)],
                         )
-        except (FileNotFoundError, OSError) as exc:
+        except POOL_REFUSALS as exc:
             if self._stop_event is not None and self._stop_event.is_set():
                 logger.debug(
                     "Parallel indexer pool interrupted during shutdown: %s",
@@ -273,3 +311,37 @@ class ParallelDeepIndexer:
             else:
                 raise
         return results
+
+    def _wait_for_result(
+        self, pool: ProcessPoolExecutor, future: Future, filepath: str
+    ) -> bool:
+        """Wait for a file's result for as long as its worker takes.
+
+        One WARNING names the file when the wait passes ``SLOW_RESULT_SECONDS``.
+
+        Args:
+            pool: The pool.
+            future: The file's place in it.
+            filepath: The file.
+
+        Returns:
+            Whether the file is done; ``False`` when a stop ended the wait. A stop
+            is read before the wait and every ``SLOW_RESULT_SECONDS`` of it.
+
+        Raises:
+            BlockingIOError: The thread that manages the pool has ended, so no file
+                gets a result any more.
+        """
+        warned = False
+        while self._stop_event is None or not self._stop_event.is_set():
+            if wait_in_pool(pool, future, self.SLOW_RESULT_SECONDS):
+                return True
+            if not warned:
+                warned = True
+                logger.warning(
+                    "Parallel indexer: no result for %s after a wait of %g s; "
+                    "still waiting",
+                    filepath,
+                    self.SLOW_RESULT_SECONDS,
+                )
+        return False

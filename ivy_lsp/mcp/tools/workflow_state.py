@@ -7,21 +7,33 @@ multi-session workflow progress for Ivy protocol models.
 from __future__ import annotations
 
 import json
-import logging
 import os
+import tempfile
 from datetime import datetime, timezone
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, get_args
 from uuid import uuid4
 
 import yaml
 from pydantic import Field
 
-from ivy_lsp.infra.utils.serialization import write_atomic_stream
-from ivy_lsp.mcp.tools import error_response, safe_tool
-from ivy_lsp.mcp.tools._helpers import identifier_problem, validated_identifier_or_error
+from ivy_lsp.infra.observability import get_logger
+from ivy_lsp.infra.utils.serialization import (
+    UNREADABLE_YAML_ERRORS,
+    unreadable_yaml_reason,
+    write_atomic,
+    write_atomic_stream,
+)
+from ivy_lsp.mcp.tools import error_response, invalid_argument, safe_tool
+from ivy_lsp.mcp.tools._helpers import (
+    identifier_problem,
+    least_or_error,
+    validated_identifier_or_error,
+)
 from ivy_lsp.mcp.tools.journal_locking import journal_lock
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
+
+_TOOL = "ivy_workflow_state"
 
 _STATE_DIR = ".panther-ivy"
 _ACTIVE_WORKFLOW_FILE = "active-workflow"
@@ -30,6 +42,8 @@ _BUILD_STATE_FILE = "build-state.yaml"
 _HAND_KEPT_BUILD_KEYS = ("decisions", "layers", "open_items", "tracks")
 _JOURNAL_FILE = "workflow-journal.yaml"
 _JOURNAL_ARCHIVE_DIR = "journal-archive"
+#: The most rows the journal may hold before its older half is archived.
+_JOURNAL_ROWS_KEPT = 200
 
 # The canonical workflow names. Mirrors `_KNOWN_WORKFLOWS` in the plugin's
 # `hooks/scripts/lib/workflow_state/context.py`; parity is enforced by the
@@ -173,7 +187,21 @@ _EVENT_PAYLOAD_SCHEMA: dict[str, dict[str, tuple[str, ...]]] = {
     },
     "gate_verdict": {
         "required": ("gate", "verdict", "vote"),
-        "optional": ("patterns", "cycle", "tier", "duration_s", "abstain_reason"),
+        "optional": (
+            "patterns",
+            "cycle",
+            "tier",
+            "duration_s",
+            "abstain_reason",
+            "tally",
+            "disagreements",
+            "answer",
+            "answers",
+            "dispatch_event_id",
+            "supersedes",
+            "workflow",
+            "phase",
+        ),
     },
     "plan_approved": {
         "required": ("workflow", "phase_before_plan", "plan_file"),
@@ -223,11 +251,10 @@ _EVENT_PAYLOAD_SCHEMA: dict[str, dict[str, tuple[str, ...]]] = {
 # Closed vocabularies, per field (journal map ticket 07, ruling 2): a value
 # drawn from a fixed list is closed, whoever picks it -- a hook, the engine, a
 # model or a person; prose is free. A ticket's close word is picked by its
-# closer and is closed all the same, with no `unspecified` fallback. Mirrors the plugin's
-# `hooks/scripts/lib/workflow_state/context.py::_EVENT_VALUE_ENUMS`; the
-# plugin's tests/test_event_types_parity.py AST-parses both, so every member
-# is a string literal here too (the verify_result sets are pinned to
-# ivy_lsp.mcp.outcome by a runtime test rather than imported). A value outside
+# closer and is closed all the same, with no `unspecified` fallback. Mirrors the
+# plugin's `hooks/scripts/lib/workflow_state/context.py::_EVENT_VALUE_ENUMS`; the
+# plugin's tests/test_journal_value_enums.py AST-parses both, so every member
+# is a string literal here too, not an import. A value outside
 # the set warns and is still written -- the missing-required-key policy.
 _EVENT_VALUE_ENUMS: dict[str, dict[str, frozenset[str]]] = {
     "turn_end": {
@@ -239,9 +266,7 @@ _EVENT_VALUE_ENUMS: dict[str, dict[str, frozenset[str]]] = {
         ),
     },
     "verify_result": {
-        "status": frozenset(
-            {"PASS", "FAIL", "VACUOUS", "INCOMPLETE", "ERROR", "NOT_RUN"}
-        ),
+        "status": frozenset({"PASS", "FAIL", "VACUOUS", "INCOMPLETE", "ERROR"}),
         "reason": frozenset(
             {
                 "counterexample",
@@ -262,6 +287,7 @@ _EVENT_VALUE_ENUMS: dict[str, dict[str, frozenset[str]]] = {
                 "index_unknown",
                 "resolver_unavailable",
                 "model_not_ready",
+                "invalid_argument",
                 "file_not_found",
                 "environment_missing",
                 "permission_denied",
@@ -276,6 +302,7 @@ _EVENT_VALUE_ENUMS: dict[str, dict[str, frozenset[str]]] = {
                 "unknown_action",
                 "model_unavailable",
                 "staging_failed",
+                "ivy_crashed",
                 "internal_error",
             }
         ),
@@ -291,7 +318,13 @@ _EVENT_VALUE_ENUMS: dict[str, dict[str, frozenset[str]]] = {
     },
     "iut_result": {
         "verdict": frozenset(
-            {"NO_VIOLATION_FOUND", "NON_COMPLIANT", "TESTER_CRASH", "IUT_CRASH"}
+            {
+                "NO_VIOLATION_FOUND",
+                "NON_COMPLIANT",
+                "TESTER_CRASH",
+                "IUT_CRASH",
+                "INCONCLUSIVE",
+            }
         ),
     },
     "ticket_opened": {
@@ -540,36 +573,91 @@ def _resolve_protocol_dir(
 def _write_destination(
     ctx: Any, protocol: str | None
 ) -> tuple[str | None, dict | None]:
-    """The home a write goes to, or the ``error_response`` that refuses it.
+    """The home a write goes to, or the error reply that refuses it.
 
-    Three refusals, told apart on purpose: no ``protocol`` at all (the caller
+    Five refusals, told apart on purpose: no ``protocol`` at all (the caller
     must name the workflow's home -- the workspace setting is not a
     destination); no ``protocol-testing/`` root under the workspace at all,
     so that no name, the reserved one included, can resolve (the first wire
-    run of ``plugin-home-g0b`` hit this and was told the NAME was wrong); and
-    a name that matches no directory under a root that exists.
+    run of ``plugin-home-g0b`` hit this and was told the NAME was wrong);
+    a name that matches no directory under a root that exists; a home whose
+    ``.panther-ivy`` is a link that leads nowhere or no folder at all; and one
+    whose ``.panther-ivy`` may not be written in, or may not be made. The first
+    and the third are the caller's, ERROR ``invalid_argument``; the others are
+    the workspace's state, which no other argument would change.
     """
     if not protocol:
-        return None, error_response(
+        return None, invalid_argument(
+            _TOOL,
             "This write requires 'protocol': a journal row is filed in the home "
             "of the workflow it belongs to, never by the workspace setting "
             "(journaling-contract.md section 1). Pass the workflow's protocol, "
-            "or 'plugin' for plugin-maintenance work."
+            "or 'plugin' for plugin-maintenance work.",
         )
     protocol_dir = _resolve_protocol_dir(ctx, protocol, for_write=True)
     if protocol_dir is None:
-        root = getattr(ctx, "root", None)
-        if root is None or not os.path.isdir(os.path.join(root, "protocol-testing")):
-            return None, error_response(
+        refusal = _names_no_home(ctx, protocol)
+        if refusal is None:
+            root = getattr(ctx, "root", None)
+            refusal = error_response(
                 f"no protocol-testing/ directory under the workspace root "
                 f"({root or 'unresolved'}), so protocol '{protocol}' has no home to "
                 "be filed in."
             )
+        return None, refusal
+    fault = _write_fault(_state_dir(protocol_dir))
+    if fault is not None:
+        why, remedy = fault
         return None, error_response(
-            f"protocol '{protocol}' names no directory under protocol-testing/ "
-            "(and is not the reserved name 'plugin')."
+            f"{why}, so nothing can be filed in the home of protocol '{protocol}'. "
+            f"{remedy} Nothing was written."
         )
     return protocol_dir, None
+
+
+def _names_no_home(ctx: Any, protocol: str, tool: str = _TOOL) -> dict | None:
+    """Refuse a protocol name that no directory under ``protocol-testing/`` has.
+
+    None for a home, and for a workspace with no ``protocol-testing/`` at all:
+    there no name can resolve, so the name is not what is wrong.
+
+    Args:
+        ctx: The tool context; its workspace root locates the homes.
+        protocol: The name a caller gave.
+        tool: The calling tool's bare name, for the refusal's outcome.
+
+    Returns:
+        None, or an error reply typed ERROR ``invalid_argument``.
+    """
+    root = getattr(ctx, "root", None)
+    if root is None or not os.path.isdir(os.path.join(root, "protocol-testing")):
+        return None
+    if _resolve_protocol_dir(ctx, protocol) is not None:
+        return None
+    return invalid_argument(
+        tool,
+        f"protocol '{protocol}' names no directory under protocol-testing/ "
+        "(and is not the reserved name 'plugin').",
+    )
+
+
+def home_refusal(ctx: Any, protocol: str, tool: str) -> dict | None:
+    """Refuse the ``protocol`` of a run whose records would have nowhere to go.
+
+    A tool that keeps its output in a home asks before it runs, since it would
+    else say so only once the run had ended.
+
+    Args:
+        ctx: The tool context; its workspace root locates the homes.
+        protocol: The name a caller gave.
+        tool: The calling tool's bare name, for the refusal's outcome.
+
+    Returns:
+        None for a home, else an error reply typed ERROR ``invalid_argument``.
+    """
+    return validated_identifier_or_error("protocol", protocol, tool) or (
+        _names_no_home(ctx, protocol, tool)
+    )
 
 
 def _state_dir(protocol_dir: str) -> str:
@@ -588,11 +676,11 @@ def _read_active_state(state_path: str) -> dict | None:
     if not os.path.exists(filepath):
         return None
     try:
-        with open(filepath) as f:
+        with open(filepath, encoding="utf-8") as f:
             data = yaml.safe_load(f)
-        return data if isinstance(data, dict) else None
-    except (OSError, yaml.YAMLError):
+    except UNREADABLE_YAML_ERRORS:
         return None
+    return data if isinstance(data, dict) else None
 
 
 def _journal_file(state_path: str) -> str:
@@ -606,7 +694,7 @@ def _journal_file(state_path: str) -> str:
 
 
 class JournalUnreadableError(Exception):
-    """The journal exists but cannot be parsed as a list of entries.
+    """The journal, or a link in its place, exists but cannot be read as a list.
 
     Callers must not fall back to ``[]``: a writer that does so appends one
     entry onto an assumed-empty history and replaces the damaged file with
@@ -615,26 +703,91 @@ class JournalUnreadableError(Exception):
     """
 
 
+def _leads_nowhere(path: str) -> bool:
+    """Whether *path*, or the folder it is in, is a link that leads nowhere."""
+    return any(
+        os.path.islink(link) and not os.path.exists(link)
+        for link in (os.path.dirname(path), path)
+    )
+
+
+def _folder_fault(path: str) -> tuple[str, str] | None:
+    """Why what stands at *path* cannot serve as a folder, and the remedy.
+
+    None for a folder, and for a path where nothing stands: one can be made there.
+    """
+    if _leads_nowhere(path):
+        return f"{path} is a link that leads nowhere", "Repair or remove the link."
+    if os.path.exists(path) and not os.path.isdir(path):
+        return f"{path} is not a folder", "Move or remove it."
+    return None
+
+
+def _write_fault(path: str) -> tuple[str, str] | None:
+    """Why no file can be made in the folder at *path*, and the remedy; None if one can.
+
+    A folder that is not there is made in the nearest one above that is, so that one
+    is asked.
+    """
+    fault = _folder_fault(path)
+    if fault is not None:
+        return fault
+    asked = os.path.abspath(path)
+    while not os.path.isdir(asked):
+        asked = os.path.dirname(asked)
+    if os.access(asked, os.W_OK | os.X_OK):
+        return None
+    return f"{asked} cannot be written to", "Change its permissions or unlock it."
+
+
+def _unreadable_home(protocol_dir: str, home: str) -> dict | None:
+    """The refusal of a read over a home or state folder that cannot be used, or None.
+
+    Either may be closed, and the state folder may be broken. A home with no state
+    folder is not refused: it holds nothing yet.
+    """
+    path = _state_dir(protocol_dir)
+    fault = _folder_fault(path)
+    for folder in (protocol_dir, path):
+        if fault is None and os.path.isdir(folder) and not os.access(folder, os.X_OK):
+            fault = f"{folder} cannot be entered", "Change its permissions."
+    if fault is None:
+        return None
+    why, remedy = fault
+    return error_response(
+        f"{why}, so nothing in the home of protocol '{home}' can be read. {remedy}"
+    )
+
+
 def _load_entries(filepath: str) -> list[dict]:
     """Read a YAML entry list, or raise :class:`JournalUnreadableError`.
 
     Returns:
-        The entry list, or ``[]`` only when the file does not exist. An empty
-        existing file parses to ``None`` and is unreadable: it is the
+        The entry list, or ``[]`` only when the file does not exist. A link that
+        leads nowhere, on the file or on its folder, is not a missing file. An
+        empty existing file parses to ``None`` and is unreadable: it is the
         signature of a truncated write, not of an empty history.
 
     Raises:
-        JournalUnreadableError: The file exists but is unparseable or parses
-            to something other than a list.
+        JournalUnreadableError: The file cannot be reached or read, a link on it
+            or on its folder leads nowhere, or the file is not UTF-8, is
+            unparseable, holds a value YAML cannot build (a date with month 99)
+            or parses to something other than a list.
     """
-    if not os.path.exists(filepath):
-        return []
     try:
-        with open(filepath) as f:
-            loaded = yaml.safe_load(f)
-    except (OSError, yaml.YAMLError) as exc:
+        os.stat(filepath)
+    except OSError as exc:
+        if isinstance(exc, FileNotFoundError) and not _leads_nowhere(filepath):
+            return []
         raise JournalUnreadableError(
-            f"cannot parse journal at {filepath}: {exc}"
+            f"cannot read journal at {filepath}: {exc}"
+        ) from exc
+    try:
+        with open(filepath, encoding="utf-8") as f:
+            loaded = yaml.safe_load(f)
+    except UNREADABLE_YAML_ERRORS as exc:
+        raise JournalUnreadableError(
+            f"cannot parse journal at {filepath}: {unreadable_yaml_reason(exc)}"
         ) from exc
     if not isinstance(loaded, list):
         raise JournalUnreadableError(
@@ -683,20 +836,80 @@ def _load_or_quarantine(state_path: str, warnings: list[str]) -> list[dict]:
     try:
         return _read_journal(state_path)
     except JournalUnreadableError as exc:
+        return _quarantine(state_path, str(exc), warnings)
+
+
+def _quarantine(state_path: str, problem: str, warnings: list[str]) -> list[dict]:
+    """Move the journal to its ``.corrupt-<UTC stamp>`` name; warn with *problem*.
+
+    Returns:
+        The rows to append to: ``[]``, or those of the journal a peer started when
+        it moved this one first.
+    """
+    journal_path = _journal_file(state_path)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
+    quarantine = f"{journal_path}.corrupt-{stamp}"
+    try:
+        os.replace(journal_path, quarantine)
+    except FileNotFoundError:
+        return _read_journal(state_path)
+    message = (
+        f"{problem}; moved to {os.path.basename(quarantine)} and started a "
+        "fresh journal -- recover it by hand"
+    )
+    logger.warning("[ivy-journal] %s", message)
+    warnings.append(f"[ivy-journal] {message}")
+    return []
+
+
+def _append_or_quarantine(
+    state_path: str, new_entries: list[dict], warnings: list[str]
+) -> list[dict]:
+    """Append to the journal; quarantine one that cannot be read or written back.
+
+    Callers must hold ``journal_lock``. A journal nested too deep loads, but
+    ``yaml.safe_dump`` cannot write it back: the dumper recurses deeper than the
+    loader. New entries nested too deep raise, and the readable journal stays.
+
+    Returns:
+        The entries the journal now holds.
+    """
+    entries = _load_or_quarantine(state_path, warnings)
+    try:
+        _write_journal(state_path, entries + new_entries)
+    except RecursionError as exc:
+        # Which half is at fault: the same write, made from this frame, tries the
+        # old rows and then the new ones beside the journal. A dump called from
+        # here has a few more levels left than the write, so it cannot tell.
+        with tempfile.TemporaryDirectory(dir=state_path, suffix=".tmp") as scratch:
+            try:
+                _write_journal(scratch, entries)
+            except RecursionError:
+                _write_journal(scratch, new_entries)
+            else:
+                raise
         journal_path = _journal_file(state_path)
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-        quarantine = f"{journal_path}.corrupt-{stamp}"
-        try:
-            os.replace(journal_path, quarantine)
-        except FileNotFoundError:
-            return _read_journal(state_path)
-        message = (
-            f"{exc}; moved to {os.path.basename(quarantine)} and started a "
-            "fresh journal -- recover it by hand"
-        )
-        logger.warning("[ivy-journal] %s", message)
-        warnings.append(f"[ivy-journal] {message}")
-        return []
+        problem = f"journal at {journal_path} nests too deep to be written back: {exc}"
+        entries = _quarantine(state_path, problem, warnings)
+        _write_journal(state_path, entries + new_entries)
+    return entries + new_entries
+
+
+#: The actions that only read a home, where a write names it on its own.
+_HOME_READS = ("get", "get_build", "get_journal")
+
+_WorkflowStateAction = Literal[
+    "set",
+    "get",
+    "clear",
+    "get_build",
+    "set_build",
+    "append_journal",
+    "get_journal",
+    "record",
+    "standing",
+    "dossier",
+]
 
 
 def register_workflow_state_tools(mcp: Any, ctx: Any) -> None:
@@ -706,18 +919,7 @@ def register_workflow_state_tools(mcp: Any, ctx: Any) -> None:
     @safe_tool(ctx=ctx)
     async def ivy_workflow_state(
         action: Annotated[
-            Literal[
-                "set",
-                "get",
-                "clear",
-                "get_build",
-                "set_build",
-                "append_journal",
-                "get_journal",
-                "record",
-                "standing",
-                "dossier",
-            ],
+            _WorkflowStateAction,
             Field(
                 description="The operation to run; the description gives each "
                 "action one line."
@@ -888,7 +1090,7 @@ def register_workflow_state_tools(mcp: Any, ctx: Any) -> None:
 
         Responses are trimmed to novel information only (no echo of input
         parameters). Success paths return ``{"success": True, ...}``; failures
-        go through ``error_response()``.
+        say what refused the call.
 
         Actions:
         - set — start a workflow (workflow, phase, protocol)
@@ -908,7 +1110,9 @@ def register_workflow_state_tools(mcp: Any, ctx: Any) -> None:
         get_journal to resume after session break.
         """
         if protocol:
-            refusal = validated_identifier_or_error("protocol", protocol)
+            refusal = validated_identifier_or_error("protocol", protocol, _TOOL)
+            if refusal is None and action in _HOME_READS:
+                refusal = _names_no_home(ctx, protocol)
             if refusal is not None:
                 return refusal
         if action == "set":
@@ -941,10 +1145,10 @@ def register_workflow_state_tools(mcp: Any, ctx: Any) -> None:
 
             return handle_dossier(ctx, protocol, effort_id, subject_prefix)
         else:
-            return error_response(
-                f"Unknown action '{action}'. Valid: set, get, clear, "
-                "get_build, set_build, append_journal, get_journal, record, "
-                "standing, dossier."
+            return invalid_argument(
+                _TOOL,
+                f"Unknown action '{action}'. "
+                f"Valid: {', '.join(get_args(_WorkflowStateAction))}.",
             )
 
 
@@ -955,9 +1159,9 @@ def _handle_set(
     phase: str | None,
 ) -> dict:
     if not workflow:
-        return error_response("action='set' requires 'workflow' parameter.")
+        return invalid_argument(_TOOL, "action='set' requires 'workflow' parameter.")
     if not phase:
-        return error_response("action='set' requires 'phase' parameter.")
+        return invalid_argument(_TOOL, "action='set' requires 'phase' parameter.")
 
     protocol_dir, refusal = _write_destination(ctx, protocol)
     if refusal is not None:
@@ -1030,9 +1234,7 @@ def _handle_set(
             "session_id": None,
         }
         with journal_lock(_journal_file(state_path)):
-            entries = _load_or_quarantine(state_path, warnings)
-            entries.append(transition_entry)
-            _write_journal(state_path, entries)
+            _append_or_quarantine(state_path, [transition_entry], warnings)
         journal_event_ids.append(transition_entry["event_id"])
 
     logger.info("Workflow state set: %s/%s in %s", workflow, phase, protocol_dir)
@@ -1060,6 +1262,9 @@ def _handle_get(ctx: Any, protocol: str | None) -> dict:
             "phase": None,
             "message": "No protocol directory resolved.",
         }
+    refusal = _unreadable_home(protocol_dir, protocol or os.path.basename(protocol_dir))
+    if refusal is not None:
+        return refusal
 
     filepath = os.path.join(_state_dir(protocol_dir), _ACTIVE_WORKFLOW_FILE)
     if not os.path.exists(filepath):
@@ -1072,11 +1277,11 @@ def _handle_get(ctx: Any, protocol: str | None) -> dict:
         }
 
     try:
-        with open(filepath) as f:
+        with open(filepath, encoding="utf-8") as f:
             data = yaml.safe_load(f)
-        if not isinstance(data, dict):
-            data = {}
-    except (OSError, yaml.YAMLError):
+    except UNREADABLE_YAML_ERRORS:
+        data = {}
+    if not isinstance(data, dict):
         data = {}
 
     return {
@@ -1143,6 +1348,9 @@ def _handle_get_build(ctx: Any, protocol: str | None) -> dict:
             "state": None,
             "message": "No protocol directory resolved.",
         }
+    refusal = _unreadable_home(protocol_dir, protocol or os.path.basename(protocol_dir))
+    if refusal is not None:
+        return refusal
 
     filepath = os.path.join(_state_dir(protocol_dir), _BUILD_STATE_FILE)
     if not os.path.exists(filepath):
@@ -1154,9 +1362,9 @@ def _handle_get_build(ctx: Any, protocol: str | None) -> dict:
         }
 
     try:
-        with open(filepath) as f:
+        with open(filepath, encoding="utf-8") as f:
             data = yaml.safe_load(f)
-    except (OSError, yaml.YAMLError):
+    except UNREADABLE_YAML_ERRORS:
         data = None
 
     return {
@@ -1182,16 +1390,22 @@ def _keep_hand_kept_blocks(
 
     Returns:
         ``(merged, None)`` when the write may go ahead, else ``(None, refusal)``.
-        A file that cannot be read cannot say which blocks it holds, so it is
-        never written over.
+        A file that cannot be read, or a link that leads nowhere in its place,
+        cannot say which blocks it holds, so it is never written over.
     """
     try:
         with open(filepath, encoding="utf-8") as f:
             on_disk = yaml.safe_load(f)
     except FileNotFoundError:
+        if _leads_nowhere(filepath):
+            return None, error_response(
+                f"set_build refuses to write over {_BUILD_STATE_FILE}: {filepath} is "
+                "a link that leads nowhere, so the hand-kept blocks behind it would "
+                "be lost. Repair or remove the link. Nothing was written."
+            )
         on_disk = None
-    except (OSError, yaml.YAMLError) as exc:
-        reason = " ".join(str(exc).split())
+    except UNREADABLE_YAML_ERRORS as exc:
+        reason = " ".join(unreadable_yaml_reason(exc).split())
         return None, error_response(
             f"set_build refuses to write over {_BUILD_STATE_FILE}: it cannot be "
             f"read ({reason}), so the hand-kept blocks it may hold would be lost. "
@@ -1218,11 +1432,12 @@ def _keep_hand_kept_blocks(
     if offending:
         names = ", ".join(f"`{key}`" for key in offending)
         noun = "block" if len(offending) == 1 else "blocks"
-        return None, error_response(
+        return None, invalid_argument(
+            _TOOL,
             f"set_build refuses a change to the hand-kept {names} {noun}: a "
             "hand-kept block stays exactly as written, and a build state without "
             "one never gains it. Leave the key out of `state` to keep what is on "
-            "disk. Nothing was written."
+            "disk. Nothing was written.",
         )
     return merged, None
 
@@ -1231,8 +1446,8 @@ def _handle_set_build(
     ctx: Any, protocol: str | None, state_json: str | dict | None
 ) -> dict:
     if not state_json:
-        return error_response(
-            "action='set_build' requires 'state' parameter (JSON string)."
+        return invalid_argument(
+            _TOOL, "action='set_build' requires 'state' parameter (JSON string)."
         )
 
     if isinstance(state_json, dict):
@@ -1241,9 +1456,9 @@ def _handle_set_build(
         try:
             state_dict = json.loads(state_json)
         except (json.JSONDecodeError, TypeError) as exc:
-            return error_response(f"Invalid JSON in 'state' parameter: {exc}")
+            return invalid_argument(_TOOL, f"Invalid JSON in 'state' parameter: {exc}")
         if not isinstance(state_dict, dict):
-            return error_response("'state' must be a JSON object.")
+            return invalid_argument(_TOOL, "'state' must be a JSON object.")
 
     protocol_dir, refusal = _write_destination(ctx, protocol)
     if refusal is not None:
@@ -1275,13 +1490,14 @@ def _handle_append_journal(
     payload_json: str | dict | None,
 ) -> dict:
     if not event_type:
-        return error_response(
-            "action='append_journal' requires 'event_type' parameter."
+        return invalid_argument(
+            _TOOL, "action='append_journal' requires 'event_type' parameter."
         )
     if event_type not in _VALID_EVENT_TYPES:
-        return error_response(
+        return invalid_argument(
+            _TOOL,
             f"Invalid event_type '{event_type}'. "
-            f"Valid: {', '.join(sorted(_VALID_EVENT_TYPES))}."
+            f"Valid: {', '.join(sorted(_VALID_EVENT_TYPES))}.",
         )
 
     payload: dict = {}
@@ -1292,12 +1508,12 @@ def _handle_append_journal(
             try:
                 payload = json.loads(payload_json)
             except (json.JSONDecodeError, TypeError) as exc:
-                return error_response(
-                    f"Invalid JSON in 'state' parameter (event payload): {exc}"
+                return invalid_argument(
+                    _TOOL, f"Invalid JSON in 'state' parameter (event payload): {exc}"
                 )
             if not isinstance(payload, dict):
-                return error_response(
-                    "'state' parameter (event payload) must be a JSON object."
+                return invalid_argument(
+                    _TOOL, "'state' parameter (event payload) must be a JSON object."
                 )
 
     # Shape validation: presence, not truthiness. Contract §3 declares
@@ -1413,19 +1629,96 @@ def _append_journal_entries(
     """
     rotated = False
     with journal_lock(_journal_file(state_path)):
-        entries = _load_or_quarantine(state_path, warnings)
-        entries.extend(new_entries)
-        _write_journal(state_path, entries)
+        entries = _append_or_quarantine(state_path, new_entries, warnings)
         journal_size = len(entries)
-        if journal_size > 200:
+        if journal_size > _JOURNAL_ROWS_KEPT:
             rotated = _rotate_journal(state_path, entries, warnings)
             if rotated:
                 journal_size -= journal_size // 2
     return journal_size, rotated
 
 
+def _not_held(archive: list[dict], rows: list[dict]) -> list[dict]:
+    """The *rows* that *archive* does not hold yet, in their order.
+
+    A row is known by its ``event_id``, and one without an id, or with an empty one, is
+    compared whole. The rows are compared with the archive only, never with each other:
+    one with the id of an archived row, or with no id and equal to one, is taken for
+    that row. A row can be any value: a journal edited by hand can hold one that is not
+    a mapping.
+    """
+
+    def row_id(row: object) -> str | None:
+        event_id = row.get("event_id") if isinstance(row, dict) else None
+        return event_id if event_id and isinstance(event_id, str) else None
+
+    held = {row_id(row) for row in archive}
+    return [
+        row
+        for row in rows
+        if (row not in archive if row_id(row) is None else row_id(row) not in held)
+    ]
+
+
+def _journal_write_failed_since(entries: list[dict], written: float) -> bool:
+    """Whether an archive written at *written* may hold rows of the journal still.
+
+    A rotation runs once the journal holds a row past ``_JOURNAL_ROWS_KEPT``, and it
+    takes the older half out. So a row that far in the journal is, as a rule, younger
+    than every archive, but not after a rotation that wrote its archive and could not
+    write the journal. A row whose ``ts`` cannot be read counts as older, and so does
+    one written less than a second after the archive: a file system may keep whole
+    seconds only. In doubt the answer is yes: that costs a read, never a row.
+    """
+    row = entries[min(_JOURNAL_ROWS_KEPT, len(entries) - 1)]
+    try:
+        at = datetime.fromisoformat(str(row["ts"]))
+    except (KeyError, TypeError, ValueError):
+        return True
+    if at.tzinfo is None:
+        at = at.replace(tzinfo=timezone.utc)
+    return at.timestamp() < written + 1
+
+
+def _held_by_earlier_archives(
+    archive_path: str, entries: list[dict], warnings: list[str]
+) -> list[dict]:
+    """The rows of the earlier days' archives that may hold rows of *entries* still.
+
+    An archive is read only where a failed rotation is possible. One that cannot be
+    read is passed over with a warning: its rows may be archived twice.
+    """
+    folder, today = os.path.split(archive_path)
+    held: list[dict] = []
+    try:
+        names = sorted(n for n in os.listdir(folder) if n.endswith(".yaml"))
+    except FileNotFoundError:
+        return held
+    except OSError as exc:
+        message = f"earlier archives not compared: {exc}"
+        logger.warning("[ivy-journal] %s", message)
+        warnings.append(f"[ivy-journal] {message}")
+        return held
+    for name in names:
+        path = os.path.join(folder, name)
+        try:
+            if name < today and _journal_write_failed_since(
+                entries, os.stat(path).st_mtime
+            ):
+                held += _load_entries(path)
+        except (OSError, JournalUnreadableError) as exc:
+            message = f"earlier archive {name} not compared: {exc}"
+            logger.warning("[ivy-journal] %s", message)
+            warnings.append(f"[ivy-journal] {message}")
+    return held
+
+
 def _rotate_journal(state_path: str, entries: list[dict], warnings: list[str]) -> bool:
     """Archive oldest half of journal entries; return whether rotation ran.
+
+    A write that fails after the archive was written leaves the older half in both
+    files. The next rotation, on that day or a later one, adds only the rows that no
+    such archive holds yet.
 
     Callers must already hold ``journal_lock``. This function deliberately
     does NOT take it: ``flock`` on a second descriptor from the same process
@@ -1436,10 +1729,8 @@ def _rotate_journal(state_path: str, entries: list[dict], warnings: list[str]) -
     archive_entries = entries[:split_at]
     keep_entries = entries[split_at:]
 
-    archive_dir = os.path.join(state_path, _JOURNAL_ARCHIVE_DIR)
-    os.makedirs(archive_dir, exist_ok=True)
     archive_name = datetime.now(timezone.utc).strftime("%Y-%m-%d") + ".yaml"
-    archive_path = os.path.join(archive_dir, archive_name)
+    archive_path = os.path.join(state_path, _JOURNAL_ARCHIVE_DIR, archive_name)
 
     try:
         existing = _load_entries(archive_path)
@@ -1454,9 +1745,24 @@ def _rotate_journal(state_path: str, entries: list[dict], warnings: list[str]) -
 
     # Archive first, truncate second, both atomically. A crash between the
     # two leaves the archived half present in both files -- visible and
-    # recoverable by hand rather than lost.
-    _dump_yaml_atomic(archive_path, existing + archive_entries)
-    _write_journal(state_path, keep_entries)
+    # recoverable by hand rather than lost, and the next rotation leaves
+    # out the rows that archive holds. The kept half is dumped before
+    # either, so that one that nests too deep leaves both files as they were.
+    try:
+        kept = yaml.safe_dump(keep_entries, default_flow_style=False)
+        earlier = _held_by_earlier_archives(archive_path, entries, warnings)
+        fresh = _not_held(earlier + existing, archive_entries)
+        if fresh:
+            _dump_yaml_atomic(archive_path, existing + fresh)
+        write_atomic(_journal_file(state_path), kept)
+    except RecursionError as exc:
+        message = (
+            f"skipping rotation: the journal at {_journal_file(state_path)} or its "
+            f"archive {archive_name} nests too deep to be written back: {exc}"
+        )
+        logger.warning("[ivy-journal] %s", message)
+        warnings.append(f"[ivy-journal] {message}")
+        return False
     return True
 
 
@@ -1465,6 +1771,9 @@ def _handle_get_journal(
     protocol: str | None,
     last_n: int = 20,
 ) -> dict:
+    refusal = least_or_error("last_n", last_n, _TOOL, 1)
+    if refusal is not None:
+        return refusal
     protocol_dir = _resolve_protocol_dir(ctx, protocol)
     if protocol_dir is None:
         return {
@@ -1472,6 +1781,9 @@ def _handle_get_journal(
             "entries": [],
             "message": "No protocol directory resolved.",
         }
+    refusal = _unreadable_home(protocol_dir, protocol or os.path.basename(protocol_dir))
+    if refusal is not None:
+        return refusal
 
     try:
         entries = _read_journal(_state_dir(protocol_dir))

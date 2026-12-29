@@ -1,7 +1,7 @@
 """``partial`` must mean the same thing on every path that sets it.
 
-Two producers already disagreed: ``_error_result`` stamped it True for every
-INCOMPLETE, while ``default_outcome``'s cancelled branch left it False. One
+Two producers once disagreed: ``_error_result`` stamped it True for every
+INCOMPLETE, while ``default_outcome`` left it False for a cancelled run. One
 rule, two implementations, drifting -- inside the contract written to stop
 exactly that. The field answers "did the run start and get interrupted", which
 is a property of the reason, so both producers now derive it from one predicate.
@@ -60,12 +60,9 @@ def test_both_producers_agree(reason):
     assert via_error["partial"] is oc.is_partial(reason)
 
 
-@pytest.mark.parametrize(
-    "flag,reason", [("timed_out", "timeout"), ("cancelled", "cancelled")]
-)
-def test_default_outcome_derives_partial_too(flag, reason):
-    """The second producer. Its cancelled branch used to leave partial False."""
-    out = oc.default_outcome("ivy_verify", {"success": False, flag: True})
-    assert out["reason"] == reason
-    assert out["partial"] is oc.is_partial(reason)
+def test_default_outcome_derives_partial_too():
+    """The second producer. Its timeout is the one interruption it derives."""
+    out = oc.default_outcome("ivy_verify", {"success": False, "timed_out": True})
+    assert out["reason"] == "timeout"
+    assert out["partial"] is oc.is_partial("timeout")
     assert out["partial"] is True

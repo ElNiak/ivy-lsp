@@ -2,22 +2,25 @@
 
 from __future__ import annotations
 
-import logging
 import time
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set
 
-from ivy_lsp.core.analysis.requirement_graph import EdgeType, write_site_file
-from ivy_lsp.core.protocols import IvyServerProtocol
-from ivy_lsp.lsp.visualization import (
-    _cap_response,
-    _get_requirement_graph,
-    _resolve_scope,
+from ivy_lsp.core.analysis.orphan_basis import (
+    NO_GRAPH,
+    ORPHAN_REASON,
+    OrphanBasis,
+    orphan_basis_of,
 )
+from ivy_lsp.core.analysis.requirement_graph import EdgeType
+from ivy_lsp.core.protocols import IvyServerProtocol
+from ivy_lsp.infra.observability import get_logger
+from ivy_lsp.infra.utils.response_cap import cap_response
+from ivy_lsp.lsp.visualization import _get_requirement_graph, _resolve_scope
 
 if TYPE_CHECKING:
     from ivy_lsp.mcp.tools._helpers import ScopeRead
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 _NO_STATE_VARS_WARNING = (
     "The requirement graph holds no state variables, so unguardedStateVars is "
@@ -26,15 +29,22 @@ _NO_STATE_VARS_WARNING = (
 
 
 def handle_coverage_gaps(
-    server: IvyServerProtocol, params: dict, *, read: Optional["ScopeRead"] = None
+    server: IvyServerProtocol,
+    params: dict,
+    *,
+    read: Optional["ScopeRead"] = None,
+    basis: Optional[OrphanBasis] = None,
 ) -> dict:
     """Handle ivy/coverageGaps request.
 
     Identifies coverage gaps in the formal model:
     - Unguarded state variables: read by no requirement or property that
       counts as evidence, whether written or not (``isWritten`` and
-      ``severity`` say which)
-    - Orphan requirements: monitor_action references a non-existent action
+      ``severity`` say which). The model's own come first; an instance
+      expansion (``expansion``), which its module may guard, comes after them,
+      so a cut list loses the expansions first
+    - Orphan requirements: requirements whose target no action declaration in
+      the workspace names (:mod:`ivy_lsp.core.analysis.orphan_basis`)
     - Uncovered RFC requirements: RFC requirements with no matching RFC tag
 
     The state-variable and orphan lists, and the summary's action,
@@ -43,7 +53,9 @@ def handle_coverage_gaps(
     is kept only then. At a test scope a state variable is guarded, and
     written, only by the requirements, properties and write sites inside it;
     at any other reading the whole graph supplies that evidence. An orphan is
-    still judged against every action in the graph.
+    judged against every action the semantic model declares, in any protocol,
+    whatever the view holds; the graph's action nodes never decide it, and
+    ``summary.totalActions`` counts the declarations whose file is held.
 
     Args:
         server: The server whose requirement graph is read.
@@ -54,27 +66,36 @@ def handle_coverage_gaps(
             files: ``testFile`` and the active test are not read, and the
             result carries no ``scopeInfo``. A Language Server request never
             passes it.
+        basis: What orphans are judged against. Without it, the server's own
+            model and indexer give it (:func:`orphan_basis_of`).
 
     Returns:
-        The gap lists and their summary. ``scopeInfo`` names the test scope
+        The gap lists and their summary, whose ``unguardedCount`` counts every
+        entry of ``unguardedStateVars`` and ``unguardedExpansionCount`` the
+        instance expansions among them. ``scopeInfo`` names the test scope
         read, without ``read`` only. ``warnings`` is present when a graph that
         holds requirements holds no state variable, which empties
-        ``unguardedStateVars`` for that reason alone. ``error`` is present when
-        the gaps could not be computed.
+        ``unguardedStateVars`` for that reason alone. When orphans are not
+        judged (the model holds no action declaration, or a file the analysis
+        passes reach is not analysed yet), ``orphanRequirements``, its total
+        and ``summary.orphanReqCount`` are left out and ``warnings`` says why.
+        ``error`` is present when the gaps could not be computed.
     """
+    # With no graph nothing was judged: the orphan list and its count are left
+    # out, as on any reply that judged no orphan, never given as zero.
     _not_ready: Dict[str, Any] = {
         "unguardedStateVars": [],
         "uncoveredRfcRequirements": [],
-        "orphanRequirements": [],
         "summary": {
             "totalActions": 0,
             "totalRequirements": 0,
             "totalStateVars": 0,
             "unguardedCount": 0,
+            "unguardedExpansionCount": 0,
             "totalRfcReqs": 0,
             "uncoveredRfcCount": 0,
-            "orphanReqCount": 0,
         },
+        "warnings": [NO_GRAPH],
     }
     if read is None:
         _not_ready["scopeInfo"] = {"testFile": None, "scoped": False}
@@ -123,14 +144,9 @@ def handle_coverage_gaps(
                     guarded_vars.add(target_id)
 
         written_vars: Set[str] = set()
-        for source_id, etype, target_id in snap.edges:
-            if etype != EdgeType.WRITES:
-                continue
-            if bounded:
-                site_file = write_site_file(source_id)
-                if site_file is None or not held(site_file):
-                    continue
-            written_vars.add(target_id)
+        for (_writer, target_id), sites in snap.write_sites.items():
+            if any(counts(site_file) for site_file, _line in sites):
+                written_vars.add(target_id)
 
         unguarded: List[dict] = []
         held_state_vars = 0
@@ -152,8 +168,10 @@ def handle_coverage_gaps(
                         "isWritten": is_written,
                         "guardedByRequirements": 0,
                         "severity": severity,
+                        "expansion": var_node.expansion,
                     }
                 )
+        unguarded.sort(key=lambda entry: entry["expansion"])
 
         # -- Uncovered RFC requirements -------------------------------------
         uncovered_rfc = snap.get_uncovered_requirements()
@@ -170,18 +188,20 @@ def handle_coverage_gaps(
             )
 
         # -- Orphan requirements --------------------------------------------
-        # Judged against every action of the requirement's own protocol in the
-        # graph, whatever the view holds.
+        # Judged against every action the workspace's model declares, whatever
+        # the view holds.
+        if basis is None:
+            basis = orphan_basis_of(
+                getattr(server, "semantic_model", None),
+                getattr(server, "indexer", None),
+            )
         orphans: List[dict] = []
         held_requirements = 0
         for req in snap.requirements.values():
             if not held(req.file):
                 continue
             held_requirements += 1
-            if (
-                req.monitor_action
-                and graph.node_id_for(req.file, req.monitor_action) not in snap.actions
-            ):
+            if basis.is_orphan(req):
                 orphans.append(
                     {
                         "id": req.id,
@@ -189,24 +209,28 @@ def handle_coverage_gaps(
                         "formulaText": req.formula_text,
                         "file": req.file,
                         "line": req.line,
-                        "reason": (f"Action '{req.monitor_action}' not found in graph"),
+                        "reason": ORPHAN_REASON.format(target=req.monitor_action),
                     }
                 )
 
         result: Dict[str, Any] = {
             "unguardedStateVars": unguarded,
             "uncoveredRfcRequirements": uncovered_rfc_list,
-            "orphanRequirements": orphans,
             "summary": {
-                "totalActions": sum(1 for a in snap.actions.values() if held(a.file)),
+                "totalActions": sum(1 for node in basis.actions if held(node.file)),
                 "totalRequirements": held_requirements,
                 "totalStateVars": held_state_vars,
                 "unguardedCount": len(unguarded),
+                "unguardedExpansionCount": sum(v["expansion"] for v in unguarded),
                 "totalRfcReqs": len(snap.rfc_requirements),
                 "uncoveredRfcCount": len(uncovered_rfc_list),
-                "orphanReqCount": len(orphans),
             },
         }
+        if basis.judged:
+            result["orphanRequirements"] = orphans
+            result["summary"]["orphanReqCount"] = len(orphans)
+        else:
+            result.setdefault("warnings", []).append(basis.not_judged)
         if scope_info is not None:
             result["scopeInfo"] = {
                 "testFile": scope_info.get("testFile"),
@@ -233,14 +257,24 @@ def handle_coverage_gaps(
                 result["uncoveredRfcRequirements"]
             )
             result["summary"]["unguardedCount"] = len(result["unguardedStateVars"])
+            result["summary"]["unguardedExpansionCount"] = sum(
+                v["expansion"] for v in result["unguardedStateVars"]
+            )
         logger.info(
             "handle_coverage_gaps: total %.1fms (snapshot %.1fms)",
             (time.monotonic() - t0) * 1000,
             (t_snap - t0) * 1000,
         )
-        result = _cap_response(result, "unguardedStateVars")
-        result = _cap_response(result, "uncoveredRfcRequirements")
-        result = _cap_response(result, "orphanRequirements")
+        # Each list's total under the key the MCP side's max_items cut uses,
+        # so one list has one total.
+        # A list left out is never cut, so the cut never puts it back.
+        for list_key, total_key in (
+            ("unguardedStateVars", "unguarded_vars_total"),
+            ("uncoveredRfcRequirements", "uncovered_requirements_total"),
+            ("orphanRequirements", "orphan_requirements_total"),
+        ):
+            if list_key in result:
+                result = cap_response(result, list_key, total_key=total_key)
 
         return result
     except Exception as exc:

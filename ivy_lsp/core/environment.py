@@ -5,7 +5,6 @@ from __future__ import annotations
 import dataclasses
 import functools
 import importlib.util
-import logging
 import os
 import subprocess
 import sys
@@ -13,8 +12,9 @@ from dataclasses import dataclass
 from typing import Optional
 
 from ivy_lsp.infra.config import get_config
+from ivy_lsp.infra.observability import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 @functools.lru_cache(maxsize=1)
@@ -321,7 +321,7 @@ def detect_ivy_install(
     return install
 
 
-# This process's record, written once at process start by record_ivy_install.
+# This process's record: the last one record_ivy_install made, or None.
 _recorded_install: IvyInstall | None = None
 
 
@@ -359,6 +359,16 @@ def recorded_ivy_install() -> IvyInstall | None:
         process has not recorded one.
     """
     return _recorded_install
+
+
+def reset_ivy_install_record() -> None:
+    """Forget this process's Ivy install record (for tests).
+
+    Until :func:`record_ivy_install` stores another one,
+    :func:`recorded_ivy_install` answers None.
+    """
+    global _recorded_install
+    _recorded_install = None
 
 
 def canonical_root_for_workers(workspace_root: str | None = None) -> str | None:

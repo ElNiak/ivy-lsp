@@ -1,38 +1,34 @@
 """The public-action probe: Engine Landing 22, Slice A (67 R1, R3).
 
-``probe_public_actions`` loads a file once under the canonical Ivy and runs
+``IvyRunner.probe`` loads a file once under the canonical Ivy and runs
 ``ivy_check``'s own per-isolate loop (``with im.module.copy():
 create_isolate(I)``) with no solver call, returning each isolate's public
 actions (``ext:`` stripped) or why ``ivy_check`` would never check an action
 there. Slice B consumes its return shape, so the shape is pinned here:
 
   * the command: the child module under ``sys.executable -c``, never ``-m``,
-    staged exactly as ``run_ivy_check`` stages;
+    staged exactly as ``IvyRunner.check`` stages;
   * the four closed statuses -- ``ok``, ``timeout``, ``load_failed``,
     ``unparseable`` -- each carrying every key;
   * the closed skip vocabulary;
   * the probe against real Ivy on small fixtures;
-  * the child module imports no Ivy at module level, and holds no silent
-    broad handler (map #9's 16 ruling 1).
+  * the child module imports no Ivy at module level.
 """
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import os
 import subprocess
 import sys
-from pathlib import Path
+import textwrap
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from _silent_handlers import find_silent_broad_handlers
 
-from ivy_lsp.core import public_action_probe
+from ivy_lsp.core.ivy_run import IvyRunner, RunWorkspace, ServerInterpreter
 from ivy_lsp.core.public_action_probe import RESULT_MARKER, SKIP_REASONS
-from ivy_lsp.core.verification import probe_public_actions
-from ivy_lsp.infra.utils.async_subprocess import SubprocessResult
+from ivy_lsp.infra.utils.async_subprocess import SubprocessResult, ending_with_server
 
 pytestmark = pytest.mark.unit
 
@@ -53,13 +49,16 @@ def _marker(payload: dict) -> str:
     return RESULT_MARKER + json.dumps(payload)
 
 
-def _entry(actions=(), skipped=None, skip_detail=None, error=None) -> dict:
-    """One isolate's entry, in the closed four-key shape."""
+def _entry(
+    actions=(), skipped=None, skip_detail=None, error=None, crashed=None
+) -> dict:
+    """One isolate's entry, in the closed five-key shape."""
     return {
         "actions": list(actions),
         "skipped": skipped,
         "skip_detail": skip_detail,
         "error": error,
+        "crashed": crashed,
     }
 
 
@@ -67,15 +66,23 @@ def _skip(code: str, method: str | None = None) -> dict:
     return _entry(skipped=code, skip_detail=SKIP_REASONS[code].format(method=method))
 
 
+def _runner(staging_dir: str | None = None) -> IvyRunner:
+    """A runner on this process's own interpreter, as the server makes one."""
+    return IvyRunner(
+        ServerInterpreter(),
+        lambda: RunWorkspace(resolver=None, staging_dir=staging_dir),
+    )
+
+
 async def _probe(result: SubprocessResult, **kwargs):
     """Run the probe on a mocked subprocess; return (response, the mock)."""
+    path = kwargs.pop("filepath", "/tmp/model.ivy")
+    runner = _runner(kwargs.pop("staging_dir", None))
     with patch(
-        "ivy_lsp.core.verification.run_ivy_subprocess", new_callable=AsyncMock
+        "ivy_lsp.core.ivy_run.run_ivy_subprocess", new_callable=AsyncMock
     ) as mock_run:
         mock_run.return_value = result
-        response = await probe_public_actions(
-            kwargs.pop("filepath", "/tmp/model.ivy"), **kwargs
-        )
+        response = await runner.probe(path, **kwargs)
     return response, mock_run
 
 
@@ -114,7 +121,7 @@ async def test_probe_runs_the_child_module_under_sys_executable():
         _ok_result(_marker({"status": "ok", "isolates": {}})), timeout=42.0
     )
     cmd = mock_run.call_args[0][0]
-    assert cmd == [sys.executable, "-c", _PRELUDE, "model.ivy"]
+    assert cmd == ending_with_server([sys.executable, "-c", _PRELUDE, "model.ivy"])
     assert "-m" not in cmd
     assert mock_run.call_args.kwargs["cwd"] == "/tmp"
     assert mock_run.call_args.kwargs["timeout"] == 42.0
@@ -122,7 +129,7 @@ async def test_probe_runs_the_child_module_under_sys_executable():
     assert response["status"] == "ok"
 
 
-async def test_probe_stages_like_run_ivy_check(tmp_path):
+async def test_probe_stages_like_a_check(tmp_path):
     """The staged copy's directory is the cwd and its basename the argument."""
     staging = tmp_path / "staging"
     staging.mkdir()
@@ -251,6 +258,50 @@ async def test_no_marker_line_is_unparseable_never_an_empty_success():
     assert response["raw_output_tail"].endswith("KeyError: 'x'")
 
 
+async def test_the_tail_keeps_every_traceback_of_a_chain():
+    """What Ivy said of the model may stand in the first one alone."""
+    header = "Traceback (most recent call last):"
+    frames = ['  File "/ivy/ivy_isolate.py", line 1, in f'] * 30
+    chain = [
+        header,
+        *frames,
+        "ivy.ivy_utils.IvyError: model.ivy: line 3: error: unknown type: u",
+        "During handling of the above exception, another exception occurred:",
+        header,
+        *frames,
+        "KeyError: 'x'",
+    ]
+    response, _ = await _probe(
+        SubprocessResult(
+            success=False,
+            message="Exit code 1",
+            output_lines=["starting ivy_check...", *chain],
+            duration=0.7,
+            returncode=1,
+        )
+    )
+    assert response["raw_output_tail"].splitlines() == chain
+
+
+async def test_a_short_traceback_at_the_end_leaves_the_last_lines_before_it():
+    """A traceback far back opens the tail earlier; one at the end never later."""
+    output = [
+        *(f"line {number}" for number in range(100)),
+        "Traceback (most recent call last):",
+        "KeyError: 'x'",
+    ]
+    response, _ = await _probe(
+        SubprocessResult(
+            success=False,
+            message="Exit code 1",
+            output_lines=output,
+            duration=0.7,
+            returncode=1,
+        )
+    )
+    assert response["raw_output_tail"].splitlines() == output[-40:]
+
+
 async def test_a_clean_exit_with_no_marker_is_still_unparseable():
     response, _ = await _probe(_ok_result("starting ivy_check...", "OK"))
     assert response["status"] == "unparseable"
@@ -293,6 +344,12 @@ async def test_a_clean_exit_with_no_marker_is_still_unparseable():
         _marker(
             {"status": "ok", "isolates": {"this": {**_skip("trusted"), "error": "e"}}}
         ),
+        _marker({"status": "ok", "isolates": {"this": _entry(crashed=1)}}),
+        _marker({"status": "ok", "isolates": {"this": _entry(["a"], crashed="e")}}),
+        _marker({"status": "ok", "isolates": {"this": _entry(error="e", crashed="e")}}),
+        _marker(
+            {"status": "ok", "isolates": {"this": {**_skip("extract"), "crashed": "e"}}}
+        ),
         _marker({"status": "load_failed"}),
     ],
     ids=[
@@ -313,6 +370,10 @@ async def test_a_clean_exit_with_no_marker_is_still_unparseable():
         "error-not-a-string",
         "error-with-actions",
         "error-with-skip",
+        "crash-not-a-string",
+        "crash-with-actions",
+        "crash-with-error",
+        "crash-with-skip",
         "load-failed-without-message",
     ],
 )
@@ -326,35 +387,6 @@ async def test_a_malformed_marker_line_is_unparseable(line):
 
 
 # -- against real Ivy ---------------------------------------------------------
-
-
-def _ivy_check_importable() -> bool:
-    # `ivy` alone is a PEP 420 namespace package that may import with no Ivy
-    # behind it, so look for the module the probe's child imports.
-    try:
-        return importlib.util.find_spec("ivy.ivy_check") is not None
-    except ImportError:
-        return False
-
-
-requires_ivy = pytest.mark.skipif(
-    not _ivy_check_importable(), reason="Ivy's ivy_check is not importable"
-)
-
-
-@pytest.fixture
-def _child_env(monkeypatch):
-    """Strip the keys that would steer the child.
-
-    The venv's pytest-cov ``.pth`` starts coverage in any child inheriting
-    ``COV_CORE_*`` / ``COVERAGE_*``, and the suite's coverage combine then
-    raises INTERNALERROR (as ``test_canonical_ivy_entry.py`` records); a
-    plugin option from a live session would steer the child engine.
-    Production passes ``env=None`` and inherits; only the test's env changes.
-    """
-    for key in list(os.environ):
-        if key.startswith(("COV_CORE_", "COVERAGE_", "CLAUDE_PLUGIN_OPTION_")):
-            monkeypatch.delenv(key)
 
 
 _PLAIN_MODEL = """\
@@ -490,13 +522,13 @@ attribute counter.method = mc
 """
 
 
-@requires_ivy
-async def test_probe_against_real_ivy(tmp_path, _child_env):
+@pytest.mark.usefixtures("clean_child_env")
+async def test_probe_against_real_ivy(tmp_path):
     """A plain isolate, an extract, a trusted isolate, and ``this``."""
     model = tmp_path / "probe_model.ivy"
     model.write_text(_PLAIN_MODEL)
 
-    response = await probe_public_actions(str(model), timeout=120.0)
+    response = await _runner().probe(str(model), timeout=120.0)
 
     assert response["status"] == "ok", response
     assert response["isolates"] == {
@@ -510,13 +542,13 @@ async def test_probe_against_real_ivy(tmp_path, _child_env):
     assert response["duration_seconds"] > 0
 
 
-@requires_ivy
-async def test_probe_marks_an_isolate_proof_on_real_ivy(tmp_path, _child_env):
+@pytest.mark.usefixtures("clean_child_env")
+async def test_probe_marks_an_isolate_proof_on_real_ivy(tmp_path):
     """An isolate with a proof is checked by proof, never action by action."""
     model = tmp_path / "probe_model.ivy"
     model.write_text(_PROOF_MODEL)
 
-    response = await probe_public_actions(str(model), timeout=120.0)
+    response = await _runner().probe(str(model), timeout=120.0)
 
     assert response["status"] == "ok", response
     assert response["isolates"] == {
@@ -525,15 +557,13 @@ async def test_probe_marks_an_isolate_proof_on_real_ivy(tmp_path, _child_env):
     }
 
 
-@requires_ivy
-async def test_probe_keeps_other_isolates_when_one_fails_on_real_ivy(
-    tmp_path, _child_env
-):
+@pytest.mark.usefixtures("clean_child_env")
+async def test_probe_keeps_other_isolates_when_one_fails_on_real_ivy(tmp_path):
     """Ruling 7: ``create_isolate(a)`` raising is ``a``'s error entry alone."""
     model = tmp_path / "probe_model.ivy"
     model.write_text(_ISOLATE_ERROR_MODEL)
 
-    response = await probe_public_actions(str(model), timeout=120.0)
+    response = await _runner().probe(str(model), timeout=120.0)
 
     assert response["status"] == "ok", response
     isolates = response["isolates"]
@@ -548,13 +578,235 @@ async def test_probe_keeps_other_isolates_when_one_fails_on_real_ivy(
     assert not any(d["severity"] == "error" for d in response["diagnostics"])
 
 
-@requires_ivy
-async def test_probe_marks_a_model_checking_method_on_real_ivy(tmp_path, _child_env):
+class _RaisingInterpreter(ServerInterpreter):
+    """The server's interpreter, whose Ivy raises when it builds the isolate ``a``."""
+
+    def __init__(self, raised: str) -> None:
+        super().__init__()
+        self._raising = f"""\
+from ivy import ivy_isolate
+create = ivy_isolate.create_isolate
+def raising(name):
+    if name == "a":
+{textwrap.indent(raised, " " * 8)}
+    return create(name)
+ivy_isolate.create_isolate = raising
+"""
+
+    async def run(self, argv, **kwargs):
+        python, option, prelude, *rest = argv
+        changed = [python, option, self._raising + prelude, *rest]
+        return await super().run(changed, **kwargs)
+
+
+async def _probe_raising(tmp_path, raised: str) -> dict:
+    """Probe a model of three isolates whose ``a`` ends in *raised*, a piece of code."""
+    model = tmp_path / "probe_model.ivy"
+    model.write_text(_ISOLATE_ERROR_MODEL)
+    runner = IvyRunner(
+        _RaisingInterpreter(raised),
+        lambda: RunWorkspace(resolver=None, staging_dir=None),
+    )
+    return await runner.probe(str(model), timeout=60.0)
+
+
+@pytest.mark.parametrize(
+    "raised, error",
+    [
+        (
+            "from ivy.logic import SortError; raise SortError('t is not u')",
+            "ivy.logic.SortError: t is not u",
+        ),
+        ("from ivy.logic import SortError; raise SortError", "ivy.logic.SortError"),
+        (
+            "from ivy.ivy_compiler import cfrfail; raise cfrfail('x')",
+            "ivy.ivy_compiler.cfrfail: x",
+        ),
+        (
+            "from ivy.logic import SortError; raise KeyError('x') from SortError('t')",
+            "ivy.logic.SortError: t",
+        ),
+        (
+            """\
+from ivy.logic import SortError
+try:
+    raise SortError("t")
+except SortError:
+    try:
+        {}["x"]
+    except KeyError:
+        [][0]""",
+            "ivy.logic.SortError: t",
+        ),
+        (
+            """\
+from ivy.logic import SortError
+class Empty(Exception):
+    __len__ = lambda self: 0
+try:
+    try:
+        raise SortError("t")
+    except SortError:
+        raise Empty
+except Empty as exc:
+    raise KeyError("x") from exc""",
+            "ivy.logic.SortError: t",
+        ),
+    ],
+    ids=[
+        "another-base-class",
+        "no-message",
+        "no-base-class-of-ivys",
+        "the-cause-of-pythons",
+        "the-context-of-pythons",
+        "a-cause-that-counts-as-false",
+    ],
+)
+@pytest.mark.usefixtures("clean_child_env")
+async def test_an_error_of_ivys_own_is_kept_on_its_isolate(tmp_path, raised, error):
+    """Whatever the class derives from, and in the words a traceback ends with."""
+    response = await _probe_raising(tmp_path, raised)
+
+    assert response["status"] == "ok", response
+    assert response["isolates"] == {
+        "a": _entry(error=error),
+        "c": _entry(["c.hit"]),
+        "this": _entry(["a.go", "c.hit"]),
+    }
+
+
+@pytest.mark.parametrize(
+    "raised, last",
+    [
+        ("raise KeyError('x')", "KeyError: 'x'"),
+        (
+            "from ivy_lsp.core.rfc import FetchError; raise FetchError('x')",
+            "ivy_lsp.core.rfc.fetcher.FetchError: x",
+        ),
+        (
+            """\
+from ivy.logic import SortError
+try:
+    raise SortError("t")
+except SortError:
+    raise KeyError("x") from None""",
+            "KeyError: 'x'",
+        ),
+        (
+            """\
+try:
+    {}["x"]
+except KeyError as exc:
+    first = exc
+    try:
+        [][0]
+    except IndexError as exc:
+        second = exc
+raise first from second""",
+            "KeyError: 'x'",
+        ),
+    ],
+    ids=["pythons", "the-engines", "one-that-hides-ivys", "a-chain-that-is-a-loop"],
+)
+@pytest.mark.usefixtures("clean_child_env")
+async def test_an_error_that_is_not_ivys_own_is_a_crash_on_its_isolate(
+    tmp_path, raised, last
+):
+    """It says nothing of the model, so it is no error, and the others are listed."""
+    response = await _probe_raising(tmp_path, raised)
+
+    assert response["status"] == "ok", response
+    assert response["isolates"] == {
+        "a": _entry(crashed=last),
+        "c": _entry(["c.hit"]),
+        "this": _entry(["a.go", "c.hit"]),
+    }
+
+
+@pytest.mark.parametrize(
+    "printed, status, kept",
+    [
+        (
+            "sort s\nerror: bounds for s are not int",
+            1,
+            {"error": "error: bounds for s are not int"},
+        ),
+        ("a.ivy: line 3: error: odd", 1, {"error": "a.ivy: line 3: error: odd"}),
+        ("error: odd\n  in s", 1, {"error": "error: odd\n  in s"}),
+        (
+            "sort s\nget_model failed",
+            1,
+            {"crashed": "Ivy exited with 1 after it printed: get_model failed"},
+        ),
+        ("", 3, {"crashed": "Ivy exited with 3 and said nothing"}),
+    ],
+    ids=[
+        "after-its-error",
+        "after-a-placed-error",
+        "after-an-error-of-two-lines",
+        "after-a-word",
+        "in-silence",
+    ],
+)
+@pytest.mark.usefixtures("clean_child_env")
+async def test_an_exit_of_ivys_is_kept_on_its_isolate(tmp_path, printed, status, kept):
+    """Only an error that Ivy printed speaks of the model; any other exit is a crash."""
+    response = await _probe_raising(tmp_path, f"print({printed!r}); exit({status})")
+
+    assert response["status"] == "ok", response
+    assert response["isolates"] == {
+        "a": _entry(**kept),
+        "c": _entry(["c.hit"]),
+        "this": _entry(["a.go", "c.hit"]),
+    }
+    assert "error: " not in response["raw_output_tail"]
+
+
+@pytest.mark.parametrize(
+    "ending",
+    [
+        "return create(name)",
+        "raise KeyError('x')",
+        "print('error: odd'); exit(1)",
+    ],
+    ids=["ivys-own-error", "a-crash", "an-error-it-printed"],
+)
+@pytest.mark.usefixtures("clean_child_env")
+async def test_what_ivy_prints_as_it_builds_an_isolate_stays_in_the_output(
+    tmp_path, ending
+):
+    response = await _probe_raising(
+        tmp_path, f"print('a.ivy: line 3: warning: odd')\n{ending}"
+    )
+
+    assert response["status"] == "ok", response
+    assert [d["message"] for d in response["diagnostics"]] == ["odd"]
+
+
+@pytest.mark.parametrize(
+    "ending",
+    ["return create(name)", "raise KeyError('x')", "exit(1)"],
+    ids=["ivys-own-error", "a-crash", "an-exit"],
+)
+@pytest.mark.usefixtures("clean_child_env")
+async def test_a_line_ivy_leaves_unfinished_loses_no_isolate(tmp_path, ending):
+    """The result line stands on a line of its own, where the parent looks for it."""
+    response = await _probe_raising(
+        tmp_path, f"print('searching...', end=' ')\n{ending}"
+    )
+
+    assert response["status"] == "ok", response
+    assert set(response["isolates"]) == {"a", "c", "this"}
+    assert response["raw_output_tail"].splitlines()[-1] == "searching..."
+
+
+@pytest.mark.usefixtures("clean_child_env")
+async def test_probe_marks_a_model_checking_method_on_real_ivy(tmp_path):
     """Ruling 6: a non-``ic`` method never reads ``action=``, so it is skipped."""
     model = tmp_path / "probe_model.ivy"
     model.write_text(_METHOD_MODEL)
 
-    response = await probe_public_actions(str(model), timeout=120.0)
+    response = await _runner().probe(str(model), timeout=120.0)
 
     assert response["status"] == "ok", response
     assert response["isolates"] == {
@@ -567,18 +819,44 @@ async def test_probe_marks_a_model_checking_method_on_real_ivy(tmp_path, _child_
     }
 
 
-@requires_ivy
-async def test_probe_reports_a_load_failure_on_real_ivy(tmp_path, _child_env):
+@pytest.mark.usefixtures("clean_child_env")
+async def test_probe_reports_a_load_failure_on_real_ivy(tmp_path):
     model = tmp_path / "probe_model.ivy"
     model.write_text(_BAD_MODEL)
 
-    response = await probe_public_actions(str(model), timeout=120.0)
+    response = await _runner().probe(str(model), timeout=120.0)
 
     assert response["status"] == "load_failed", response
     assert response["isolates"] == {}
     assert "unknown symbol: nosuch" in response["message"]
     assert [(d["file"], d["line"], d["message"]) for d in response["diagnostics"]] == [
         ("probe_model.ivy", 5, "unknown symbol: nosuch")
+    ]
+
+
+@pytest.mark.usefixtures("clean_child_env")
+async def test_a_traceback_of_the_load_names_ivys_loader(tmp_path):
+    """The frame a per-action fan-out knows an exception of the load by."""
+    model = tmp_path / "probe_model.ivy"
+    model.write_bytes(b"#lang ivy1.7\n\xff\n")
+
+    response = await _runner().probe(str(model), timeout=60.0)
+
+    assert response["status"] == "unparseable", response
+    assert ", in ivy_load_file\n" in response["raw_output_tail"]
+
+
+@pytest.mark.usefixtures("clean_child_env")
+async def test_a_repeated_declaration_gives_ivys_diagnostic(tmp_path):
+    """Ivy prints a repeated declaration with its line in brackets."""
+    model = tmp_path / "probe_model.ivy"
+    model.write_text("#lang ivy1.7\n\nrelation r\nrelation r\n")
+
+    response = await _runner().probe(str(model), timeout=60.0)
+
+    assert response["status"] == "load_failed", response
+    assert [(d["file"], d["line"], d["message"]) for d in response["diagnostics"]] == [
+        ("probe_model.ivy", 4, "redefining r (from probe_model.ivy: line 3)")
     ]
 
 
@@ -619,6 +897,27 @@ def test_importing_the_child_module_imports_no_ivy():
     assert proc.stdout.splitlines()[-1] == "[]"
 
 
-def test_child_module_has_no_silent_broad_handler():
-    """Map #9's 16 ruling 1, for the file this slice creates."""
-    assert find_silent_broad_handlers(str(Path(public_action_probe.__file__))) == []
+@pytest.mark.parametrize(
+    "body, line, message",
+    [
+        ("relation r\nobject a = {\n", 0, "unexpected end of input"),
+        ("relation r\nmacro z = { r := true }\n" * 2, 0, "redefining z"),
+        ("\n<<<\n`foo\n>>>\n", 3, "unterminated back-quote"),
+    ],
+    ids=["unclosed-block", "macro-declared-twice", "file-named-twice"],
+)
+@pytest.mark.usefixtures("clean_child_env")
+async def test_a_model_that_does_not_load_gives_ivys_diagnostic(
+    tmp_path, body, line, message
+):
+    """Ivy gives the first two no line, and names the file of the last one twice."""
+    model = tmp_path / "probe_model.ivy"
+    model.write_text(f"#lang ivy1.7\n{body}")
+
+    response = await _runner().probe(str(model), timeout=60.0)
+
+    assert response["status"] == "load_failed", response
+    assert ("probe_model.ivy", line, message) in [
+        (d["file"], d["line"], d["message"]) for d in response["diagnostics"]
+    ]
+    assert {d["file"] for d in response["diagnostics"]} == {"probe_model.ivy"}

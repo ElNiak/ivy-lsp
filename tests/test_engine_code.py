@@ -34,6 +34,7 @@ from ivy_lsp.mcp.client import (
     set_sidecar_host_engine,
     sidecar_host_engine,
 )
+from tests.helpers.mcp_child import ivy_lsp_root
 
 pytestmark = pytest.mark.unit
 
@@ -323,13 +324,6 @@ entry.main()
 """
 
 
-def _ivy_lsp_root() -> str:
-    """The checkout the test process imports ``ivy_lsp`` from."""
-    import ivy_lsp
-
-    return os.path.dirname(os.path.dirname(os.path.abspath(ivy_lsp.__file__)))
-
-
 def _start_up_lines(tmp_path, engine_env: dict[str, str]) -> tuple[list[str], str]:
     """Start a server with *engine_env* as its only engine variables.
 
@@ -360,7 +354,7 @@ def _start_up_lines(tmp_path, engine_env: dict[str, str]) -> tuple[list[str], st
             "IVY_SESSION_ID": f"engine-code-test-{uuid.uuid4().hex}",
             "TMPDIR": str(tmp_path),
             "PYTHONPATH": os.pathsep.join(
-                p for p in (_ivy_lsp_root(), env.get("PYTHONPATH")) if p
+                p for p in (ivy_lsp_root(), env.get("PYTHONPATH")) if p
             ),
             **engine_env,
         }

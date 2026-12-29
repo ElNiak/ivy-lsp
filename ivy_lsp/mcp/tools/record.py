@@ -1,4 +1,4 @@
-"""The record action: one act on a home's record, its determinations, tickets and efforts.
+"""The record action: one act on a home's record of determinations, tickets and efforts.
 
 ``ivy_workflow_state(action="record", act=...)`` dispatches here. Each
 determination, ticket or effort is one YAML file in the home's state directory (see
@@ -45,6 +45,14 @@ action cannot hold, so it is cited as not preserved unless the caller cites one.
 ``attach`` appends late evidence to a determination already written: no
 amendment, no history entry and no journal row.
 
+Every subject an act writes keeps its file in one form, through
+:mod:`ivy_lsp.mcp.tools.workspace_file`: relative to the Workspace root under it,
+absolute outside it, a file given in another form placed from its candidates and
+one no candidate names written as given; the reply's warnings say which. A ``file``
+citation's path, a close's findings path included, is placed the same way through
+the pointer resolver, as given first. A correction stamps the new subject again and
+keeps the stamp it displaced.
+
 Every pointer an act cites is resolved when the act writes it, through
 :mod:`ivy_lsp.mcp.tools.pointer_resolver`: a journal row in the named home's
 live journal or its archive, a preserved output in this home's store, a
@@ -58,6 +66,7 @@ pointer at a commit costs a ``git`` call, inside the record lock.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import subprocess
@@ -67,11 +76,23 @@ from typing import Any
 
 import yaml
 
-from ivy_lsp.mcp.tools import error_response, pointer_resolver
+from ivy_lsp.infra.utils.serialization import (
+    UNREADABLE_YAML_ERRORS,
+    unreadable_yaml_reason,
+)
+from ivy_lsp.mcp.tools import error_response, invalid_argument, pointer_resolver
 from ivy_lsp.mcp.tools._helpers import identifier_problem
 from ivy_lsp.mcp.tools.journal_locking import record_lock
 from ivy_lsp.mcp.tools.plugin_snapshot import BUNDLE, snapshot_identity
 from ivy_lsp.mcp.tools.preserved import preserve
+from ivy_lsp.mcp.tools.record_reader import (
+    closed_fault,
+    is_claimed,
+    is_closed,
+    is_open_effort,
+    read_records,
+    record_names,
+)
 from ivy_lsp.mcp.tools.record_schema import (
     CERTIFICATION_RUNNERS,
     FORBIDDEN_RUNNER,
@@ -82,20 +103,23 @@ from ivy_lsp.mcp.tools.record_schema import (
     RECORD_KINDS,
     RECORD_SCHEMA,
     RECORD_VALUE_ENUMS,
-    is_record_file_name,
     new_record_id,
 )
 from ivy_lsp.mcp.tools.workflow_state import (
     _append_journal_entries,
     _dump_yaml_atomic,
     _ensure_state_dir,
+    _folder_fault,
     _journal_entry,
+    _leads_nowhere,
     _read_active_state,
     _resolve_protocol_dir,
     _state_dir,
     _validate_payload_values,
     _write_destination,
+    _write_fault,
 )
+from ivy_lsp.mcp.tools.workspace_file import place, place_subject
 
 _BY = ("session", "user")
 _TICKET_KINDS = RECORD_VALUE_ENUMS["ticket.kind"]
@@ -104,8 +128,22 @@ _CLOSE_WORDS = RECORD_VALUE_ENUMS["close.word"]
 _CITED_ON_DONE = ("question", "research")
 
 
+_TOOL = "ivy_workflow_state"
+
+
 class _Refused(Exception):
-    """An act refused before anything is written; the message says why."""
+    """An act refused before anything is written; the message says why.
+
+    The call is what must change: an argument, or the record it names.
+    """
+
+
+class _HomeFault(_Refused):
+    """An act refused for what the home holds on disk, which no argument changes.
+
+    A record or a folder there cannot be read or written, or holds a value the
+    act may not replace.
+    """
 
 
 @dataclass
@@ -178,28 +216,38 @@ def handle_record(
         it wrote them, ``superseded_ids`` (the heads a supersession marked),
         ``gap_ticket_ids`` (one question ticket per gap) and
         ``question_ticket_id`` (the ticket a withdrawal reopened or opened);
-        ``attach`` adds ``determination_id``. A refusal is an
-        ``error_response`` naming the reason; it writes nothing.
+        ``attach`` adds ``determination_id``. A refusal is an error
+        reply naming the reason, ERROR ``invalid_argument`` unless the home's
+        own files are at fault; it writes nothing.
     """
     if act not in _ACTS:
-        return error_response(f"Unknown act {act!r}. Valid: {', '.join(_ACTS)}.")
+        return invalid_argument(
+            _TOOL, f"Unknown act {act!r}. Valid: {', '.join(_ACTS)}."
+        )
     fields: Any = state if state is not None else {}
     if isinstance(fields, str):
         try:
             fields = json.loads(fields) if fields.strip() else {}
         except json.JSONDecodeError as exc:
-            return error_response(f"Invalid JSON in 'state' (the act's fields): {exc}")
+            return invalid_argument(
+                _TOOL, f"Invalid JSON in 'state' (the act's fields): {exc}"
+            )
     if not isinstance(fields, dict):
-        return error_response("'state' (the act's fields) must be a JSON object.")
+        return invalid_argument(
+            _TOOL, "'state' (the act's fields) must be a JSON object."
+        )
 
     by = fields.get("by", "session")
     if by not in _BY:
-        return error_response(f"'by' must be one of {', '.join(_BY)}; got {by!r}.")
+        return invalid_argument(
+            _TOOL, f"'by' must be one of {', '.join(_BY)}; got {by!r}."
+        )
     record_id = fields.get("record_id")
     if by == "user" and not (isinstance(record_id, str) and record_id.strip()):
-        return error_response(
+        return invalid_argument(
+            _TOOL,
             "A user's act must cite the user's answer: pass 'record_id', the id of "
-            "the question record holding it."
+            "the question record holding it.",
         )
 
     protocol_dir, refusal = _write_destination(ctx, protocol)
@@ -219,8 +267,10 @@ def handle_record(
     try:
         with record_lock(a.state_dir):
             kind, rid = _ACTS[act](a)
-    except _Refused as exc:
+    except _HomeFault as exc:
         return error_response(f"{act} refused: {exc}")
+    except _Refused as exc:
+        return invalid_argument(_TOOL, f"{act} refused: {exc}")
 
     result: dict[str, Any] = {
         "success": True,
@@ -257,12 +307,19 @@ def _read(state_dir: str, kind: str, rid: Any) -> dict:
     try:
         with open(path, encoding="utf-8") as f:
             record = yaml.safe_load(f)
-    except FileNotFoundError:
-        raise _Refused(f"no {kind} {rid} in this home") from None
-    except (OSError, yaml.YAMLError) as exc:
-        raise _Refused(f"{kind} {rid} is unreadable: {exc}") from None
+    except UNREADABLE_YAML_ERRORS as exc:
+        if isinstance(exc, FileNotFoundError) and not _leads_nowhere(path):
+            raise _Refused(f"no {kind} {rid} in this home") from None
+        fault = _folder_fault(os.path.dirname(path)) or closed_fault(exc)
+        if fault is not None:
+            why, remedy = fault
+            raise _HomeFault(
+                f"{why}, so {kind} {rid} cannot be read. {remedy}"
+            ) from None
+        reason = unreadable_yaml_reason(exc)
+        raise _HomeFault(f"{kind} {rid} is unreadable: {reason}") from None
     if not isinstance(record, dict):
-        raise _Refused(f"{kind} {rid} is unreadable: not a mapping")
+        raise _HomeFault(f"{kind} {rid} is unreadable: not a mapping")
     return record
 
 
@@ -270,22 +327,55 @@ def _write(state_dir: str, kind: str, record: dict) -> None:
     _dump_yaml_atomic(_record_path(state_dir, kind, record["id"]), record)
 
 
-def _tickets(state_dir: str) -> list[dict]:
-    """Every readable ticket of a home; a directory read takes only record names."""
-    directory = os.path.join(state_dir, RECORD_KINDS["ticket"][1])
+def _is_locked(path: str) -> bool:
+    """Whether the system lets nobody change the file at *path* (an immutable flag).
+
+    A rename replaces a file whatever the file's own permissions are, so a file that
+    is only read-only (``EACCES``) is not locked. Opening it changes nothing in it.
+    """
     try:
-        names = sorted(os.listdir(directory))
-    except FileNotFoundError:
-        return []
-    tickets = []
-    for name in names:
-        if not is_record_file_name(name):
-            continue
-        try:
-            tickets.append(_read(state_dir, "ticket", name[: -len(".yaml")]))
-        except _Refused:
-            continue
-    return tickets
+        os.close(os.open(path, os.O_WRONLY | os.O_NOFOLLOW))
+    except OSError as exc:
+        return exc.errno == errno.EPERM
+    return False
+
+
+def _refuse_unwritable(a: _Act, kind: str, *replaced: str) -> None:
+    """Refuse an act that writes records of *kind* where they cannot be written.
+
+    Called before the act's first write, so that a refused act leaves nothing.
+
+    Args:
+        a: The act.
+        kind: ``determination``, ``ticket`` or ``effort``.
+        replaced: The ids of the records on disk that the act writes again.
+    """
+    fault = _write_fault(os.path.join(a.state_dir, RECORD_KINDS[kind][1]))
+    if fault is not None:
+        why, remedy = fault
+        raise _HomeFault(
+            f"{why}, so no {kind} can be filed in the home of protocol '{a.home}'. "
+            f"{remedy} Nothing was written."
+        )
+    for rid in replaced:
+        path = _record_path(a.state_dir, kind, rid)
+        if _is_locked(path):
+            raise _HomeFault(
+                f"{path} is locked against any change, so {kind} {rid} cannot be "
+                "written again. Unlock the file. Nothing was written."
+            )
+
+
+def _refuse_wrong_value(kind: str, record: dict, key: str, shape: str) -> None:
+    """Refuse to write over a value under *key* that is not *shape*, unless it is null.
+
+    Called once the record's own reader has said that the value does not count.
+    """
+    if record.get(key) is not None:
+        raise _HomeFault(
+            f"{kind} {record['id']} holds a '{key}' that is not {shape}, and it is "
+            f"not replaced: correct or remove it in the {kind}'s file"
+        )
 
 
 def _row(a: _Act, event_type: str, payload: dict) -> None:
@@ -335,8 +425,8 @@ def _open_blockers(a: _Act, ticket: dict) -> list[str]:
             home_dir = _resolve_protocol_dir(a.ctx, home)
             state_dir = _state_dir(home_dir) if home_dir else None
         try:
-            closed = state_dir is not None and "close" in _read(
-                state_dir, "ticket", bid
+            closed = state_dir is not None and is_closed(
+                _read(state_dir, "ticket", bid)
             )
         except _Refused:
             closed = False
@@ -349,15 +439,17 @@ def _cites(a: _Act, value: Any) -> tuple[list[dict], list[str]]:
     """Citation objects for a close, and the strings its journal row keeps.
 
     A determination id cites that determination in this home; any other string
-    is a findings path, cited as a file. A ticket or effort id has no citation
-    kind: it is left out of the record with a warning.
+    is a findings path, cited as a file, its path placed from the Workspace
+    root, and the row keeps the placed path. A ticket or effort id has no
+    citation kind: it is left out of the record with a warning.
     """
     if value is None:
         return [], []
     if not (isinstance(value, list) and all(isinstance(c, str) for c in value)):
         raise _Refused("'cites' must be a list of strings")
     objects = []
-    for cite in value:
+    row_cites = []
+    for position, cite in enumerate(value, start=1):
         if RECORD_ID_RE.fullmatch(cite):
             if cite.startswith("d-"):
                 objects.append(
@@ -368,12 +460,17 @@ def _cites(a: _Act, value: Any) -> tuple[list[dict], list[str]]:
                     f"cite {cite} left out of the close: a ticket or effort id "
                     "has no citation kind"
                 )
+            row_cites.append(cite)
         elif cite.strip():
-            objects.append(a.citation("file", {"path": cite}))
+            pointer = {"path": _placed_path(a, {"path": cite}, f"cite {position}")}
+            objects.append(a.citation("file", pointer))
+            row_cites.append(pointer["path"])
+        else:
+            row_cites.append(cite)
     return [
         _resolved(a, citation, position)
         for position, citation in enumerate(objects, start=1)
-    ], list(value)
+    ], row_cites
 
 
 def _sources(a: _Act, value: Any) -> list[dict]:
@@ -424,9 +521,17 @@ def _history(a: _Act, kind: str, displaced: Any, reason: str) -> dict:
     return entry
 
 
+def _named(a: _Act, kind: str) -> dict:
+    """The record of *kind* that the act names by its ``<kind>_id`` and writes again."""
+    rid = a.fields.get(f"{kind}_id")
+    # Before the read: a closed folder is named with its remedy, not as a bad file.
+    _refuse_unwritable(a, kind, rid)
+    return _read(a.state_dir, kind, rid)
+
+
 def _ticket_of(a: _Act) -> dict:
     """The ticket the act names by ``ticket_id``."""
-    return _read(a.state_dir, "ticket", a.fields.get("ticket_id"))
+    return _named(a, "ticket")
 
 
 # ---------------------------------------------------------------------------
@@ -448,8 +553,9 @@ def _open_ticket(a: _Act) -> tuple[str, str]:
     deferred = a.fields.get("deferred", False)
     if deferred:
         a.user_only("opening a ticket already deferred")
-    subject = _subject(a.fields.get("subject"))
+    subject = _placed_subject(a, _subject(a.fields.get("subject")))
     sources = _sources(a, a.fields.get("citations"))
+    _refuse_unwritable(a, "ticket")
 
     tid = new_record_id("ticket")
     ticket: dict[str, Any] = {
@@ -491,12 +597,13 @@ def _claim(a: _Act) -> tuple[str, str]:
         raise _Refused("a claim is a session's; the user does not claim")
     ticket = _ticket_of(a)
     tid = ticket["id"]
-    if "close" in ticket:
+    if is_closed(ticket):
         raise _Refused(f"ticket {tid} is closed")
-    if "claim" in ticket:
+    if is_claimed(ticket):
         raise _Refused(
             f"ticket {tid} is already claimed, since {ticket['claim'].get('at')}"
         )
+    _refuse_wrong_value("ticket", ticket, "claim", "a mapping")
     still_open = _open_blockers(a, ticket)
     if still_open:
         raise _Refused(f"ticket {tid} is blocked by {', '.join(still_open)}")
@@ -510,9 +617,10 @@ def _release(a: _Act) -> tuple[str, str]:
     note = a.text("note")
     ticket = _ticket_of(a)
     tid = ticket["id"]
-    if "close" in ticket:
+    if is_closed(ticket):
         raise _Refused(f"ticket {tid} is closed")
-    if "claim" not in ticket:
+    if not is_claimed(ticket):
+        _refuse_wrong_value("ticket", ticket, "claim", "a mapping")
         raise _Refused(f"ticket {tid} is not claimed")
     claim = ticket.pop("claim")
     ticket["notes"].append({"by": a.author, "at": a.now, "text": note})
@@ -539,10 +647,11 @@ def _close(a: _Act) -> tuple[str, str]:
         )
     ticket = _ticket_of(a)
     tid = ticket["id"]
-    if "close" in ticket:
+    if is_closed(ticket):
         raise _Refused(
             f"ticket {tid} is already closed ({ticket['close'].get('word')})"
         )
+    _refuse_wrong_value("ticket", ticket, "close", "a mapping")
     citations, cites = _cites(a, a.fields.get("cites"))
     if word == "done" and ticket.get("kind") in _CITED_ON_DONE and not citations:
         raise _Refused(
@@ -623,6 +732,7 @@ def _open_effort(a: _Act) -> tuple[str, str]:
     fog = a.fields.get("fog", "")
     if not isinstance(fog, str):
         raise _Refused("'fog' must be a string")
+    _refuse_unwritable(a, "effort")
     eid = new_record_id("effort")
     _write(
         a.state_dir,
@@ -643,14 +753,20 @@ def _open_effort(a: _Act) -> tuple[str, str]:
 
 def _close_effort(a: _Act) -> tuple[str, str]:
     a.user_only("closing an effort")
-    effort = _read(a.state_dir, "effort", a.fields.get("effort_id"))
+    effort = _named(a, "effort")
     eid = effort["id"]
-    if "closed_at" in effort:
+    if not is_open_effort(effort):
         raise _Refused(f"effort {eid} is already closed")
+    _refuse_wrong_value("effort", effort, "closed_at", "a time")
+    unreadable: list[str] = []
+    tickets = read_records(a.state_dir, "ticket", unreadable)
+    if unreadable:
+        raise _HomeFault(
+            f"effort {eid} may still hold open tickets that cannot be read: "
+            + "; ".join(unreadable)
+        )
     still_open = [
-        t["id"]
-        for t in _tickets(a.state_dir)
-        if t.get("effort") == eid and "close" not in t
+        tid for tid, t in tickets.items() if t.get("effort") == eid and not is_closed(t)
     ]
     if still_open:
         raise _Refused(
@@ -667,7 +783,7 @@ def _close_effort(a: _Act) -> tuple[str, str]:
 def _set_goal(a: _Act) -> tuple[str, str]:
     a.user_only("changing an effort's goal")
     goal = a.text("goal")
-    effort = _read(a.state_dir, "effort", a.fields.get("effort_id"))
+    effort = _named(a, "effort")
     effort["history"].append(_history(a, "goal", effort.get("goal"), "not given"))
     effort["goal"] = goal
     _write(a.state_dir, "effort", effort)
@@ -681,7 +797,7 @@ def _amend_effort(a: _Act) -> tuple[str, str]:
     note = a.text("note") if "note" in a.fields else None
     if fog is None and note is None:
         raise _Refused("nothing to change: pass 'fog' and/or 'note'")
-    effort = _read(a.state_dir, "effort", a.fields.get("effort_id"))
+    effort = _named(a, "effort")
     if fog is not None:
         effort["history"].append(_history(a, "fog", effort.get("fog"), "not given"))
         effort["fog"] = fog
@@ -763,7 +879,8 @@ def _subject(value: Any, *, required: bool = False) -> dict | None:
         and all(isinstance(v, str) and v.strip() for v in value.values())
     ):
         raise _Refused(
-            f"'subject' is {{kind, value[, file]}} with non-empty strings; got {value!r}"
+            "'subject' is {kind, value[, file]} with non-empty strings; "
+            f"got {value!r}"
         )
     kinds = RECORD_VALUE_ENUMS["subject.kind"]
     if value["kind"] not in kinds:
@@ -771,6 +888,39 @@ def _subject(value: Any, *, required: bool = False) -> dict | None:
             f"'subject' kind must be one of {', '.join(kinds)}; got {value['kind']!r}"
         )
     return dict(value)
+
+
+def _placed_subject(a: _Act, subject: dict | None) -> dict | None:
+    """The subject with its file stored from the Workspace root; the reply says how."""
+    placed_subject, placed = place_subject(subject, getattr(a.ctx, "root", None))
+    if placed is not None and placed.note is not None:
+        a.warnings.append(f"subject file {placed.note}")
+    return placed_subject
+
+
+def _placed_path(a: _Act, pointer: dict, label: str) -> str:
+    """A ``file`` pointer's path, placed through the resolver: as given first.
+
+    A path that resolves as given is never re-rooted, and one at a commit is
+    tried at that commit. A path no candidate resolves is kept as given, for
+    the resolver to mark when the citation is resolved.
+    """
+    given = pointer.get("path")
+    if not isinstance(given, str) or not given.strip():
+        return given
+
+    def resolves(full: str) -> bool:
+        got = pointer_resolver.resolve(
+            a.ctx, "file", {**pointer, "path": full}, home=a.home
+        )
+        return not isinstance(got, pointer_resolver.Unresolvable)
+
+    placed = place(given, getattr(a.ctx, "root", None), test=resolves)
+    if placed.candidate is None:
+        return given
+    if placed.note is not None:
+        a.warnings.append(f"{label} path {placed.note}")
+    return placed.stored
 
 
 def _alternatives(value: Any) -> list[dict]:
@@ -871,7 +1021,8 @@ def _check(a: _Act, check: Any) -> dict:
     for key in ("result", *_CHECK_TEXT_KEYS):
         if key in check and not (isinstance(check[key], str) and check[key].strip()):
             raise _Refused(
-                f"a certification check's {key} is a non-empty string; got {check[key]!r}"
+                f"a certification check's {key} is a non-empty string; "
+                f"got {check[key]!r}"
             )
     names = check.get("names")
     if "names" in check and not (
@@ -880,7 +1031,8 @@ def _check(a: _Act, check: Any) -> dict:
         and all(isinstance(n, str) and n.strip() for n in names)
     ):
         raise _Refused(
-            f"a certification check's names is a non-empty list of strings; got {names!r}"
+            "a certification check's names is a non-empty list of strings; "
+            f"got {names!r}"
         )
     rests_on = check.get("pointer")
     if "pointer" in check:
@@ -907,7 +1059,8 @@ def _check(a: _Act, check: Any) -> dict:
         missing = [key for key in _OUTCOME_KEYS if key not in check]
         if missing:
             raise _Refused(
-                f"the {name} outcome {check['result']!r} names no {', '.join(missing)}: "
+                f"the {name} outcome {check['result']!r} names no "
+                f"{', '.join(missing)}: "
                 "an outcome names its runner, access, method and the citation it "
                 f"rests on, or its result starts {NOT_VERIFIED.strip()!r}"
             )
@@ -1006,6 +1159,10 @@ def _citations(a: _Act, value: Any) -> list[dict]:
         elif kind in _POINTER_KEYS:
             _check_pointer(kind, pointer)
             citation = a.citation(kind, dict(pointer))
+            if kind == "file":
+                citation["pointer"]["path"] = _placed_path(
+                    a, citation["pointer"], f"citation {len(citations) + 1}"
+                )
         else:
             raise _Refused(
                 "a citation's kind must be one of "
@@ -1113,7 +1270,8 @@ def _source_stamp(a: _Act, subject: dict | None) -> dict:
         name = subject.get("file")
         if not name:
             a.warnings.append(
-                f"source stamp not computed: the subject {subject['value']!r} names no file"
+                f"source stamp not computed: the subject {subject['value']!r} "
+                "names no file"
             )
             return stamp
         target = os.path.join(getattr(a.ctx, "root", None) or "", name)
@@ -1135,7 +1293,7 @@ def _source_stamp(a: _Act, subject: dict | None) -> dict:
 
 def _determination_of(a: _Act) -> dict:
     """The determination the act names by ``determination_id``."""
-    return _read(a.state_dir, "determination", a.fields.get("determination_id"))
+    return _named(a, "determination")
 
 
 def _has_entry(record: dict, kind: str) -> bool:
@@ -1165,6 +1323,7 @@ def _heads(a: _Act, decider: str) -> list[dict]:
                     f"names determinations of its own home ({a.home}) only"
                 )
             rid = ref["id"]
+        _refuse_unwritable(a, "determination", rid)
         target = _read(a.state_dir, "determination", rid)
         if any(head["id"] == target["id"] for head in heads):
             raise _Refused(f"{target['id']} is named twice in 'supersedes'")
@@ -1187,7 +1346,12 @@ def _heads(a: _Act, decider: str) -> list[dict]:
 def _open_question(
     a: _Act, text: str, subject: dict | None, opener: dict, by: str
 ) -> str:
-    """Open a question ticket a determination's writer owes, and its row."""
+    """Open a question ticket a determination's writer owes, and its row.
+
+    Its subject's file is stored placed: a withdrawal opens it with the
+    withdrawn determination's subject, which may be one written before placing.
+    """
+    subject = _placed_subject(a, subject)
     tid = new_record_id("ticket")
     ticket: dict[str, Any] = {
         "id": tid,
@@ -1231,7 +1395,7 @@ def _determine(a: _Act) -> tuple[str, str]:
         )
     question, answer = a.text("question"), a.text("answer")
     summary = a.text("summary")
-    subject = _subject(a.fields.get("subject"))
+    subject = _placed_subject(a, _subject(a.fields.get("subject")))
     alternatives = _alternatives(a.fields.get("alternatives"))
     rationale = _optional_text(a, "rationale") or "not given"
     discrepancy = _optional_text(a, "open_discrepancy")
@@ -1244,6 +1408,9 @@ def _determine(a: _Act) -> tuple[str, str]:
         )
     gaps = _gaps(a.fields.get("gaps"))
     heads = _heads(a, decider)
+    _refuse_unwritable(a, "determination")
+    if gaps:
+        _refuse_unwritable(a, "ticket")
     if output is not None:
         citations.append(_ai_output(a, output))
     citations = _certify(a, [], citations)
@@ -1306,6 +1473,49 @@ def _closed_citing(ticket: dict, home: str, did: str) -> bool:
     )
 
 
+def _tickets_closed_citing(a: _Act, did: str) -> list[dict]:
+    """The home's question tickets whose close cites ``did``.
+
+    One that cannot be read, or whose citations, id or history have a wrong
+    shape, is left out and named in a warning. A tickets folder that cannot be
+    listed refuses the act.
+    """
+    try:
+        names = record_names(a.state_dir, "ticket")
+    except OSError as exc:
+        folder = os.path.join(a.state_dir, RECORD_KINDS["ticket"][1])
+        fault = _folder_fault(folder) or closed_fault(exc)
+        why, remedy = fault or (f"{folder} cannot be listed ({exc})", "")
+        raise _HomeFault(
+            f"{why}, so whether a ticket's close cites {did} is not known. "
+            f"{remedy}".rstrip()
+        ) from None
+    citing = []
+    unusable = []
+    for name in names:
+        tid = name[: -len(".yaml")]
+        try:
+            ticket = _read(a.state_dir, "ticket", tid)
+            if not _closed_citing(ticket, a.home, did):
+                continue
+        # The last two: citations of a wrong shape.
+        except (_Refused, AttributeError, TypeError):
+            unusable.append(name)
+            continue
+        # A reopen adds to the history and writes under the id, so a history that
+        # is there must be a list, and the id must be the file's.
+        if ticket.get("id") == tid and isinstance(ticket.get("history", []), list):
+            citing.append(ticket)
+        else:
+            unusable.append(name)
+    if unusable:
+        a.warnings.append(
+            f"{len(unusable)} ticket file(s) unreadable or of a wrong shape, not "
+            f"reopened for {did}: " + ", ".join(unusable)
+        )
+    return citing
+
+
 def _withdraw(a: _Act) -> tuple[str, str]:
     _not_for_user(a)
     target = _determination_of(a)
@@ -1321,6 +1531,8 @@ def _withdraw(a: _Act) -> tuple[str, str]:
         raise _Refused(
             f"{did} is superseded; only a determination still standing is withdrawn"
         )
+    reopened = _tickets_closed_citing(a, did)
+    _refuse_unwritable(a, "ticket", *(ticket["id"] for ticket in reopened))
     entry: dict[str, Any] = {
         "kind": "withdrawal",
         "at": a.now,
@@ -1333,12 +1545,12 @@ def _withdraw(a: _Act) -> tuple[str, str]:
     target["history"].append(entry)
     _write(a.state_dir, "determination", target)
 
-    reopened = [t for t in _tickets(a.state_dir) if _closed_citing(t, a.home, did)]
     for ticket in reopened:
         displaced = {"close": ticket.pop("close")}
-        if "claim" in ticket:
-            displaced["claim"] = ticket.pop("claim")
-        ticket["history"].append(
+        claim = ticket.pop("claim", None)
+        if claim is not None:
+            displaced["claim"] = claim
+        ticket.setdefault("history", []).append(
             {
                 "kind": "reopen",
                 "at": a.now,
@@ -1386,7 +1598,7 @@ def _correct(a: _Act) -> tuple[str, str]:
             f"{target.get('decider')}: a user's subject is corrected through the "
             "question recorder, and a gate's is never corrected"
         )
-    subject = _subject(a.fields.get("subject"), required=True)
+    subject = _placed_subject(a, _subject(a.fields.get("subject"), required=True))
     target["history"].append(
         {
             "kind": "correction",
@@ -1394,9 +1606,11 @@ def _correct(a: _Act) -> tuple[str, str]:
             "by": None,
             "reason": _optional_text(a, "reason") or "not given",
             "displaced": target.get("subject"),
+            "displaced_source_stamp": target.get("source_stamp"),
         }
     )
     target["subject"] = subject
+    target["source_stamp"] = _source_stamp(a, subject)
     _write(a.state_dir, "determination", target)
     a.extra["determination_id"] = did
     return "determination", did

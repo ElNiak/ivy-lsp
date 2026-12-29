@@ -19,7 +19,23 @@ result carries its ``submission_order``.
 The manager's shutdown marks every compile it holds ``cancelled`` before it
 kills any, so a running one is delivered ``cancelled``, never ``crashed``, and a
 queued one never starts; every submission after it is delivered ``cancelled``
-without compiling. A second shutdown only says who called it.
+without compiling. A second shutdown only says who called it. A finalizer, which
+can run inside any lock, hands the shutdown to a thread of its own. A caller of
+``compile_sync`` can cancel its own compile, which reads ``cancelled`` too.
+
+Each compile runs in a process that leads a session of its own. A compile that
+is superseded, timed out or cancelled is ended with every process it started,
+with ``cancel_grace`` seconds to stop by itself.
+
+A manager built with ``register_jobs`` (the default; only the Language
+Server's own manager keeps it: a compile inside a tool call is that call's
+detail) registers each submission as a ``compile:<file>`` job in the progress
+registry: ``queued`` with its live queue position, ``running`` once its process
+starts (its elapsed time and compile budget count from then, its queue time
+kept in ``queued_s``), then ended by its delivered result. A newer submission
+of the file replaces the record, and a served cache hit is a ``done`` record
+marked ``cache_hit``; a withdrawn submission registers nothing. This manager
+never takes its own lock while it holds the registry's.
 
 Thread-safe for concurrent ``compile_async`` calls (semaphore-guarded).
 Cache reads and writes are protected by an internal lock; the closure walks
@@ -29,11 +45,13 @@ compilation for background model enrichment.
 
 from __future__ import annotations
 
+import atexit
 import hashlib
 import inspect
 import io
 import json
 import logging
+import math
 import multiprocessing
 import multiprocessing.connection
 import os
@@ -46,28 +64,40 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from ivy_lsp.core.compilation.ir import CompiledModuleIR
 from ivy_lsp.core.compilation.worker import scratch_path_for
-from ivy_lsp.infra.observability import LogCategory, log_phase
+from ivy_lsp.infra.observability import LogCategory, get_logger, log_phase
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 # Cap on the ``reason=`` a failed ``Compilation completed`` record carries.
 _REASON_MAX_CHARS = 300
 
 # Seconds past compile_timeout an occupant still counts as in budget, and
 # compile_sync still waits for a started compile's result: spawn's start()
-# runs before poll()'s budget clock, _kill_timed_out's join waits up to 5 s
-# before the slot is released, and the waiter walks the include closure a
-# second time after the release, before it delivers.
+# runs before poll()'s budget clock, a process it started may take the whole
+# cancel_grace to end before the slot is released, and the waiter walks the
+# include closure a second time after the release, before it delivers.
 _OCCUPANT_GRACE_S = 10.0
 
-# How often compile_sync looks whether its queued submission has started.
+# The cancel_grace that _OCCUPANT_GRACE_S has room for: the default one.
+_GRACE_COVERED_S = 5.0
+
+# How often compile_sync looks whether its queued submission has started, and
+# whether its caller was cancelled.
 _START_POLL_S = 0.1
 
-# Who withdrew a started compile, by its marker: the end of its one error.
-_WITHDRAWN_BY = {
-    "superseded": "a newer submission",
-    "cancelled": "the compiler manager's shutdown",
-}
+
+def _cancel_grace() -> float:
+    """Return the seconds a compile that is ended has to stop by itself."""
+    # Parent side only: the spawned child imports this module, and must not
+    # import the config through it.
+    from ivy_lsp.infra.config import get_config
+
+    return get_config().cancel_grace
+
+
+def _occupant_grace() -> float:
+    """Return ``_OCCUPANT_GRACE_S``, longer by what a longer grace takes."""
+    return _OCCUPANT_GRACE_S + max(0.0, _cancel_grace() - _GRACE_COVERED_S)
 
 
 def _failure_reason(ir: CompiledModuleIR) -> str:
@@ -329,21 +359,30 @@ class _CacheEntry:
 class _Submission:
     """One ``compile_async`` submission, queued or running, and its clocks.
 
-    The fields after ``position`` are written under the manager's lock.
+    The fields after ``staging`` are written under the manager's lock.
     Records compare by identity, so a record can sit in a set. A submission
     withdrawn behind a newer one of its file is never registered: its record
-    has no process and never starts.
+    has no process, never starts, and has no job.
     """
 
     filepath: str
     proc: Any  # Process (spawn or fork); None when withdrawn
     staging: str
-    submitted_at: float  # time.time() at submission
-    position: int  # 1 + the submissions queued ahead, at registration; else 0
+    token: Optional[int] = None  # its compile:<file> job's; None without one
     started_at: Optional[float] = None  # time.time() at proc.start()
     started_mono: Optional[float] = None  # time.monotonic(), for the budget
-    queue_wait_ms: Optional[float] = None
     marker: Optional[str] = None  # one of COMPILE_MARKERS, set before a kill
+    withdrawn_by: str = ""  # who set the marker: the end of its one error
+
+    def withdraw(self, marker: str, by: str) -> None:
+        """Mark this submission; the first marker stays. The caller holds the lock."""
+        if self.marker is None:
+            self.marker, self.withdrawn_by = marker, by
+
+
+def _job_id(filepath: str) -> str:
+    """Return the id of *filepath*'s job record in the progress registry."""
+    return f"compile:{filepath}"
 
 
 class CompilerManager:
@@ -357,6 +396,7 @@ class CompilerManager:
         max_concurrent: int = 1,
         resolver: Optional[Any] = None,
         queue_timeout: float = 60.0,
+        register_jobs: bool = True,
     ) -> None:
         """Initialize compiler manager with cache and concurrency settings.
 
@@ -374,7 +414,17 @@ class CompilerManager:
             queue_timeout: Seconds the queue may go without releasing a slot,
                 with no compile inside its budget, before a waiter fails
                 ``queue_timeout``.
+            register_jobs: Whether each submission registers a
+                ``compile:<file>`` job in the progress registry. Only the
+                Language Server's own manager does; a manager a tool call
+                compiles through passes False, and the call shows the
+                compile in its own record's detail instead.
         """
+        # Imported here, on the parent side: a spawned child imports this
+        # module to find _worker_entry, and the registry imports the config.
+        from ivy_lsp.infra.progress import progress
+
+        self._jobs = progress if register_jobs else None
         self._staging_dir = staging_dir
         self._resolver = resolver
         self._timeout = timeout
@@ -382,7 +432,9 @@ class CompilerManager:
         self._max_concurrent = max_concurrent
         self._queue_timeout = queue_timeout
         self._cache: Dict[str, _CacheEntry] = {}
-        self._lock = threading.Lock()
+        # Reentrant: where no thread can be started, a finalizer shuts the
+        # manager down on the thread that collects, which can hold this lock.
+        self._lock = threading.RLock()
         self._active: Dict[str, _Submission] = {}
         # The order of each submission, taken when the caller asks: one count
         # per manager, compared only between submissions of one file. Per
@@ -400,11 +452,10 @@ class CompilerManager:
         # Bounded, so a release without an acquire raises instead of
         # silently widening the pool.
         self._semaphore = threading.BoundedSemaphore(max(1, max_concurrent))
-        # The stall clock's reference: the last slot release (or
-        # construction). Monotonic for the arithmetic, wall clock for the
-        # record; both written under self._lock.
+        # The stall clock's reference, and the "last moved" a queued job's
+        # detail reads: the last slot release (or construction). Written
+        # under self._lock.
         self._last_slot_released_mono = time.monotonic()
-        self._last_slot_released_at = time.time()
         # Private per-manager scratch dir: each compile's source is written
         # here (never into staging_dir, which in production holds symlinks
         # to real protocol files) and unlinked once that compile finishes.
@@ -479,8 +530,8 @@ class CompilerManager:
 
         # Parent side only: the spawned child imports this module from the
         # working tree to find _worker_entry, and must not import the
-        # environment module (and its config) through it -- nor the
-        # verification module, which imports it.
+        # environment module (and its config) through it. The verification
+        # module imports neither; only the parent does its staging lookup.
         from ivy_lsp.core.environment import canonical_root_for_workers
         from ivy_lsp.core.verification import staging_target_for
 
@@ -523,7 +574,8 @@ class CompilerManager:
                 return self._deliver_withdrawn(
                     filepath, staging, order, callback, withdrawn
                 )
-            self._kill_superseded(superseded)
+            self._end(superseded)
+            self._register_cache_hit(filepath, staging, order)
             log_phase(
                 logger,
                 category=LogCategory.PERFORMANCE,
@@ -565,23 +617,31 @@ class CompilerManager:
             )
 
             # The order check, the supersession and the registration are one
-            # section: no other submission of the file registers between them.
+            # section: no other submission of the file registers between them,
+            # so the job record is always the newest submission's.
             with self._lock:
                 withdrawn, superseded = self._claim_newest(filepath, order)
                 if not withdrawn:
-                    queued_ahead = sum(
-                        1
-                        for record in self._active.values()
-                        if record.started_at is None
-                    )
-                    sub = _Submission(
-                        filepath=filepath,
-                        proc=proc,
-                        staging=staging,
-                        submitted_at=time.time(),
-                        position=queued_ahead + 1,
-                    )
+                    sub = _Submission(filepath=filepath, proc=proc, staging=staging)
+                    # Begun before the submission is active: a registry call
+                    # that raises leaves no active entry that no waiter ends.
+                    if self._jobs is not None:
+                        sub.token = self._jobs.begin(
+                            _job_id(filepath),
+                            "job",
+                            "compile",
+                            phase="queued",
+                            detail=self._queued_detail(sub),
+                            budget=self._timeout,
+                            extra={"staging": staging, "submission_order": order},
+                            # Two clocks: the queue from now,
+                            # the compile budget from the process start.
+                            run_clock=True,
+                        )
                     self._active[filepath] = sub
+                    if self._shut_down:
+                        # It ran in this section, on this thread.
+                        sub.withdraw("cancelled", "the compiler manager's shutdown")
         except Exception:
             parent_conn.close()
             child_conn.close()
@@ -593,8 +653,8 @@ class CompilerManager:
             return self._deliver_withdrawn(
                 filepath, staging, order, callback, withdrawn
             )
-        # Outside the lock: the join may wait.
-        self._kill_superseded(superseded)
+        # Outside the lock: ending it may take a while.
+        self._end(superseded)
         try:
 
             def _wait() -> None:
@@ -667,7 +727,14 @@ class CompilerManager:
                 ir = replace(
                     ir, submission_order=order, closure_changed=closure_changed
                 )
-                _deliver_once(callback, ir, filepath)
+                # Ended before the callback runs, so a caller handed the
+                # result reads its job ended too; delivered even when the
+                # registry raises, so no waiter waits for a result that never
+                # comes.
+                try:
+                    self._finish_job(sub, ir)
+                finally:
+                    _deliver_once(callback, ir, filepath)
 
             t = threading.Thread(
                 target=_wait,
@@ -678,6 +745,11 @@ class CompilerManager:
         except Exception:
             parent_conn.close()
             child_conn.close()
+            # No waiter will end the job it registered.
+            if sub.token is not None and self._jobs is not None:
+                self._jobs.finish(
+                    _job_id(filepath), "failed", detail="crashed", token=sub.token
+                )
             raise
         return sub
 
@@ -720,8 +792,6 @@ class CompilerManager:
                     cause="queue_timeout",
                 )
         queue_wait_ms = (time.monotonic() - wait_start) * 1000
-        with self._lock:
-            sub.queue_wait_ms = round(queue_wait_ms, 2)
         log_phase(
             logger,
             category=LogCategory.PERFORMANCE,
@@ -737,7 +807,7 @@ class CompilerManager:
 
         The caller holds ``self._lock``. A stall is no slot released for
         ``queue_timeout`` **and** no slot holder inside its ``timeout`` plus
-        ``_OCCUPANT_GRACE_S``, whatever its process's liveness: a holder whose
+        ``_occupant_grace()``, whatever its process's liveness: a holder whose
         child has not started yet, has sent its result and exited, or was just
         killed is on its way to the release. The occupants are the slot
         holders, a superseded compile still running included; a queued
@@ -756,7 +826,7 @@ class CompilerManager:
         for record in self._slot_holders:
             if (
                 record.started_mono is not None
-                and now - record.started_mono < self._timeout + _OCCUPANT_GRACE_S
+                and now - record.started_mono < self._timeout + _occupant_grace()
             ):
                 # Slow, not stuck: a compile is inside its budget.
                 return self._queue_timeout
@@ -806,8 +876,8 @@ class CompilerManager:
         finally:
             # One scratch file per compile (worker.scratch_path_for
             # computes the same path the worker wrote to); this
-            # runs on every path -- success, timeout (proc.kill()),
-            # and dispatch failure alike.
+            # runs on every path -- success, timeout (the process is
+            # ended), and dispatch failure alike.
             scratch_path = scratch_path_for(self._scratch_dir, filepath, content_hash)
             try:
                 os.unlink(scratch_path)
@@ -829,7 +899,6 @@ class CompilerManager:
                     self._active.pop(filepath, None)
                 self._slot_holders.discard(sub)
                 self._last_slot_released_mono = time.monotonic()
-                self._last_slot_released_at = time.time()
                 self._semaphore.release()
 
     def _run(
@@ -851,9 +920,16 @@ class CompilerManager:
                 sub.started_at = time.time()
                 sub.started_mono = started_mono
                 self._slot_holders.add(sub)
+                if sub.token is not None and self._jobs is not None:
+                    self._jobs.update(
+                        _job_id(filepath),
+                        phase="running",
+                        detail=None,
+                        token=sub.token,
+                    )
         if marker is not None:
             # Marked while still queued (superseded, or cancelled by the
-            # shutdown): the compile is skipped.
+            # shutdown or its caller): the compile is skipped.
             _log_marked(filepath, marker, sub.staging)
             skipped = CompiledModuleIR.empty(
                 filepath,
@@ -874,10 +950,10 @@ class CompilerManager:
         with self._lock:
             marker = sub.marker
         if marker is not None:
-            # Marked while start() ran: the superseding submission or the
-            # shutdown found no live process to kill, so the kill is made
-            # here and the end of pipe reads as marked.
-            proc.kill()
+            # Marked while start() ran: the newer submission, the caller or the
+            # shutdown found no live process to end, so it is ended here and
+            # the end of pipe reads as marked.
+            self._end([sub])
         child_conn.close()
         if parent_conn.poll(self._timeout):
             return self._receive(sub, parent_conn, started_mono)
@@ -937,7 +1013,7 @@ class CompilerManager:
             _log_marked(filepath, marker, staging)
             withdrawn = CompiledModuleIR.empty(
                 filepath,
-                errors=[f"Compilation {marker} by {_WITHDRAWN_BY[marker]}"],
+                errors=[f"Compilation {marker} by {sub.withdrawn_by}"],
                 duration=time.monotonic() - started_mono,
                 marker=marker,
             )
@@ -954,9 +1030,9 @@ class CompilerManager:
         return ir, False
 
     def _kill_timed_out(self, sub: _Submission, parent_conn: Any) -> CompiledModuleIR:
-        """Kill a compile that outran ``timeout``; its result is never cached."""
-        filepath, proc, staging = sub.filepath, sub.proc, sub.staging
-        proc.kill()
+        """End a compile that outran ``timeout``; its result is never cached."""
+        filepath, staging = sub.filepath, sub.staging
+        self._end([sub])
         try:
             while parent_conn.poll(0):
                 parent_conn.recv()
@@ -967,12 +1043,6 @@ class CompilerManager:
                 "Could not drain the compilation pipe for %s after the kill: %s",
                 filepath,
                 exc,
-            )
-        proc.join(timeout=5)
-        if proc.is_alive():
-            logger.warning(
-                "Compilation process for %s did not exit after kill+5s",
-                filepath,
             )
         ir = CompiledModuleIR.empty(
             filepath,
@@ -994,7 +1064,12 @@ class CompilerManager:
         )
         return ir
 
-    def compile_sync(self, source: str, filepath: str) -> CompiledModuleIR:
+    def compile_sync(
+        self,
+        source: str,
+        filepath: str,
+        cancelled: Optional[Callable[[], bool]] = None,
+    ) -> CompiledModuleIR:
         """Compile *source* and wait for its one result.
 
         The wait ends on the submission's delivery. While the submission is
@@ -1009,13 +1084,16 @@ class CompilerManager:
         first.
         Once the compile starts, the compile budget bounds it; as a safety
         net, a started compile not delivered ``timeout`` plus
-        ``_OCCUPANT_GRACE_S`` seconds after its start returns "Compilation did
+        ``_occupant_grace()`` seconds after its start returns "Compilation did
         not complete".
 
         Args:
             source: The file's text.
             filepath: The file the compile is for; a submission of the same
                 path asked for later supersedes this one.
+            cancelled: Asked while this waits; once it answers true, this call's
+                compile alone is withdrawn ``cancelled``. One that runs is ended
+                with every process it started, before this returns.
 
         Returns:
             The submission's result.
@@ -1030,49 +1108,128 @@ class CompilerManager:
         # Our own record: a newer submission of the path pops it from _active.
         sub = self._submit(source, filepath, _cb)
         if sub is not None:
-            started: Optional[float] = None
+            deadline = math.inf
             # Delivery first: a wait on a set event returns at once.
-            while started is None and not event.wait(_START_POLL_S):
-                with self._lock:
-                    started = sub.started_mono
-            if started is not None:
-                deadline = started + self._timeout + _OCCUPANT_GRACE_S
-                event.wait(max(0.0, deadline - time.monotonic()))
+            while time.monotonic() < deadline and not event.wait(_START_POLL_S):
+                if cancelled is not None and cancelled():
+                    cancelled = None
+                    if not self._cancel(sub):
+                        return CompiledModuleIR.empty(
+                            filepath,
+                            errors=["Compilation cancelled before it started"],
+                            marker="cancelled",
+                        )
+                if deadline == math.inf:
+                    with self._lock:
+                        started = sub.started_mono
+                    if started is not None:
+                        deadline = started + self._timeout + _occupant_grace()
         return result_holder[0] or CompiledModuleIR.empty(
             filepath, errors=["Compilation did not complete"], duration=0.0
         )
 
-    def submissions(self) -> List[Dict[str, Any]]:
-        """Return the per-submission record of every queued or running compile.
+    def queue_position(self, filepath: str) -> Optional[int]:
+        """Return where *filepath*'s submission stands in the queue now.
 
-        This is the record a later task registers as ``compile:<file>`` jobs
-        in the progress registry: the queue clock runs from ``submitted_at``,
-        the compile clock from ``started_at``.
+        Args:
+            filepath: The file the submission is for.
 
         Returns:
-            One dict per submission, with exactly the keys ``filepath``,
-            ``state`` (``"queued"`` until the process starts, then
-            ``"running"``), ``submitted_at`` and ``started_at`` (wall clock;
-            ``started_at`` is None while queued), ``position`` (1 + the
-            submissions queued ahead of it at registration),
-            ``queue_wait_ms`` (None until a slot is won), ``staging``, and
-            ``last_slot_released_at`` (the manager's wall-clock stamp of the
-            last slot release).
+            1 + the submissions registered before it that are still queued,
+            or None when no submission of *filepath* is queued (none is
+            registered, or it has started).
         """
         with self._lock:
-            return [
-                {
-                    "filepath": record.filepath,
-                    "state": "queued" if record.started_at is None else "running",
-                    "submitted_at": record.submitted_at,
-                    "started_at": record.started_at,
-                    "position": record.position,
-                    "queue_wait_ms": record.queue_wait_ms,
-                    "staging": record.staging,
-                    "last_slot_released_at": self._last_slot_released_at,
-                }
-                for record in self._active.values()
-            ]
+            sub = self._active.get(filepath)
+            return None if sub is None else self._queue_position_locked(sub)
+
+    def _queue_position_locked(self, sub: _Submission) -> Optional[int]:
+        """Return *sub*'s queue position, as ``queue_position``; caller holds the lock.
+
+        ``_active`` keeps registration order: a registration pops the file's
+        older entry before it inserts its own.
+        """
+        if sub.started_at is not None:
+            return None
+        ahead = 0
+        for record in list(self._active.values()):
+            if record is sub:
+                return ahead + 1
+            if record.started_at is None:
+                ahead += 1
+        return None
+
+    def _queued_detail(self, sub: _Submission) -> Callable[[], Optional[str]]:
+        """Return the detail of *sub*'s job while it is queued, read live.
+
+        The registry calls it outside its own lock, and it takes this
+        manager's, so the registry's lock is never held around this one, unless a
+        finalizer that can start no thread shuts the manager down inside a
+        registry call.
+        """
+
+        def detail() -> Optional[str]:
+            with self._lock:
+                position = self._queue_position_locked(sub)
+                moved = int(time.monotonic() - self._last_slot_released_mono)
+            if position is None:
+                return None
+            return f"queue position {position}, last moved {moved} s ago"
+
+        return detail
+
+    def _finish_job(self, sub: _Submission, ir: CompiledModuleIR) -> None:
+        """End *sub*'s job by its delivered result, when it registered one.
+
+        A ``cancelled`` marker ends it ``cancelled``, a ``superseded`` one
+        ``cancelled`` with detail ``superseded``; no cause ends it ``done``,
+        and any other cause ``failed``, the cause its detail. A newer
+        submission of the file has replaced the record when its token
+        differs, and the registry then ignores this.
+        """
+        if sub.token is None or self._jobs is None:
+            return
+        if ir.marker == "cancelled":
+            phase, detail = "cancelled", None
+        elif ir.marker == "superseded":
+            phase, detail = "cancelled", "superseded"
+        elif ir.cause is None:
+            phase, detail = "done", None
+        else:
+            phase, detail = "failed", ir.cause
+        self._jobs.finish(_job_id(sub.filepath), phase, detail=detail, token=sub.token)
+
+    def _register_cache_hit(self, filepath: str, staging: str, order: int) -> None:
+        """Register a served cache hit as a ``done`` job marked ``cache_hit``.
+
+        Nothing is registered once a newer submission of the file claimed
+        it after this hit did: the record is that one's.
+
+        Args:
+            filepath: The file the hit is for.
+            staging: The staging lookup's label.
+            order: The hit's submission order.
+        """
+        if self._jobs is None:
+            return
+        with self._lock:
+            if self._newest_order.get(filepath) != order:
+                return
+            # Never queued and ended at once: it keeps the begin clock, with
+            # no run clock and no queued_s.
+            token = self._jobs.begin(
+                _job_id(filepath),
+                "job",
+                "compile",
+                extra={"staging": staging, "submission_order": order},
+            )
+            self._jobs.finish(
+                _job_id(filepath),
+                "done",
+                detail=None,
+                extra={"cache_hit": True},
+                token=token,
+            )
 
     def get_stats(self) -> Dict[str, Any]:
         """Return cache/process statistics under the internal lock."""
@@ -1101,7 +1258,11 @@ class CompilerManager:
         """
         return self._cached_entry(filepath, self._closure_digest_on_disk(filepath))
 
-    def cached_count(self, filepaths: Iterable[str]) -> int:
+    def cached_count(
+        self,
+        filepaths: Iterable[str],
+        cancelled: Optional[Callable[[], bool]] = None,
+    ) -> int:
         """Count the files ``get_cached`` would serve, reading each file once.
 
         Within this one call, a file several closures share is read, hashed
@@ -1110,15 +1271,20 @@ class CompilerManager:
 
         Args:
             filepaths: The files to look up; a path given twice counts twice.
+            cancelled: Asked before each file; once it answers true, that file
+                and the rest are not looked up.
 
         Returns:
-            How many of *filepaths* have an entry whose include closure is
-            unchanged and which is within the TTL.
+            How many of the files looked up have an entry whose include closure
+            is unchanged and which is within the TTL: of all of *filepaths*,
+            unless *cancelled* cut the count short.
         """
         memo: Dict[str, _FileFacts] = {}
         served: Dict[str, bool] = {}
         count = 0
         for filepath in filepaths:
+            if cancelled is not None and cancelled():
+                break
             if filepath not in served:
                 digest = self._closure_digest_on_disk(filepath, memo)
                 served[filepath] = self._cached_entry(filepath, digest) is not None
@@ -1178,37 +1344,23 @@ class CompilerManager:
             return
         try:
             with self._lock:
-                for record in self._active.values():
+                records = list(self._active.values())
+                for record in records:
                     # Marked before any kill, as _claim_newest marks a
                     # superseded one: a running compile's waiter reads its end
                     # of pipe as cancelled, never crashed, and a queued one
                     # never starts.
-                    record.marker = "cancelled"
-                procs = [record.proc for record in self._active.values()]
-                for proc in procs:
-                    if proc.pid is None:
-                        # Never started (e.g. still queued behind the
-                        # semaphore, registered by compile_async before
-                        # dispatch) -- nothing to kill, and .join() on it
-                        # raises AssertionError for the same reason.
-                        continue
-                    try:
-                        proc.kill()
-                    except (OSError, ProcessLookupError):
-                        pass
+                    record.withdraw("cancelled", "the compiler manager's shutdown")
                 self._active.clear()
                 self._cache.clear()
-            # Join outside the lock to avoid deadlock with _wait threads
+            # Outside the lock to avoid deadlock with _wait threads
             # that need to acquire _lock in their finally block.
-            for proc in procs:
-                if proc.pid is None:
-                    continue
-                try:
-                    proc.join(timeout=2)
-                except (OSError, ProcessLookupError):
-                    pass
+            # A finalizer that can start no thread can run this on one that
+            # holds the lock. Those threads then wait until the processes are
+            # gone, for ``_end`` needs none of them.
+            self._end(records)
         finally:
-            # Must run even if the kill/join loops above hit something
+            # Must run even if ending the processes above hit something
             # unexpected -- an orphaned scratch dir is a resource leak,
             # not just a skipped cleanup step.
             try:
@@ -1217,6 +1369,43 @@ class CompilerManager:
                 logger.warning(
                     "Could not remove scratch dir %s: %s", self._scratch_dir, exc
                 )
+
+    def shutdown_from_finalizer(self) -> None:
+        """Shut the manager down from a finalizer, such as ``weakref.finalize``'s.
+
+        Python runs a finalizer on any thread that allocates, inside whatever
+        locks that thread holds. So the shutdown, which takes the manager's lock
+        and waits for the compiles to end, gets a thread of its own, and this
+        returns at once. When it returns before the exit's callbacks begin, the
+        exit waits for that thread, so no compile outlives the process. Nothing
+        waits for the thread of a later call on another thread than the main one.
+
+        On the main thread at the exit, and where no thread can be started, the
+        shutdown is over when this returns. An owner that can be alive at the
+        exit registers its finalizer with ``atexit`` too: ``weakref``'s own exit
+        callback can run after the sweep of ``multiprocessing``'s children, which
+        ends a compile and leaves what it started.
+        """
+        main = threading.main_thread()
+        if threading.current_thread() is main and not main.is_alive():
+            # The exit has begun. Nothing would wait for a thread that one of
+            # its callbacks starts: it would leave the compiles' processes.
+            self.shutdown()
+            return
+        # A daemon: up to Python 3.12, the start of any other thread waits for a
+        # lock of ``threading``'s that is not reentrant and that this thread can
+        # hold.
+        thread = threading.Thread(
+            target=self.shutdown, daemon=True, name="compiler-manager-shutdown"
+        )
+        try:
+            thread.start()
+        except RuntimeError:
+            self.shutdown()
+            return
+        # Runs before the exit's sweep of ``multiprocessing``'s children, which
+        # would end a compile and leave what it started.
+        atexit.register(thread.join)
 
     def _closure_digest_on_disk(
         self, filepath: str, memo: Optional[Dict[str, _FileFacts]] = None
@@ -1254,7 +1443,7 @@ class CompilerManager:
             if entry is None:
                 return None
             if time.time() - entry.timestamp > self._cache_ttl:
-                del self._cache[filepath]
+                self._cache.pop(filepath, None)
                 return None
             if closure_digest is None or entry.closure_digest != closure_digest:
                 return None
@@ -1286,7 +1475,7 @@ class CompilerManager:
 
     def _claim_newest(
         self, filepath: str, order: int
-    ) -> Tuple[Optional[str], Optional[_Submission]]:
+    ) -> Tuple[Optional[str], List[_Submission]]:
         """Make *order* the newest submission of *filepath*, unless it is withdrawn.
 
         The caller holds ``self._lock``. After the manager's shutdown every
@@ -1304,32 +1493,58 @@ class CompilerManager:
         Returns:
             The marker this submission is withdrawn with, or None when it
             stands, and the registration it superseded, if any, for the
-            caller to kill outside the lock.
+            caller to end outside the lock.
         """
         if self._shut_down:
-            return "cancelled", None
+            return "cancelled", []
         newest = self._newest_order.get(filepath)
         if newest is not None and newest > order:
-            return "superseded", None
+            return "superseded", []
         self._newest_order[filepath] = order
         record = self._active.pop(filepath, None)
         if record is not None:
             # Marked before the kill, so the old waiter reads its end of
             # pipe as superseded, never crashed -- and a queued one never
             # starts.
-            record.marker = "superseded"
-        return None, record
+            record.withdraw("superseded", "a newer submission")
+        return None, [record] if record is not None else []
 
-    def _kill_superseded(self, record: Optional[_Submission]) -> None:
-        """Kill and join *record*'s process if it runs; called outside the lock."""
-        if record is None:
+    def _end(self, records: Iterable[_Submission]) -> None:
+        """End the processes of *records* that run, each with all it started.
+
+        Called outside the lock: it waits until they are gone, for
+        ``cancel_grace`` and a few seconds more at the longest. A process that
+        never started or has already ended is left alone.
+        """
+        # Parent side only, as in _cancel_grace.
+        from ivy_lsp.infra.utils.async_subprocess import terminate_workers
+
+        started = {r.proc: r.filepath for r in records if r.proc is not None}
+        if not started:
+            # A manager's shutdown can run in a finalizer, at any point of a
+            # thread, so with nothing to end it asks for no configuration.
             return
-        try:
-            if record.proc.is_alive():
-                record.proc.kill()
-                record.proc.join(timeout=2)
-        except (OSError, ProcessLookupError, ValueError):
-            logger.debug("Could not cancel process for %s", record.filepath)
+        for proc in terminate_workers(started, _cancel_grace()):
+            logger.warning(
+                "The compile of %s was ended, but its process, "
+                "or one it started, still runs",
+                started[proc],
+            )
+
+    def _cancel(self, sub: _Submission) -> bool:
+        """Withdraw *sub* for its caller, and end its process if it runs.
+
+        Returns:
+            Whether it had started: only then is its result about to come. A
+            queued one's waits for a slot, though the compile is skipped.
+        """
+        with self._lock:
+            sub.withdraw("cancelled", "its caller")
+            if self._active.get(sub.filepath) is sub:
+                self._active.pop(sub.filepath, None)
+            started = sub.started_mono is not None
+        self._end([sub])
+        return started
 
     def _deliver_withdrawn(
         self,
@@ -1358,14 +1573,7 @@ class CompilerManager:
             The submission's record, unregistered, so that ``compile_sync``
             waits for the delivery.
         """
-        sub = _Submission(
-            filepath=filepath,
-            proc=None,
-            staging=staging,
-            submitted_at=time.time(),
-            position=0,
-            marker=marker,
-        )
+        sub = _Submission(filepath=filepath, proc=None, staging=staging, marker=marker)
         withdrawn = CompiledModuleIR.empty(
             filepath,
             errors=[f"Compilation {marker} before it started"],
@@ -1409,7 +1617,9 @@ def _worker_entry(
     """
     from ivy_lsp.core.compilation.worker import compiler_worker
     from ivy_lsp.infra.observability.profile import save_active, start_child_profile
+    from ivy_lsp.infra.utils.process import lead_own_session
 
+    lead_own_session()
     start_child_profile()
     try:
         compiler_worker(source, filename, result_conn, cwd, scratch_dir, canonical_root)

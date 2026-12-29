@@ -13,7 +13,9 @@ from lsprotocol import types as lsp
 
 from ivy_lsp.core.parsing.tiered_extractor import TieredExtractor
 from ivy_lsp.core.workspace.unsaved_overlay import UnsavedOverlay
+from ivy_lsp.infra.config import reset_config
 from ivy_lsp.lsp.diagnostics.publisher import DiagnosticCache, register
+from tests.helpers.spoiled_files import EACH_WAY_TO_SPOIL_A_FILE
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -253,6 +255,41 @@ class TestReadOnDemand:
 
 
 # ---------------------------------------------------------------------------
+# A forced tier
+# ---------------------------------------------------------------------------
+
+
+class TestTheForcedTier:
+    """The overlay reads by the no-parser tiers whatever tier is forced."""
+
+    @pytest.mark.parametrize("forced", ["1", "2", "3"])
+    def test_a_forced_tier_does_not_reach_the_overlay(
+        self, monkeypatch, tmp_path, forced
+    ):
+        """A forced 2 or 3 would clear ``parser_unavailable``.
+
+        A 1 can only show that the parser stays out of the overlay's reading.
+        """
+        readings: list = []
+        real_extract = TieredExtractor.extract
+
+        def recording_extract(self, *args, **kwargs):
+            result = real_extract(self, *args, **kwargs)
+            readings.append((result.tier_used, result.parser_unavailable))
+            return result
+
+        monkeypatch.setattr(TieredExtractor, "extract", recording_extract)
+        monkeypatch.setenv("IVY_WORKSPACE_ROOT", str(tmp_path))
+        monkeypatch.setenv("IVY_LSP_FORCE_TIER", forced)
+        reset_config()
+
+        overlay = UnsavedOverlay()
+        overlay.note_change("/tmp/test.ivy", _Document(EDITED))
+        assert overlay.read("/tmp/test.ivy") is not None
+        assert readings == [(2, True)]
+
+
+# ---------------------------------------------------------------------------
 # Opening a document
 # ---------------------------------------------------------------------------
 
@@ -276,13 +313,16 @@ class TestOpeningADocument:
 
         assert overlay.unsaved_paths() == {str(path)}
 
-    def test_an_open_of_a_file_not_on_disk_is_recorded(self, tmp_path):
-        path = str(tmp_path / "absent.ivy")
+    @EACH_WAY_TO_SPOIL_A_FILE
+    def test_an_open_of_a_file_that_cannot_be_read_is_recorded(self, spoil, tmp_path):
+        path = tmp_path / "doc.ivy"
+        path.write_text(ON_DISK)
+        spoil(path)
         overlay = UnsavedOverlay()
 
-        overlay.note_open(path, _Document(ON_DISK))
+        overlay.note_open(str(path), _Document(ON_DISK))
 
-        assert overlay.unsaved_paths() == {path}
+        assert overlay.unsaved_paths() == {str(path)}
 
 
 # ---------------------------------------------------------------------------
@@ -389,7 +429,7 @@ def _document_events(document: _Document):
     server.workspace.get_text_document.return_value = document
     server.workspace.text_documents = {}
     overlay = UnsavedOverlay()
-    server._workspace_context = SimpleNamespace(unsaved_overlay=overlay)
+    server.workspace_context = SimpleNamespace(unsaved_overlay=overlay)
     handlers: dict = {}
 
     def feature(*registration):

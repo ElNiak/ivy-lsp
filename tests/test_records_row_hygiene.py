@@ -1,8 +1,8 @@
 """Every events.jsonl row names its writer, and a phase's rows say how it ended.
 
 ivy-lsp-performance 14 (its ticket 04's R3 and R4): a row carries its writer's pid, a
-timed phase restores the call id it replaced, and a phase's end row carries the fields and
-status its block gave it, with the process's peak resident memory.
+timed phase restores the call id it replaced, and a phase's end row carries the fields
+and status its block gave it, with the process's peak resident memory.
 """
 
 from __future__ import annotations

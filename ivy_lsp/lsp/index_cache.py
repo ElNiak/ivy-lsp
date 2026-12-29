@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import json
-import logging
 import os
 from dataclasses import dataclass, field
 from typing import Any, Dict, List
 
+from ivy_lsp.core.workspace.context import read_manifest
+from ivy_lsp.infra.observability import get_logger
 from ivy_lsp.infra.utils.hashing import file_sha256 as _file_sha256
 from ivy_lsp.lsp.library_index import (
     LIBRARY_CONTRIBUTIONS,
@@ -16,7 +17,7 @@ from ivy_lsp.lsp.library_index import (
     Rows,
 )
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 @dataclass
@@ -36,14 +37,14 @@ def _load_json(path: str) -> Any:
     try:
         with open(path, encoding="utf-8") as f:
             return json.load(f)
-    except (OSError, json.JSONDecodeError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
 
 
 def load_cached_index(index_dir: str) -> CachedIndex:
     """Load all cached index artifacts from *index_dir*."""
     return CachedIndex(
-        manifest=_load_json(os.path.join(index_dir, "manifest.json")),
+        manifest=read_manifest(index_dir),
         symbols=_load_json(os.path.join(index_dir, "symbols.json")),
         includes_raw=_load_json(os.path.join(index_dir, "includes_raw.json")),
         exports=_load_json(os.path.join(index_dir, "exports.json")),
@@ -62,7 +63,7 @@ class ClassifyResult:
     symbols_map: Dict[str, list] = field(default_factory=dict)
     includes_raw: Dict[str, List[str]] = field(default_factory=dict)
     exports_map: Dict[str, dict] = field(default_factory=dict)
-    requirements_map: Dict[str, list] = field(default_factory=dict)
+    requirements_map: Dict[str, dict] = field(default_factory=dict)
     library_rows: Dict[str, Rows] = field(default_factory=dict)
     manifest_files: Dict[str, dict] = field(default_factory=dict)
     tier_counts: Dict[str, int] = field(default_factory=dict)
@@ -91,7 +92,7 @@ def classify_files(
         retry_degraded: If True, a cached entry whose ``parse_tier`` is not
             ``"ast"`` is treated as a miss and re-extracted. Callers pass True
             only when this build could actually do better -- Tier 1 available
-            and not running in fast mode.
+            and not running in fast mode. One that is no text is always a miss.
 
     Returns:
         ClassifyResult with populated maps for cache hits and lists for misses.
@@ -165,15 +166,16 @@ def classify_files(
         # (staging torn down mid-build, a parser timeout), not a property of
         # the file. Keyed on the file's own SHA alone, that verdict would be
         # replayed forever and no parser fix could ever reach it.
-        if (
-            cached_hit
-            and retry_degraded
-            and cached.manifest["files"][rel_path].get("parse_tier", TIER_UNKNOWN)
-            != TIER_AST
-        ):
+        cached_tier: object = None
+        if cached_hit:
+            cached_tier = cached.manifest["files"][rel_path].get(
+                "parse_tier", TIER_UNKNOWN
+            )
+        if retry_degraded and cached_tier != TIER_AST:
             cached_hit = False
 
-        if cached_hit:
+        # A tier that is no text is damage, and the build writes the entry again.
+        if cached_hit and isinstance(cached_tier, str):
             result.cache_hits += 1
             result.symbols_map[rel_path] = cached.symbols[rel_path]
             result.includes_raw[rel_path] = cached.includes_raw[rel_path]
@@ -192,7 +194,6 @@ def classify_files(
             except OSError:
                 pass
             result.manifest_files[rel_path] = entry
-            cached_tier = entry.get("parse_tier", TIER_UNKNOWN)
             result.tier_counts[cached_tier] = result.tier_counts.get(cached_tier, 0) + 1
         else:
             result.cache_misses += 1

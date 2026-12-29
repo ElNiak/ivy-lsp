@@ -1,23 +1,21 @@
 """Async client for the IETF Datatracker REST API.
 
-Uses urllib.request + asyncio.to_thread, matching the pattern in fetcher.py.
+Opens its address as fetcher.py does, in a thread of asyncio.to_thread.
 No external HTTP dependencies required.
 """
 
 from __future__ import annotations
 
 import asyncio
+import http.client
 import json
-import logging
 import re
 import time
 import urllib.parse
-import urllib.request
 from typing import List
 
+from ivy_lsp.core.rfc.fetcher import FetchError, open_http
 from ivy_lsp.core.rfc.types import RfcSearchResult
-
-logger = logging.getLogger(__name__)
 
 _DATATRACKER_BASE = "https://datatracker.ietf.org/api/v1/doc/document/"
 _REQUEST_TIMEOUT = 10  # seconds
@@ -35,10 +33,22 @@ _STD_LEVEL_MAP = {
 
 
 def _fetch_json(url: str) -> dict:
-    """Blocking JSON fetch via urllib (run in thread pool)."""
-    req = urllib.request.Request(url, headers={"Accept": "application/json"})
-    with urllib.request.urlopen(req, timeout=_REQUEST_TIMEOUT) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    """Blocking JSON fetch via urllib (run in thread pool).
+
+    Raises:
+        FetchError: No answer came, or it is no JSON object.
+    """
+    try:
+        # The one caller passes the Datatracker's https address and an encoded query.
+        with open_http(
+            url, timeout=_REQUEST_TIMEOUT, headers={"Accept": "application/json"}
+        ) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except (OSError, http.client.HTTPException, ValueError) as exc:
+        raise FetchError(f"no usable answer from the IETF Datatracker: {exc}") from exc
+    if not isinstance(data, dict):
+        raise FetchError("the IETF Datatracker's answer is not a JSON object")
+    return data
 
 
 class DataTrackerClient:
@@ -56,7 +66,11 @@ class DataTrackerClient:
             limit: Maximum number of results.
 
         Returns:
-            List of RfcSearchResult objects.
+            List of RfcSearchResult objects, empty when no RFC matches.
+
+        Raises:
+            FetchError: The Datatracker gave no answer that could be read, or one
+                that holds no list of objects.
         """
         cache_key = f"{query}:{limit}"
         if cache_key in self._search_cache:
@@ -74,22 +88,24 @@ class DataTrackerClient:
         )
         url = f"{_DATATRACKER_BASE}?{params}"
 
-        try:
-            data = await asyncio.to_thread(_fetch_json, url)
-        except (OSError, json.JSONDecodeError, TimeoutError) as exc:
-            logger.warning("Datatracker search failed: %s", exc)
-            return []
+        data = await asyncio.to_thread(_fetch_json, url)
+        objects = data.get("objects")
+        if not isinstance(objects, list) or not all(
+            isinstance(obj, dict) for obj in objects
+        ):
+            raise FetchError("the IETF Datatracker's answer holds no list of objects")
 
         results: list[RfcSearchResult] = []
-        for obj in data.get("objects", []):
-            name = obj.get("name", "")
+        for obj in objects:
+            # A field may be null, which reads as an absent one.
+            name = obj.get("name") or ""
             results.append(
                 RfcSearchResult(
                     number=self._extract_rfc_number(name),
-                    title=obj.get("title", ""),
-                    date=obj.get("time", "")[:10],
-                    status=self._extract_std_level(obj.get("std_level", "")),
-                    abstract=obj.get("abstract", "")[:500],
+                    title=obj.get("title") or "",
+                    date=(obj.get("time") or "")[:10],
+                    status=self._extract_std_level(obj.get("std_level") or ""),
+                    abstract=(obj.get("abstract") or "")[:500],
                 )
             )
 

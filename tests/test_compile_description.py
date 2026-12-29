@@ -7,7 +7,8 @@ build of code Ivy generated. A result whose only error comes from
 on a host missing a header the generated code includes, that is the whole
 failure. The description names every source the parser sets and says what a
 lone ``cpp_compiler`` error means, and keeps its older sentences. It says the
-compile keeps no binary, so it sends no one to compile before another tool.
+compile keeps no binary, so it sends no one to compile before another tool. It
+names the key that cuts a run, ``compile_timeout``, in place of a duration.
 """
 
 from __future__ import annotations
@@ -52,7 +53,14 @@ async def test_the_older_sentences_stay(app):
     assert (
         "For property checking without compilation, use ivy_verify instead."
     ) in description
-    assert "IMPORTANT: compilation takes 1-6 minutes." in description
+    assert "Use ivy_diagnostics mode=structural for fast lint." in description
+
+
+async def test_it_names_the_key_that_cuts_the_run(app):
+    # The key that raises the budget, never a measured duration that rots.
+    description = await _description(app)
+    assert "A run is cut at compile_timeout, 300 s by default." in description
+    assert "1-6 minutes" not in description
 
 
 async def test_it_says_the_compile_keeps_no_binary(app):

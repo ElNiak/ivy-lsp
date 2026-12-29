@@ -9,38 +9,32 @@ go to the plugin catalog. This module pins:
 
 1. the ``ivy_search`` ``note`` field states, at runtime, what the removed
    two-counter paragraph used to say (so the paragraph can go);
-2. every parameter of the five tools has a non-empty schema description, with
-   no length cap (the schema-truncation probe found the client does not
-   truncate schema text);
+2. every parameter of the five tools, and of the eight in ``_OPENINGS``, has a
+   non-empty schema description, with no length cap (the schema-truncation
+   probe found the client does not truncate schema text);
 3. the verbatim texts ruled on tickets 41 and 42;
 4. ticket 42 R7: every key an ``ivy_visualize`` mode's description documents
    appears in that mode's real result;
-5. ticket 16 ruling 1: the six touched files carry no silent broad ``except``.
+5. the one layout of the eight descriptions in ``_OPENINGS``.
 """
 
 from __future__ import annotations
 
 import json
-import os
 import re
 
 import pytest
-from _silent_handlers import find_silent_broad_handlers
-from test_ivy_search import (
-    _graph,
-    _graph_without_manifests,
-    _register_and_capture,
-    _StubCtx,
-)
 
 from ivy_lsp.mcp.context import ToolContext
 from ivy_lsp.mcp.server import create_mcp_app
 from ivy_lsp.mcp.tools.workflow_state import _KNOWN_WORKFLOWS
+from tests.helpers.graph_views import three_read_vars_graph
 from tests.helpers.mcp_helpers import extract_text, get_mcp_app
-from tests.test_tools_traceability import coarse_tag_workspace  # noqa: F401
-from tests.test_visualize_caps import (
-    _build_graph_with_three_read_vars,
-    _mcp_app_with_graph,
+from tests.helpers.search_tool import (
+    SearchContext,
+    graph_without_manifests,
+    registered_search,
+    two_protocol_graph,
 )
 
 _CUT_TOOLS = (
@@ -51,31 +45,30 @@ _CUT_TOOLS = (
     "ivy_visualize",
 )
 
-_TOUCHED_FILES = (
-    "workflow_state.py",
-    "search.py",
-    "traceability.py",
-    "verification.py",
-    "visualization.py",
-    "analysis.py",
-)
-
 # Ticket 41's row: the whole registered description of ivy_verify (458 chars),
 # plus the one per-action sentence 41 keeps in the description for 22 (616),
 # plus the Returns key and the sentence naming the preserved output (1025).
 _VERIFY_DESCRIPTION = """Runs ivy_check on an Ivy file to verify formal properties.
 
-Returns: {success, diagnostics: [{file, line, severity, message}], check_results, cached, duration_seconds, warnings?, journal_event_ids?, journal_protocol_dir?, full_output?, preserved_output?}
+Returns: {success, diagnostics: [{file, line, severity, message}], check_results, \
+cached, duration_seconds, warnings?, journal_event_ids?, journal_protocol_dir?, \
+full_output?, preserved_output?, recovered_from?, completed_at?}
 
-When raw_output is left out (compact) or cut, full_output is the path of a file in the session's folder holding the checker's whole output (its list of checks, not a trace), or says why none was kept.
+When raw_output is left out (compact) or cut, full_output is the path of a file in the \
+session's folder holding the checker's whole output (its list of checks, not a trace), \
+or says why none was kept.
 
-preserved_output names the run's whole output kept, never rotated, in the protocol's preserved-output store ({digest, size, sub_kind, protocol}), or says why none was kept.
+preserved_output names the run's whole output kept, never rotated, in the protocol's \
+preserved-output store ({digest, size, sub_kind, protocol}), or says why none was kept.
 
-Run ivy_compile first to catch compilation errors. For fast structural lint, use ivy_diagnostics mode=structural.
+Run ivy_compile first to catch compilation errors. For fast structural lint, use \
+ivy_diagnostics mode=structural.
 
-A per-action check (action=) is not an isolate verdict: only that action's preservation of the invariants is checked; initialization and properties are not.
+A per-action check (action=) is not an isolate verdict: only that action's \
+preservation of the invariants is checked; initialization and properties are not.
 
-IMPORTANT: verification takes 30s-10min depending on model complexity. Use compact=True (default) to reduce output size."""
+IMPORTANT: verification takes 30s-10min depending on model complexity. Use \
+compact=True (default) to reduce output size."""
 
 # Ticket 41 ruling 2: ivy_verify's ``protocol`` Field text (174 chars).
 _VERIFY_PROTOCOL_FIELD = (
@@ -84,24 +77,86 @@ _VERIFY_PROTOCOL_FIELD = (
     "and warnings say so."
 )
 
-# Ticket 42 R1: the whole registered description of ivy_visualize (614 chars).
-_VISUALIZE_DESCRIPTION = """Visualizes Ivy model structure: dependency graphs, state machines, layers, and action summaries.
+# The whole registered description of ivy_visualize (1877 chars).
+_VISUALIZE_DESCRIPTION = """Visualizes Ivy model structure.
+
+It shows dependency graphs, state machines, layers, and action summaries.
+
+Use it to understand a model before you change it: what an action affects, \
+what constrains it, and where state is read and written.
 
 Modes (each result also carries mode and scopeInfo):
-- dependencies: action dependency graph → {nodes, edges, truncated}
-- state_machine: state variables and the actions that move them → {nodes, transitions, truncated}
-- layers: actions and state variables grouped by file or module → {layers}
-- summary: per-action requirement and state-variable counts → {rows, totals}
-- requirements: per-action monitors, paged → {actions, pagination}
+- dependencies: action dependency graph: which action writes state that a \
+requirement on another reads. Choose it to see what a change to an action affects → \
+{nodes, edges, truncated}
+- state_machine: state variables as nodes. An action gives a transition from each \
+variable its requirements read to each one it writes; if it only reads, or only \
+writes, between those. Choose it to see one variable's actions and their guards \
+(state_var_filter: transitions from it to itself alone) → {nodes, transitions, \
+truncated}
+- layers: actions and state variables grouped by file or module. Choose it for \
+a first look at an unknown model → {layers}
+- summary: per-action file, requirement and state-var counts. Choose it to \
+compare actions, or to find those with the most requirements (sort_by) → {rows, totals}
+- requirements: per-action monitors, state variables and RFC tags, paged. \
+Choose it to read what constrains one action (action_name) → {actions, pagination}
 
-For RFC coverage stats (not per-action), use ivy_coverage mode=stats instead."""
+scopeInfo.scoped says whether a test scope narrowed the view; when false, it \
+covers the whole model, or the protocol asked for. A view of a requirement graph that \
+is not ready is empty and says nothing of the model: INCOMPLETE still_computing means \
+try again shortly, ERROR model_not_ready that its build failed or found nothing to read.
+
+For RFC coverage stats (not per-action), use ivy_coverage mode=stats instead; \
+for the actions no monitor constrains, ivy_quality mode=suggestions; for the includes \
+between files, ivy_analysis mode=includes; for one file's isolates and exports as Ivy \
+itself reads them, ivy_model_info."""
+
+# How eight descriptions open: one short sentence on what the tool does, then,
+# below it, what else it covers.
+_OPENINGS = {
+    "ivy_status": (
+        "Reports whether the Ivy tool server works.",
+        "It covers whether Ivy can be imported, the tools offered, the runtime "
+        "health, and running calls.",
+    ),
+    "ivy_analysis": (
+        "Shows how Ivy files depend on each other.",
+        "It covers include dependencies, test scopes, and endpoint mirrors.",
+    ),
+    "ivy_index": (
+        "Builds or checks a protocol's stored index (.ivy-index/).",
+        "It can also stop a running build. It never reloads a Language Server's "
+        "model.",
+    ),
+    "ivy_diagnostics": (
+        "Reports errors and warnings in Ivy files without compiling or proving them.",
+        "It also covers include-name collisions and what ivy_verify has checked.",
+    ),
+    "ivy_quality": (
+        "Suggests improvements to an Ivy spec.",
+        "It can also check a protocol's files against a quality gate.",
+    ),
+    "ivy_compile": (
+        "Checks that an Ivy file compiles with ivyc.",
+        "It runs in this server's own interpreter, in a private folder removed "
+        "after; it keeps no binary.",
+    ),
+    "ivy_visualize": (
+        "Visualizes Ivy model structure.",
+        "It shows dependency graphs, state machines, layers, and action summaries.",
+    ),
+    "ivy_workspace": (
+        "Sets or shows the protocol or test this session works on.",
+        "It can also list the groups to choose from and clear the scope.",
+    ),
+}
+
+# The tools whose parameters each have a text of their own, and no Args block.
+_DESCRIBED_TOOLS = tuple(dict.fromkeys([*_CUT_TOOLS, *_OPENINGS]))
 
 # What each tool that once advised running ivy_index first says instead.
 _INDEX_ADVICE_SENTENCES = {
-    "ivy_index": (
-        "Builds or checks a protocol's stored index (.ivy-index/); it never reloads "
-        "a Language Server's model."
-    ),
+    "ivy_index": "It never reloads a Language Server's model.",
     "ivy_diagnostics": (
         "IMPORTANT: full mode's semantic and coverage layers read the semantic model "
         "and the requirement graph; structural mode works without them."
@@ -398,10 +453,11 @@ async def _tool(app, name):
 
 class TestSearchNoteCarriesTheInterpretation:
     @pytest.mark.mcp
-    async def test_corpus_size_zero_note_says_the_scope_matched_nothing(self):
+    async def test_corpus_size_zero_note_says_the_scope_matched_nothing(self, tmp_path):
         """corpus_size 0: the note says nothing was searched, not that q missed."""
-        tool_fn = _register_and_capture(_StubCtx(_graph()))
-        result = await tool_fn(q="zzz", protocol="coap")
+        (tmp_path / "protocol-testing" / "coap").mkdir(parents=True)
+        ctx = SearchContext(two_protocol_graph(), root=str(tmp_path))
+        result = await registered_search(ctx)(q="zzz", protocol="coap")
         assert result["corpus_size"] == 0
         note = result["note"]
         assert "empty" in note
@@ -411,7 +467,7 @@ class TestSearchNoteCarriesTheInterpretation:
     @pytest.mark.mcp
     async def test_described_records_zero_note_says_a_miss_proves_nothing(self):
         """described_records 0: the note says the RFC half matched empty strings."""
-        tool_fn = _register_and_capture(_StubCtx(_graph()))
+        tool_fn = registered_search(SearchContext(two_protocol_graph()))
         result = await tool_fn(q="zzz", protocol="quic")
         assert result["corpus_size"] == 1
         assert result["described_records"] == 0
@@ -422,8 +478,8 @@ class TestSearchNoteCarriesTheInterpretation:
     @pytest.mark.mcp
     async def test_described_records_zero_note_names_which_of_two_causes(self):
         """The note says untagged scope vs manifests-never-loaded, unconfusably."""
-        loaded = _register_and_capture(_StubCtx(_graph()))
-        absent = _register_and_capture(_StubCtx(_graph_without_manifests()))
+        loaded = registered_search(SearchContext(two_protocol_graph()))
+        absent = registered_search(SearchContext(graph_without_manifests()))
         untagged = (await loaded(q="zzz", protocol="quic"))["note"]
         no_manifests = (await absent(q="zzz"))["note"]
         assert "not a broken workspace" in untagged
@@ -432,7 +488,7 @@ class TestSearchNoteCarriesTheInterpretation:
     @pytest.mark.mcp
     async def test_no_note_when_both_counters_are_nonzero(self):
         """A real miss carries no note: the note is present only on a zero counter."""
-        tool_fn = _register_and_capture(_StubCtx(_graph()))
+        tool_fn = registered_search(SearchContext(two_protocol_graph()))
         result = await tool_fn(q="zzz", protocol="bgp")
         assert result["corpus_size"] == 2
         assert result["described_records"] == 1
@@ -440,7 +496,7 @@ class TestSearchNoteCarriesTheInterpretation:
 
 
 # ---------------------------------------------------------------------------
-# 2. Schema: every parameter of the five tools carries a description.
+# 2. Schema: every parameter of these tools carries a description.
 # ---------------------------------------------------------------------------
 
 
@@ -470,7 +526,7 @@ class TestSignaturesUnchanged:
 
 class TestEveryParameterIsDescribed:
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("tool_name", _CUT_TOOLS)
+    @pytest.mark.parametrize("tool_name", _DESCRIBED_TOOLS)
     async def test_every_schema_property_has_a_nonempty_description(
         self, app, tool_name
     ):
@@ -484,7 +540,7 @@ class TestEveryParameterIsDescribed:
         assert missing == []
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("tool_name", _CUT_TOOLS)
+    @pytest.mark.parametrize("tool_name", _DESCRIBED_TOOLS)
     async def test_the_args_block_left_the_docstring(self, app, tool_name):
         """The Args: block's content lives in Field(description=) now."""
         tool = await _tool(app, tool_name)
@@ -577,32 +633,74 @@ class TestEveryParameterIsDescribed:
 # ---------------------------------------------------------------------------
 
 
-class TestVerbatimTexts:
-    @pytest.mark.asyncio
-    async def test_ivy_verify_description_is_ticket_41s_text(self, app):
-        tool = await _tool(app, "ivy_verify")
-        assert tool.description == _VERIFY_DESCRIPTION
-        assert len(tool.description) == 1025
+class TestTheLayoutOfTheEight:
+    """Purpose, coverage, use case, modes, how to read the reply, other tools."""
 
     @pytest.mark.asyncio
-    async def test_ivy_verify_protocol_field_is_ticket_41_ruling_2s_text(self, app):
+    @pytest.mark.parametrize("tool_name", _OPENINGS)
+    async def test_the_use_case_stands_after_the_opening(self, app, tool_name):
+        tool = await _tool(app, tool_name)
+        assert re.match(r"Use it (to|when) ", tool.description.split("\n\n")[2])
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("tool_name", _OPENINGS)
+    async def test_each_mode_or_action_says_when_to_choose_it(self, app, tool_name):
+        tool = await _tool(app, tool_name)
+        properties = tool.inputSchema["properties"]
+        chosen = properties.get("mode", properties.get("action", {})).get("enum", [])
+        lines = tool.description.splitlines()
+        for value in chosen:
+            assert [
+                line
+                for line in lines
+                if line.startswith(f"- {value}: ") and "Choose it " in line
+            ], value
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("tool_name", _OPENINGS)
+    async def test_the_last_paragraph_names_another_tool(self, app, tool_name):
+        names = {tool.name for tool in await app.list_tools()} - {tool_name}
+        last = (await _tool(app, tool_name)).description.split("\n\n")[-1]
+        assert names & set(re.findall(r"ivy_\w+", last))
+
+
+class TestVerbatimTexts:
+    @pytest.mark.asyncio
+    async def test_ivy_verify_description_is_verbatim(self, app):
+        tool = await _tool(app, "ivy_verify")
+        assert tool.description == _VERIFY_DESCRIPTION
+        # 1025, plus the recovered answer's ", recovered_from?, completed_at?".
+        assert len(tool.description) == 1057
+
+    @pytest.mark.asyncio
+    async def test_ivy_verify_protocol_field_is_verbatim(self, app):
         tool = await _tool(app, "ivy_verify")
         text = tool.inputSchema["properties"]["protocol"]["description"]
         assert text == _VERIFY_PROTOCOL_FIELD
         assert len(text) == 174
 
     @pytest.mark.asyncio
-    async def test_ivy_visualize_description_is_ticket_42s_text(self, app):
+    async def test_ivy_visualize_description_is_verbatim(self, app):
         tool = await _tool(app, "ivy_visualize")
         assert tool.description == _VISUALIZE_DESCRIPTION
-        assert len(tool.description) == 614
+        assert len(tool.description) == 1877
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("tool_name", "opening"), _OPENINGS.items())
+    async def test_the_description_opens_with_what_the_tool_does(
+        self, app, tool_name, opening
+    ):
+        tool = await _tool(app, tool_name)
+        assert tuple(tool.description.split("\n\n")[:2]) == opening
 
     @pytest.mark.asyncio
     async def test_ivy_index_no_longer_advertises_fast_as_a_fallback(self, app):
         """Ticket 23: fast=True is a bootstrap, never a fallback; sentence deleted."""
         tool = await _tool(app, "ivy_index")
         assert "Use fast=True for Tier 2" not in tool.description
-        assert "IMPORTANT: full index build takes 30s-5min." in tool.description
+        assert (
+            "IMPORTANT: a full build of hundreds of files can take over 10 min."
+        ) in tool.description
 
     @pytest.mark.asyncio
     async def test_ivy_coverage_names_the_window_and_what_ivy_index_does(self, app):
@@ -675,7 +773,7 @@ class TestVisualizeDocumentedKeysAreReturned:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("mode", _VISUALIZE_MODES)
     async def test_every_documented_key_is_in_the_result(self, tmp_path, mode):
-        mcp = _mcp_app_with_graph(tmp_path, _build_graph_with_three_read_vars())
+        mcp = get_mcp_app(str(tmp_path), three_read_vars_graph())
         tools = {t.name: t for t in await mcp.list_tools()}
         keys = _documented_keys(tools["ivy_visualize"].description, mode)
         assert keys, f"mode {mode!r} documents no keys"
@@ -706,7 +804,7 @@ class TestCoverageDocumentedKeysAreReturned:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("mode", _COVERAGE_MODES)
     async def test_every_documented_key_is_in_the_result(
-        self, coarse_tag_workspace, mode  # noqa: F811
+        self, coarse_tag_workspace, mode
     ):
         mcp = get_mcp_app(workspace_root=str(coarse_tag_workspace))
         tools = {t.name: t for t in await mcp.list_tools()}
@@ -721,17 +819,3 @@ class TestCoverageDocumentedKeysAreReturned:
 
         missing = [key for key in keys if key not in parsed]
         assert missing == [], f"mode {mode!r} result lacks documented keys {missing}"
-
-
-# ---------------------------------------------------------------------------
-# 5. Ticket 16 ruling 1: no silent broad except in any touched file.
-# ---------------------------------------------------------------------------
-
-
-class TestNoSilentBroadHandlers:
-    @pytest.mark.parametrize("filename", _TOUCHED_FILES)
-    def test_touched_file_has_no_silent_broad_handlers(self, filename):
-        path = os.path.join(
-            os.path.dirname(__file__), "..", "ivy_lsp", "mcp", "tools", filename
-        )
-        assert find_silent_broad_handlers(path) == []

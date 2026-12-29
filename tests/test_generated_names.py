@@ -26,6 +26,8 @@ rows exists.
 
 import re
 
+# Ivy's own parse makes the generated names; without Ivy there are none.
+import ivy  # noqa: F401
 import pytest
 
 from ivy_lsp.core.parsing.ast_to_symbols import ast_to_symbols
@@ -33,9 +35,6 @@ from ivy_lsp.core.parsing.parser_session import IvyParserWrapper
 from ivy_lsp.core.parsing.tiered_extractor import TieredExtractor
 from ivy_lsp.lsp.library_index import without_ivy_numbers
 from ivy_lsp.lsp.workspace_symbols import MAX_RESULTS, flatten_symbols, search_symbols
-
-# Ivy's own parse makes the generated names; without Ivy there are none.
-pytest.importorskip("ivy")
 
 HEAD = "#lang ivy1.7\ntype t\n"
 FILENAME = "generated_names.ivy"

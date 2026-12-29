@@ -17,7 +17,7 @@ def _req(kind="require", mixin_kind="before", formula="true"):
         kind=kind,
         formula_text=formula,
         line=1,
-        col=0,
+        start_col=0,
         file="/test",
         monitor_action="act",
         mixin_kind=mixin_kind,

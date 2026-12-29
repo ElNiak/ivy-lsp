@@ -1,10 +1,11 @@
 """A check reads FAIL in its own failure terms.
 
-``ivy_quality``'s gate reads FAIL ``gate_failed`` when one of its checks did not pass, and
-``ivy_diagnostics`` reads FAIL ``diagnostic_error`` on an error-severity diagnostic (structural
-and full modes) or on a collision within one layer (collisions mode). Warnings, infos and hints
-stay findings on a PASS. Each builder attaches the outcome itself: under ``IVY_LSP_RAW_JSON=1``
-``safe_tool`` adds none, so every outcome read here is the tool's own.
+``ivy_quality``'s gate reads FAIL ``gate_failed`` when one of its checks did not pass,
+and ``ivy_diagnostics`` reads FAIL ``diagnostic_error`` on an error-severity diagnostic
+(structural and full modes) or on a collision within one layer (collisions mode).
+Warnings, infos and hints stay findings on a PASS. Each builder attaches the outcome
+itself: under ``IVY_LSP_RAW_JSON=1`` ``safe_tool`` adds none, so every outcome read here
+is the tool's own.
 """
 
 from __future__ import annotations
@@ -18,16 +19,22 @@ from unittest.mock import MagicMock
 import pytest
 
 from ivy_lsp.mcp import outcome as oc
-from tests.helpers.mcp_helpers import extract_text, get_mcp_app
-from tests.test_lint_include_chain import _diagnostics, _SpyResolver, _state_context
-from tests.test_semantic_diagnostics import (
-    _TAGGED_SOURCE,
-    _in_a_workspace,
-    _language_server,
-    _model_with_an_orphaned_tag,
-    _semantic_layer,
+from ivy_lsp.mcp.context import ToolContext
+from tests.helpers.diagnostics_tool import (
+    TAGGED_SOURCE,
+    SpyResolver,
+    diagnostics_reply,
+    in_a_workspace,
+    language_server_stand_in,
+    semantic_layer,
+    standalone_context,
 )
-from tests.test_tools_quality import _create_protocol_workspace
+from tests.helpers.lsp_helpers import model_with_an_orphaned_tag
+from tests.helpers.mcp_helpers import (
+    create_protocol_workspace,
+    extract_text,
+    get_mcp_app,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -36,8 +43,8 @@ _CLEAN = "#lang ivy1.7\ntype t\n"
 _STRAY_BRACE = "#lang ivy1.7\ntype t\n}\n"
 
 
-class _Resolver(_SpyResolver):
-    """A spy resolver whose folders never moved, so a call's disk check finds nothing."""
+class _Resolver(SpyResolver):
+    """A spy resolver whose folders never moved: a call's disk check finds nothing."""
 
     def refresh_if_moved(self):
         return None
@@ -48,7 +55,7 @@ def _evidence(out: dict) -> tuple[str, int, int, int]:
     return ev["kind"], ev["evaluated"], ev["discharged"], ev["refuted"]
 
 
-# --- the quality gate ------------------------------------------------------------------------
+# --- the quality gate -----------------------------------------------------------------
 
 
 async def _gate(root: Path, level: str = "minimal") -> dict[str, Any]:
@@ -66,7 +73,7 @@ def _stack(root: Path) -> Path:
 class TestTheGate:
     @pytest.mark.asyncio
     async def test_a_check_that_did_not_pass_reads_fail_gate_failed(self, tmp_path):
-        ws = _create_protocol_workspace(tmp_path)
+        ws = create_protocol_workspace(tmp_path)
         (_stack(ws) / "no_header.ivy").write_text("type bad_type\n")
 
         data = await _gate(ws)
@@ -85,7 +92,7 @@ class TestTheGate:
 
     @pytest.mark.asyncio
     async def test_the_failed_checks_are_named_in_the_order_they_ran(self, tmp_path):
-        ws = _create_protocol_workspace(tmp_path)
+        ws = create_protocol_workspace(tmp_path)
         (_stack(ws) / "no_header.ivy").write_text("type bad_type\n")
         (_stack(ws) / "bad_inc.ivy").write_text(
             "#lang ivy1.7\n\ninclude nonexistent_module\n\ntype x\n"
@@ -94,7 +101,8 @@ class TestTheGate:
         out = (await _gate(ws))["outcome"]
 
         assert out["detail"] == (
-            "2 of 3 gate check(s) failed at level minimal: lang_header, includes_resolve"
+            "2 of 3 gate check(s) failed at level minimal: "
+            "lang_header, includes_resolve"
         )
         assert _evidence(out) == ("checks", 3, 1, 2)
 
@@ -102,7 +110,7 @@ class TestTheGate:
     async def test_every_check_passing_reads_pass_with_the_same_evidence(
         self, tmp_path
     ):
-        ws = _create_protocol_workspace(tmp_path)
+        ws = create_protocol_workspace(tmp_path)
 
         data = await _gate(ws, "standard")
 
@@ -116,7 +124,7 @@ class TestTheGate:
 
     @pytest.mark.asyncio
     async def test_an_unknown_level_is_refused_before_any_check(self, tmp_path):
-        ws = _create_protocol_workspace(tmp_path)
+        ws = create_protocol_workspace(tmp_path)
 
         data = await _gate(ws, "bogus")
 
@@ -129,11 +137,11 @@ class TestTheGate:
         assert oc.default_outcome("ivy_quality", data)["status"] == oc.ERROR
 
 
-# --- ivy_diagnostics, structural and full ----------------------------------------------------
+# --- ivy_diagnostics, structural and full ---------------------------------------------
 
 
 def _building(ctx) -> None:
-    """Give *ctx* a semantic model and a requirement graph that are both still building."""
+    """Give *ctx* a semantic model and a requirement graph, both still building."""
 
     async def _no_graph(timeout: float = 0.0):
         return None
@@ -160,9 +168,9 @@ class TestStructural:
     @pytest.mark.asyncio
     async def test_an_error_diagnostic_reads_fail_diagnostic_error(self, tmp_path):
         (tmp_path / "m.ivy").write_text(_STRAY_BRACE)
-        _state, ctx = _state_context(tmp_path, _Resolver())
+        _state, ctx = standalone_context(tmp_path, _Resolver())
 
-        parsed = await _diagnostics(ctx, relative_path="m.ivy", mode="structural")
+        parsed = await diagnostics_reply(ctx, relative_path="m.ivy", mode="structural")
 
         out = parsed["outcome"]
         assert out["tool"] == "ivy_diagnostics"
@@ -171,7 +179,8 @@ class TestStructural:
         assert _evidence(out) == ("checks", 1, 0, 1)
         assert out["evidence"]["subjects"] == ["m.ivy"]
         assert out["detail"] == (
-            f"{parsed['error_count']} error diagnostic(s) in m.ivy: {_first_error(parsed)}"
+            f"{parsed['error_count']} error diagnostic(s) in m.ivy: "
+            f"{_first_error(parsed)}"
         )
         assert parsed["success"] is True
         oc.validate(out)
@@ -179,9 +188,9 @@ class TestStructural:
     @pytest.mark.asyncio
     async def test_a_clean_file_reads_pass_with_one_checks_unit(self, tmp_path):
         (tmp_path / "m.ivy").write_text(_CLEAN)
-        _state, ctx = _state_context(tmp_path, _Resolver())
+        _state, ctx = standalone_context(tmp_path, _Resolver())
 
-        parsed = await _diagnostics(ctx, relative_path="m.ivy", mode="structural")
+        parsed = await diagnostics_reply(ctx, relative_path="m.ivy", mode="structural")
 
         out = parsed["outcome"]
         assert out["status"] == oc.PASS
@@ -192,39 +201,151 @@ class TestStructural:
     @pytest.mark.asyncio
     async def test_a_warning_alone_stays_a_finding_on_a_pass(self, tmp_path):
         (tmp_path / "m.ivy").write_text(_CLEAN)
-        _state, ctx = _state_context(tmp_path, _Resolver())
+        _state, ctx = standalone_context(tmp_path, _Resolver())
         warning = {"file": "m.ivy", "line": 0, "severity": "warning", "message": "w"}
         ctx.check_structural_issues = lambda source, path, cb: [dict(warning)]
 
-        parsed = await _diagnostics(ctx, relative_path="m.ivy", mode="structural")
+        parsed = await diagnostics_reply(ctx, relative_path="m.ivy", mode="structural")
 
         assert parsed["warning_count"] == 1
         assert parsed["outcome"]["status"] == oc.PASS
+
+    @pytest.mark.parametrize(
+        "least, kept",
+        [
+            (None, ["error", "warning", "hint"]),
+            ("hint", ["error", "warning", "hint"]),
+            ("info", ["error", "warning"]),
+            ("warning", ["error", "warning"]),
+            ("error", ["error"]),
+        ],
+    )
+    async def test_min_severity_filters_as_in_full_mode(self, tmp_path, least, kept):
+        (tmp_path / "m.ivy").write_text(_CLEAN)
+        _state, ctx = standalone_context(tmp_path, _Resolver())
+        found = [
+            {"file": "m.ivy", "line": 1, "severity": severity, "message": severity}
+            for severity in ("error", "warning", "hint")
+        ]
+        ctx.check_structural_issues = lambda source, path, cb: list(found)
+
+        for call in ({"mode": "structural"}, {"layers": ["structural"]}):
+            parsed = await diagnostics_reply(
+                ctx, relative_path="m.ivy", min_severity=least, **call
+            )
+
+            assert [d["severity"] for d in parsed["diagnostics"]] == kept, call
+            assert parsed["diagnostic_count"] == len(kept), call
+            assert parsed["error_count"] == 1, call
+            assert parsed["warning_count"] == kept.count("warning"), call
+
+    async def test_a_list_that_leaves_the_structural_layer_out_is_refused(
+        self, tmp_path
+    ):
+        """The mode runs that layer alone, so the call asks for nothing it can run."""
+        (tmp_path / "m.ivy").write_text(_STRAY_BRACE)
+        _state, ctx = standalone_context(tmp_path, _Resolver())
+
+        parsed = await diagnostics_reply(
+            ctx, relative_path="m.ivy", mode="structural", layers=["semantic"]
+        )
+
+        out = parsed["outcome"]
+        assert (out["status"], out["reason"]) == (oc.ERROR, "invalid_argument")
+        assert "'layers'" in out["detail"]
+        assert "mode='full'" in out["detail"]
+        assert "diagnostics" not in parsed
+
+    async def test_a_named_layer_the_mode_does_not_run_is_named(self, tmp_path):
+        (tmp_path / "m.ivy").write_text(_CLEAN)
+        _state, ctx = standalone_context(tmp_path, _Resolver())
+
+        parsed = await diagnostics_reply(
+            ctx,
+            relative_path="m.ivy",
+            mode="structural",
+            layers=["pattern", "structural", "lexer"],
+        )
+
+        out = parsed["outcome"]
+        assert out["status"] == oc.PASS
+        assert out["evidence"]["unevaluated"] == ["lexer", "pattern"]
+        assert out["detail"].endswith("; not run: lexer, pattern")
 
     @pytest.mark.asyncio
     async def test_an_error_with_no_resolver_fails_and_keeps_the_unchecked_count(
         self, tmp_path
     ):
         (tmp_path / "m.ivy").write_text(_STRAY_BRACE)
-        _state, ctx = _state_context(tmp_path)
+        _state, ctx = standalone_context(tmp_path)
 
-        parsed = await _diagnostics(ctx, relative_path="m.ivy", mode="structural")
+        parsed = await diagnostics_reply(ctx, relative_path="m.ivy", mode="structural")
 
         assert parsed["outcome"]["status"] == oc.FAIL
         assert parsed["outcome"]["reason"] == "diagnostic_error"
         assert parsed["success"] is False
         assert parsed["includes_unchecked"] == 0
         assert "includes unchecked" in parsed["note"]
+        assert _evidence(parsed["outcome"]) == ("checks", 1, 0, 1)
+
+    @pytest.mark.asyncio
+    async def test_an_error_of_another_layer_discharges_no_unchecked_include(
+        self, tmp_path
+    ):
+        """The lexer refutes; the structural layer finds nothing, includes unread."""
+        (tmp_path / "m.ivy").write_text("#lang ivy1.7\ntype t ?\n")
+        _state, ctx = standalone_context(tmp_path)
+
+        parsed = await diagnostics_reply(
+            ctx, relative_path="m.ivy", mode="full", layers=["structural", "lexer"]
+        )
+
+        out = parsed["outcome"]
+        assert (out["status"], out["reason"]) == (oc.FAIL, "diagnostic_error")
+        assert "Lexer error" in out["detail"]
+        assert _evidence(out) == ("checks", 2, 0, 1)
+
+
+@pytest.mark.parametrize(
+    "arguments, ran, not_run",
+    [
+        ({"mode": "structural"}, 1, []),
+        (
+            {"mode": "structural", "layers": ["pattern", "structural", "lexer"]},
+            1,
+            ["lexer", "pattern"],
+        ),
+        ({"mode": "full"}, 3, ["semantic", "coverage"]),
+    ],
+    ids=["structural", "structural-with-other-layers-named", "full"],
+)
+async def test_a_run_with_no_resolver_and_no_error_names_the_layers_that_did_not_run(
+    tmp_path, arguments, ran, not_run
+):
+    (tmp_path / "m.ivy").write_text(_CLEAN)
+    _state, ctx = standalone_context(tmp_path)
+    _building(ctx)
+
+    parsed = await diagnostics_reply(ctx, relative_path="m.ivy", **arguments)
+
+    out = parsed["outcome"]
+    assert (out["status"], out["reason"]) == (oc.INCOMPLETE, "resolver_unavailable")
+    # The structural layer ran without its include check, so nothing discharged it.
+    assert _evidence(out) == ("checks", ran, ran - 1, 0)
+    assert out["evidence"]["subjects"] == ["m.ivy"]
+    assert out["evidence"]["unevaluated"] == not_run
+    named = f"; not run: {', '.join(not_run)}" if not_run else ""
+    assert out["detail"] == parsed["note"] + named
 
 
 class TestFull:
     @pytest.mark.asyncio
     async def test_a_pass_lists_the_layers_that_did_not_run(self, tmp_path):
         (tmp_path / "m.ivy").write_text(_CLEAN)
-        _state, ctx = _state_context(tmp_path, _Resolver())
+        _state, ctx = standalone_context(tmp_path, _Resolver())
         _building(ctx)
 
-        parsed = await _diagnostics(ctx, relative_path="m.ivy", mode="full")
+        parsed = await diagnostics_reply(ctx, relative_path="m.ivy", mode="full")
 
         out = parsed["outcome"]
         assert out["status"] == oc.PASS
@@ -236,10 +357,10 @@ class TestFull:
     @pytest.mark.asyncio
     async def test_an_error_fails_first_whatever_did_not_run(self, tmp_path):
         (tmp_path / "m.ivy").write_text(_STRAY_BRACE)
-        _state, ctx = _state_context(tmp_path, _Resolver())
+        _state, ctx = standalone_context(tmp_path, _Resolver())
         _building(ctx)
 
-        parsed = await _diagnostics(ctx, relative_path="m.ivy", mode="full")
+        parsed = await diagnostics_reply(ctx, relative_path="m.ivy", mode="full")
 
         out = parsed["outcome"]
         assert out["status"] == oc.FAIL
@@ -249,17 +370,18 @@ class TestFull:
         assert refuted >= 1 and discharged == evaluated - refuted
         assert out["evidence"]["unevaluated"] == ["semantic", "coverage"]
         assert out["detail"] == (
-            f"{parsed['error_count']} error diagnostic(s) in m.ivy: {_first_error(parsed)}"
+            f"{parsed['error_count']} error diagnostic(s) in m.ivy: "
+            f"{_first_error(parsed)}"
         )
         oc.validate(out)
 
     @pytest.mark.asyncio
     async def test_only_a_building_layer_asked_reads_still_computing(self, tmp_path):
         (tmp_path / "m.ivy").write_text(_CLEAN)
-        _state, ctx = _state_context(tmp_path, _Resolver())
+        _state, ctx = standalone_context(tmp_path, _Resolver())
         _building(ctx)
 
-        parsed = await _diagnostics(
+        parsed = await diagnostics_reply(
             ctx, relative_path="m.ivy", mode="full", layers=["semantic"]
         )
 
@@ -280,13 +402,13 @@ class TestFull:
 
         monkeypatch.setattr(fallback_scanner, "fallback_scan", _boom)
         (tmp_path / "m.ivy").write_text(_CLEAN)
-        _state, ctx = _state_context(tmp_path, _Resolver())
+        _state, ctx = standalone_context(tmp_path, _Resolver())
 
-        alone = await _diagnostics(
+        alone = await diagnostics_reply(
             ctx, relative_path="m.ivy", mode="full", layers=["lexer"]
         )
         _building(ctx)
-        every_layer = await _diagnostics(ctx, relative_path="m.ivy", mode="full")
+        every_layer = await diagnostics_reply(ctx, relative_path="m.ivy", mode="full")
 
         assert alone["outcome"]["status"] == oc.ERROR
         assert alone["outcome"]["reason"] == "internal_error"
@@ -303,10 +425,10 @@ class TestFull:
         self, tmp_path
     ):
         (tmp_path / "m.ivy").write_text(_CLEAN)
-        _state, ctx = _state_context(tmp_path, _Resolver())
+        _state, ctx = standalone_context(tmp_path, _Resolver())
         _graph_failed(ctx)
 
-        parsed = await _diagnostics(
+        parsed = await diagnostics_reply(
             ctx, relative_path="m.ivy", mode="full", layers=["coverage"]
         )
 
@@ -326,9 +448,9 @@ class TestFull:
         self, tmp_path, layers
     ):
         (tmp_path / "m.ivy").write_text(_CLEAN)
-        _state, ctx = _state_context(tmp_path, _Resolver())
+        _state, ctx = standalone_context(tmp_path, _Resolver())
 
-        parsed = await _diagnostics(
+        parsed = await diagnostics_reply(
             ctx, relative_path="m.ivy", mode="full", layers=layers
         )
 
@@ -347,12 +469,12 @@ class TestASemanticLayerAloneThatDidNotRun:
         self, tmp_path
     ):
         ivy_file = tmp_path / "x.ivy"
-        ivy_file.write_text(_TAGGED_SOURCE)
-        ctx, _pipeline, _server = _language_server(
-            tmp_path, _model_with_an_orphaned_tag(ivy_file)
+        ivy_file.write_text(TAGGED_SOURCE)
+        ctx, _pipeline, _server = language_server_stand_in(
+            tmp_path, model_with_an_orphaned_tag(str(ivy_file), line=2)
         )
 
-        result = await _semantic_layer(ctx, "x.ivy")
+        result = await semantic_layer(ctx, "x.ivy")
 
         out = result["outcome"]
         assert out["status"] == oc.INCOMPLETE
@@ -363,13 +485,13 @@ class TestASemanticLayerAloneThatDidNotRun:
     @pytest.mark.asyncio
     async def test_a_file_outside_the_active_workspace_reads_error(self, tmp_path):
         ivy_file = tmp_path / "x.ivy"
-        ivy_file.write_text(_TAGGED_SOURCE)
-        ctx, pipeline, server = _language_server(
-            tmp_path, _model_with_an_orphaned_tag(ivy_file)
+        ivy_file.write_text(TAGGED_SOURCE)
+        ctx, pipeline, server = language_server_stand_in(
+            tmp_path, model_with_an_orphaned_tag(str(ivy_file), line=2)
         )
-        _in_a_workspace("bgp")(ctx, pipeline, server, str(ivy_file))
+        in_a_workspace("bgp")(ctx, pipeline, server, str(ivy_file))
 
-        result = await _semantic_layer(ctx, "x.ivy")
+        result = await semantic_layer(ctx, "x.ivy")
 
         out = result["outcome"]
         assert out["status"] == oc.ERROR
@@ -378,22 +500,19 @@ class TestASemanticLayerAloneThatDidNotRun:
         oc.validate(out)
 
 
-# --- ivy_diagnostics, collisions -------------------------------------------------------------
+# --- ivy_diagnostics, collisions ------------------------------------------------------
 
 
 async def _collisions(
     collision_map: dict, file_to_layer: dict, staged: dict, active=None
 ) -> dict:
-    from ivy_lsp.mcp.tools import analysis
-
-    ctx = MagicMock()
     resolver = MagicMock()
-    resolver._collision_map = collision_map
-    resolver._file_to_layer = file_to_layer
-    resolver._active_layers = set(active or ())
-    resolver._staged_files = staged
-    ctx.include_resolver = resolver
-    return await analysis._handle_collisions_mode(ctx)
+    resolver.collision_map = collision_map
+    resolver.file_to_layer = file_to_layer
+    resolver.active_layers = set(active or ())
+    resolver.staged_files = staged
+    ctx = ToolContext(root="/ws", include_resolver=resolver)
+    return await diagnostics_reply(ctx, mode="collisions")
 
 
 _A1, _A2 = "/ws/quic/types.ivy", "/ws/quic/sub/types.ivy"
@@ -439,12 +558,9 @@ class TestCollisions:
 
     @pytest.mark.asyncio
     async def test_no_resolver_reads_incomplete_and_keeps_its_keys(self):
-        from ivy_lsp.mcp.tools import analysis
+        ctx = ToolContext(root="/ws", include_resolver=None)
 
-        ctx = MagicMock()
-        ctx.include_resolver = None
-
-        result = await analysis._handle_collisions_mode(ctx)
+        result = await diagnostics_reply(ctx, mode="collisions")
 
         assert result["collisions"] == []
         assert result["error"] == "Resolver not available"
@@ -461,7 +577,7 @@ class TestCollisions:
         oc.validate(result["outcome"])
 
 
-# --- the descriptions ------------------------------------------------------------------------
+# --- the descriptions -----------------------------------------------------------------
 
 
 async def _descriptions() -> dict[str, str]:
@@ -500,13 +616,13 @@ class TestTheDescriptions:
     ):
         description = (await _descriptions())["ivy_diagnostics"]
         (tmp_path / "m.ivy").write_text(_CLEAN)
-        _state, ctx = _state_context(tmp_path, _Resolver())
+        _state, ctx = standalone_context(tmp_path, _Resolver())
         _building(ctx)
         replies = {
-            "structural": await _diagnostics(
+            "structural": await diagnostics_reply(
                 ctx, relative_path="m.ivy", mode="structural"
             ),
-            "full": await _diagnostics(ctx, relative_path="m.ivy", mode="full"),
+            "full": await diagnostics_reply(ctx, relative_path="m.ivy", mode="full"),
             "collisions": await _collisions({}, {}, _STAGED),
             "dashboard": json.loads(
                 extract_text(

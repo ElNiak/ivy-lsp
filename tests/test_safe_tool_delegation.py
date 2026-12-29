@@ -108,7 +108,7 @@ async def test_local_only_skips_sidecar_delegation():
             new_callable=AsyncMock,
         ) as mock_call:
             result = await _try_sidecar_delegation(
-                "ivy_workflow_state", {"action": "get"}, 10.0
+                "ivy_workflow_state", {"action": "get"}, 10.0, call_id="test-call-11"
             )
 
         assert result is None
@@ -131,7 +131,7 @@ async def test_non_local_only_delegates_to_sidecar():
             return_value=mock_result,
         ) as mock_call:
             result = await _try_sidecar_delegation(
-                "ivy_verify", {"test_file": "t.ivy"}, 900.0
+                "ivy_verify", {"test_file": "t.ivy"}, 900.0, call_id="test-call-12"
             )
 
         assert result is mock_result
@@ -151,7 +151,9 @@ async def _route_line(caplog, route) -> str:
             new_callable=AsyncMock,
             return_value=MagicMock(spec=CallToolResult),
         ):
-            await _try_sidecar_delegation("ivy_verify", {"test_file": "t.ivy"}, 900.0)
+            await _try_sidecar_delegation(
+                "ivy_verify", {"test_file": "t.ivy"}, 900.0, call_id="test-call-13"
+            )
     finally:
         sidecar_client.set_sidecar_route(old_route)
     (line,) = [
@@ -185,7 +187,9 @@ async def test_the_route_line_says_so_when_the_port_has_no_recorded_rule(caplog)
                 return_value=MagicMock(spec=CallToolResult),
             ),
         ):
-            await _try_sidecar_delegation("ivy_verify", {"test_file": "t.ivy"}, 900.0)
+            await _try_sidecar_delegation(
+                "ivy_verify", {"test_file": "t.ivy"}, 900.0, call_id="test-call-14"
+            )
     finally:
         sidecar_client.set_sidecar_route(old_route)
 
@@ -324,6 +328,46 @@ async def test_cancel_safe_wait_for_logs_the_discarded_outcome_at_debug(caplog):
     assert all(r.levelno == logging.DEBUG for r in records)
 
 
+@pytest.mark.parametrize("cancels", [1, 2])
+async def test_a_cancel_of_the_caller_ends_the_task_it_waits_for(cancels):
+    """A second cancel reaches the task too, and cuts its own ending short."""
+    running = asyncio.Event()
+    ends = []
+
+    async def work():
+        running.set()
+        try:
+            await asyncio.sleep(3600)
+        finally:
+            ends.append("stopping")
+            await asyncio.sleep(2 if cancels == 2 else 0)
+            ends.append("stopped")
+
+    call = asyncio.ensure_future(_cancel_safe_wait_for(work(), timeout=3600))
+    await running.wait()
+    for _ in range(cancels):
+        call.cancel()
+        await asyncio.sleep(0.05)
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(call, timeout=5.0)
+    assert ends == (["stopping", "stopped"] if cancels == 1 else ["stopping"])
+    assert [t for t in asyncio.all_tasks() if t.get_coro().__name__ == "work"] == []
+
+
+async def test_a_cancel_while_a_timed_out_task_ends_stays_a_cancel():
+    async def slow_to_stop():
+        try:
+            await asyncio.sleep(3600)
+        finally:
+            await asyncio.sleep(2)
+
+    call = asyncio.ensure_future(_cancel_safe_wait_for(slow_to_stop(), timeout=0.05))
+    await asyncio.sleep(0.2)
+    call.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(call, timeout=5.0)
+
+
 @pytest.mark.asyncio
 async def test_cancel_safe_wait_for_propagates_exception():
     """If the coroutine raises, the exception propagates through."""
@@ -333,57 +377,3 @@ async def test_cancel_safe_wait_for_propagates_exception():
 
     with pytest.raises(ValueError, match="test error"):
         await _cancel_safe_wait_for(broken(), timeout=5.0)
-
-
-# ---------------------------------------------------------------------------
-# Fix 2A: _cleanup_sidecar tests (cancel scope shielding)
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_cleanup_sidecar_catches_runtime_error():
-    """RuntimeError('cancel scope') in disconnect does not propagate."""
-    from ivy_lsp.mcp.tools import _cleanup_sidecar
-
-    mock_client = AsyncMock()
-    with patch(
-        "ivy_lsp.mcp.client.disconnect_sidecar",
-        new_callable=AsyncMock,
-        side_effect=RuntimeError("Attempted to exit a cancel scope that isn't current"),
-    ):
-        # Should not raise
-        await _cleanup_sidecar(mock_client)
-
-
-@pytest.mark.asyncio
-async def test_cleanup_sidecar_catches_cancelled_error():
-    """CancelledError in disconnect does not propagate."""
-    from ivy_lsp.mcp.tools import _cleanup_sidecar
-
-    mock_client = AsyncMock()
-    with patch(
-        "ivy_lsp.mcp.client.disconnect_sidecar",
-        new_callable=AsyncMock,
-        side_effect=asyncio.CancelledError(),
-    ):
-        await _cleanup_sidecar(mock_client)
-
-
-@pytest.mark.asyncio
-async def test_cleanup_sidecar_timeout():
-    """Cleanup returns within 3s+ even if disconnect hangs."""
-    from ivy_lsp.mcp.tools import _cleanup_sidecar
-
-    mock_client = AsyncMock()
-
-    async def hang(*_args, **_kwargs):
-        await asyncio.sleep(999)
-
-    with patch("ivy_lsp.mcp.client.disconnect_sidecar", new=hang):
-        import time as _time
-
-        start = _time.monotonic()
-        await _cleanup_sidecar(mock_client)
-        elapsed = _time.monotonic() - start
-        # Should complete within ~3s timeout + small margin
-        assert elapsed < 5.0

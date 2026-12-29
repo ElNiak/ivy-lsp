@@ -6,7 +6,6 @@ sidecar delegation, for every tool that takes a ``timeout``. The shared
 """
 
 import logging
-from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -150,7 +149,7 @@ async def test_timeout_above_budget_is_refused_and_never_delegated(
     assert payload["success"] is False
     assert f"above {name}'s budget" in payload["message"]
     assert payload["outcome"]["status"] == "ERROR"
-    assert payload["outcome"]["reason"] == "internal_error"
+    assert payload["outcome"]["reason"] == "invalid_argument"
     message = payload["message"]
     assert "'timeout'" in message
     assert budget in message
@@ -174,7 +173,7 @@ async def test_a_huge_positive_timeout_is_refused_without_raising():
     assert payload["success"] is False
     assert "above ivy_verify's budget" in payload["message"]
     assert payload["outcome"]["status"] == "ERROR"
-    assert payload["outcome"]["reason"] == "internal_error"
+    assert payload["outcome"]["reason"] == "invalid_argument"
     message = payload["message"]
     assert f"an integer of {_HUGE.bit_length()} bits" in message
     assert "900" in message
@@ -218,26 +217,33 @@ async def test_a_raised_budget_accepts_the_larger_timeout(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_a_huge_negative_timeout_runs_with_the_budget_as_its_deadline():
-    # Not refused (it is below the budget); the runner deadline must not raise.
-    import ivy_lsp.mcp.tools as tools_mod
-
+@pytest.mark.parametrize(
+    "timeout, shown",
+    [
+        (0, "0"),
+        (-1.5, "-1.5"),
+        (float("nan"), "nan"),
+        (-_HUGE, f"a negative integer of {_HUGE.bit_length()} bits"),
+    ],
+    ids=["zero", "negative", "nan", "huge-negative"],
+)
+async def test_a_timeout_that_leaves_no_time_is_refused(timeout, shown):
     calls: list = []
-    deadlines: list = []
-    real_wait = tools_mod._cancel_safe_wait_for
-
-    async def recording_wait(coro, timeout):
-        deadlines.append(timeout)
-        return await real_wait(coro, timeout=timeout)
-
-    # The wrapper copies ``_cancel_safe_wait_for`` at decoration time.
-    with patch("ivy_lsp.mcp.tools._cancel_safe_wait_for", recording_wait):
+    with patch(
+        "ivy_lsp.mcp.tools._try_sidecar_delegation", new_callable=AsyncMock
+    ) as delegate:
         handler = _tool("ivy_verify", calls)
-    result = await handler(timeout=-_HUGE)
+        result = await handler(timeout=timeout)
 
-    assert getattr(result, "isError", False) is False
-    assert calls == [-_HUGE]
-    assert deadlines == [900.0]
+    assert result.isError is True
+    payload = _payload(result)
+    assert payload["outcome"]["reason"] == "invalid_argument"
+    assert payload["message"] == (
+        f"Invalid 'timeout': {shown} s leaves ivy_verify no time to run. Pass "
+        "'timeout' above 0 and at or below 900."
+    )
+    delegate.assert_not_called()
+    assert calls == []
 
 
 # ---------------------------------------------------------------------------
@@ -255,12 +261,3 @@ async def test_ivy_verify_timeout_field_states_the_ceiling():
     assert "refused" in description
     assert "tool_timeouts.ivy_verify" in description
     assert "900" in description
-
-
-def test_verification_has_no_silent_broad_handler():
-    from _silent_handlers import find_silent_broad_handlers
-
-    import ivy_lsp
-
-    path = Path(ivy_lsp.__file__).resolve().parent / "mcp/tools/verification.py"
-    assert find_silent_broad_handlers(str(path)) == []

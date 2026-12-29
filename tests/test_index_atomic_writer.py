@@ -16,15 +16,19 @@ import logging
 import os
 import pickle
 import stat
+import subprocess
+import sys
 import tempfile
 
 import pytest
 
 from ivy_lsp.infra.utils import serialization
+from tests.helpers.mcp_child import ivy_lsp_root
 
 pytestmark = pytest.mark.unit
 
 LOCK_NAME = ".build.lock"
+_WRITER_LOGGER = "ivy_lsp.infra.utils.serialization"
 
 
 def _boom(*_args, **_kwargs):
@@ -35,6 +39,10 @@ def _write_atomic():
     writer = getattr(serialization, "write_atomic", None)
     assert writer is not None, "serialization.write_atomic does not exist yet"
     return writer
+
+
+def _mode(path) -> int:
+    return stat.S_IMODE(path.stat().st_mode)
 
 
 def _names(directory) -> set[str]:
@@ -91,23 +99,37 @@ class TestWriteAtomicBytes:
 
 class TestWriteAtomicEdges:
     def test_the_file_gets_the_mode_a_plain_open_would(self, tmp_path):
-        mask = serialization._UMASK
+        plain = tmp_path / "plain.bin"
+        plain.write_bytes(b"x")
         target = tmp_path / "data.bin"
 
         _write_atomic()(str(target), b"x")
 
-        assert stat.S_IMODE(target.stat().st_mode) == 0o666 & ~mask
+        assert _mode(target) == _mode(plain)
 
+    @pytest.mark.parametrize(
+        "umask, mode", [(0o027, 0o640), (0o002, 0o664)], ids=["027", "002"]
+    )
     def test_the_mode_is_set_explicitly_not_inherited_from_mkstemp(
-        self, tmp_path, monkeypatch
+        self, tmp_path, umask, mode
     ):
-        """Mkstemp gives 0600; only an fchmod can produce a different mode."""
-        monkeypatch.setattr(serialization, "_FILE_MODE", 0o640)
+        """``mkstemp`` gives 0600 whatever the umask; the writer follows the umask."""
         target = tmp_path / "data.bin"
+        script = (
+            "import os, sys\n"
+            f"os.umask({umask})\n"
+            "from ivy_lsp.infra.utils.serialization import write_atomic\n"
+            "write_atomic(sys.argv[1], b'x')\n"
+        )
 
-        _write_atomic()(str(target), b"x")
+        subprocess.run(
+            [sys.executable, "-c", script, str(target)],
+            env={**os.environ, "PYTHONPATH": ivy_lsp_root()},
+            check=True,
+            timeout=60,
+        )
 
-        assert stat.S_IMODE(target.stat().st_mode) == 0o640
+        assert _mode(target) == mode
 
     def test_a_failed_directory_fsync_after_the_rename_only_warns(
         self, tmp_path, monkeypatch, caplog
@@ -124,7 +146,7 @@ class TestWriteAtomicEdges:
         monkeypatch.setattr(
             "ivy_lsp.infra.utils.serialization.os.open", _fail_on_the_directory
         )
-        with caplog.at_level(logging.WARNING, logger=serialization._log.name):
+        with caplog.at_level(logging.WARNING, logger=_WRITER_LOGGER):
             _write_atomic()(str(target), b"new")
 
         assert target.read_bytes() == b"new"
@@ -202,33 +224,50 @@ class TestWriteLockedPickleIsAtomic:
         assert _names(tmp_path) <= {"model.pickle.gz", LOCK_NAME}
 
 
+def _write_index(index_dir, name):
+    from ivy_lsp.lsp.index_writer import write_index_artifacts
+
+    write_index_artifacts(
+        index_dir=str(index_dir),
+        manifest={"protocol": name},
+        symbols_map={name: []},
+        includes_map={},
+        includes_raw={},
+        exports_map={},
+        requirements_map={},
+    )
+
+
 class TestRoutedWritersAreAtomic:
     """The JSON index files and the workspace state go through the same writer."""
 
-    def test_index_json_keeps_the_old_file_and_warns(
-        self, tmp_path, monkeypatch, caplog
+    def test_a_stored_index_keeps_every_old_file_and_says_why(
+        self, tmp_path, monkeypatch
     ):
         from ivy_lsp.lsp import index_writer
 
-        target = tmp_path / "symbols.json"
-        target.write_text(json.dumps({"old": []}))
+        _write_index(tmp_path, "old")
+        before = {name: (tmp_path / name).read_bytes() for name in _names(tmp_path)}
 
         monkeypatch.setattr("ivy_lsp.infra.utils.serialization.os.replace", _boom)
-        with caplog.at_level(logging.WARNING, logger=index_writer.logger.name):
-            index_writer._write_json(str(target), {"new": []})
+        with pytest.raises(index_writer.IndexNotWritten, match="symbols.json: "):
+            _write_index(tmp_path, "new")
 
-        assert json.loads(target.read_text()) == {"old": []}
-        assert _names(tmp_path) == {"symbols.json"}
-        assert any(str(target) in r.getMessage() for r in caplog.records)
+        assert _names(tmp_path) == set(before)
+        assert {name: (tmp_path / name).read_bytes() for name in before} == before
 
-    def test_index_json_success_leaves_only_the_target(self, tmp_path):
-        from ivy_lsp.lsp import index_writer
+    def test_a_stored_index_leaves_only_its_files(self, tmp_path):
+        _write_index(tmp_path, "a")
 
-        target = tmp_path / "symbols.json"
-        index_writer._write_json(str(target), {"a": [1]})
-
-        assert json.loads(target.read_text()) == {"a": [1]}
-        assert _names(tmp_path) == {"symbols.json"}
+        assert json.loads((tmp_path / "symbols.json").read_text()) == {"a": []}
+        assert _names(tmp_path) == {
+            "symbols.json",
+            "includes.json",
+            "includes_raw.json",
+            "exports.json",
+            "requirements.json",
+            "manifest.json",
+        }
 
     def test_active_workspace_save_raises_and_keeps_the_old_state(
         self, tmp_path, monkeypatch

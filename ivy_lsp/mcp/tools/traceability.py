@@ -11,38 +11,89 @@ Extraction and manifest tools live in ``traceability_extraction.py``.
 
 from __future__ import annotations
 
-import json
-import logging
+import asyncio
 import os
+import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, get_args
 
 from pydantic import Field
 
+from ivy_lsp.core.semantic.readback import ReadbackReading, readbacks_version
 from ivy_lsp.core.semantic.summaries import DEGRADATION_CAUSES
-from ivy_lsp.infra.observability import ToolTraceContext
+from ivy_lsp.core.workspace.context import protocol_directories, stored_index_dir
+from ivy_lsp.infra.observability import ToolTraceContext, get_logger
+from ivy_lsp.infra.utils.linked_folders import linked_protocol_folders
 from ivy_lsp.infra.utils.source_masking import mask_non_code
 from ivy_lsp.mcp import outcome as _outcome
-from ivy_lsp.mcp.tools import error_response, inject_counted_text, preserved, safe_tool
+from ivy_lsp.mcp.tools import (
+    error_response,
+    facts_once,
+    inject_counted_text,
+    invalid_argument,
+    preserved,
+    recovery,
+    safe_tool,
+    whole_result,
+)
 from ivy_lsp.mcp.tools._helpers import (
+    FoundManifests,
+    ManifestsRead,
     ScopeRead,
     build_viz_params,
     deep_index_ended_early,
-    get_model_if_ready,
+    excluded_folders,
+    existing_protocol_dir_or_error,
     get_model_or_error,
     get_req_graph_within_build_wait,
-    load_requirements_from_manifests,
+    listed_folder,
+    no_requirement_reading,
     one_based_line,
+    orphan_basis_for,
+    placed_scope_or_error,
     protocol_folder,
+    read_manifests,
     read_scope,
-    requirements_manifest_reading,
     resolve_effective_protocol,
+    root_relative,
     show_entry_line_one_based,
-    validated_identifier_or_error,
 )
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
+
+
+def _tag_warning_entries(
+    tags: list, req_ids: set[str], credited: set[str], root: str
+) -> list[dict[str, Any]]:
+    """A reading's tag warnings as a reply carries them.
+
+    Each site is named relative to *root*, with a one-based line.
+
+    Args:
+        tags: The reading's ``TagSite`` entries that credit nothing.
+        req_ids: The manifest requirement ids, for prefix expansion.
+        credited: The ids the reading credits as covered, after the demotion.
+        root: The workspace root the sites' paths are named under.
+
+    Returns:
+        :func:`~ivy_lsp.core.semantic.rfc_annotations.tag_warnings`' entries,
+        each site's file relative to *root* and its line counted from 1.
+    """
+    from ivy_lsp.core.semantic.rfc_annotations import tag_warnings
+
+    entries = tag_warnings(tags, req_ids, credited)
+    links = linked_protocol_folders(root)
+    for entry in entries:
+        entry["sites"] = [
+            {
+                "file": root_relative(root, site["file"], links),
+                "line": one_based_line(site["line"]),
+            }
+            for site in entry["sites"]
+        ]
+    return entries
+
 
 # The number of assertion sites a coverage matrix row lists once ``max_items``
 # cuts (any value above 0, whatever it is); ``assertions_total`` keeps the count.
@@ -56,13 +107,13 @@ class _CoverageBaseline:
     Only ``stats`` writes one, and only once every file of its scope is
     analysed: such a run, an empty scope's included, replaces its scope's
     baseline, and a run taken before then writes none and leaves the previous
-    one. A run on a protocol none of whose requirements manifests lists a
-    requirement writes none either. It is copied from the run's result before
-    the reply's cuts, so the ``compact`` strip and the ``max_items`` cap never
-    reach it, and a ``gaps`` or ``diff`` call never moves it. ``empty_scope``
-    marks a run whose scope held no RFC annotations; its two sets are empty, as
-    are those of a run with no manifest loaded, so only the mark tells the two
-    apart.
+    one. A run on a protocol, or a workspace, none of whose requirements manifests
+    lists a requirement writes none either, nor does one that could not read every
+    manifest, unless its scope is empty. It is copied from the run's result
+    before the reply's cuts, so the ``compact`` strip and the ``max_items`` cap
+    never reach it, and a ``gaps`` or ``diff`` call never moves it.
+    ``empty_scope`` marks a run whose scope held no RFC annotations; its two
+    sets are empty.
     """
 
     covered_ids: frozenset[str]
@@ -107,44 +158,142 @@ def _diff_refused(reason: str, detail: str) -> dict:
     return response
 
 
-def _protocol_manifest_reading(
-    root: str, protocol: str | None
-) -> tuple[bool, str] | None:
-    """Read a resolved protocol's requirements manifests, when it has a folder.
+def _no_requirement_detail(listed: _RequirementsRead) -> str:
+    """Say why there is no requirement to cover, as far as the manifests tell.
 
     Args:
-        root: The workspace root.
-        protocol: The resolved protocol, or None.
+        listed: What the call read, with a :attr:`_RequirementsRead.no_requirement`.
 
     Returns:
-        ``requirements_manifest_reading``'s ``(found, detail)`` when *protocol*
-        names a folder under ``protocol-testing/``, else None: for a name with
-        no folder, manifest discovery searched every protocol's.
+        The coverage outcome's detail. Only a protocol, or a workspace, searched
+        whole, whose every manifest could be read, is said to list none.
     """
-    if protocol is None or protocol_folder(root, protocol) is None:
-        return None
-    return requirements_manifest_reading(root, protocol)
+    reading = listed.no_requirement
+    assert reading is not None
+    text = f"{reading.detail}, so there is no requirement to cover"
+    if reading.whole:
+        about = "the workspace" if listed.protocol is None else "the protocol"
+        text += f": this is a fact about {about}, not about coverage"
+    return text
 
 
-def _no_requirement_detail(root: str, protocol: str | None) -> str | None:
-    """Say why a protocol none of whose manifests lists a requirement has none.
+@dataclass(frozen=True)
+class _RequirementsRead:
+    """The requirements a coverage call counts, and the manifests it looked for.
+
+    Attributes:
+        protocol: The protocol whose manifests were read, or None for every
+            protocol's: no protocol resolved, or one with no folder.
+        requirements: The requirements, manifest by manifest.
+        found: The manifests found, each read once at the call.
+        no_requirement: What the manifests say when none lists a requirement, else
+            None.
+    """
+
+    protocol: str | None
+    requirements: list
+    found: FoundManifests
+    no_requirement: ManifestsRead | None
+
+    @property
+    def missed(self) -> list[str]:
+        """The warnings of every place where requirements may be listed unread."""
+        return [*self.found.not_searched, *self.found.not_read]
+
+    @property
+    def untold(self) -> list[str]:
+        """What is missed, unless the no-requirement detail names it.
+
+        Nothing when manifests of a protocol alone were unread, since that detail
+        names each. Beside a folder that could not be searched, and for the whole
+        workspace, it is all of it: no detail is given then.
+        """
+        told = (
+            self.no_requirement is not None
+            and self.protocol is not None
+            and not self.found.not_searched
+        )
+        return [] if told else self.missed
+
+    def warnings(self, no_obligations: bool) -> list[str]:
+        """Return what a reply warns of.
+
+        Args:
+            no_obligations: Whether the reply's outcome is the no-obligations one,
+                which names itself what :attr:`untold` leaves out.
+
+        Returns:
+            The warnings, those of entries left out of a manifest last.
+        """
+        missed = self.untold if no_obligations else self.missed
+        return [*missed, *self.found.entries_not_read]
+
+
+def _read_requirements(ctx: Any, protocol: str | None) -> _RequirementsRead:
+    """Read the requirements a coverage call counts.
+
+    They are what the manifests list at the call, not what the model held when it was
+    built: so the total and the warnings speak of the same files, and a protocol
+    counts its own manifests alone, where a model merged over several protocol
+    folders holds every protocol's. With no protocol an id that two manifests list
+    counts once, and a workspace with no manifest has no requirement, whatever the
+    model still holds of one that was deleted since.
 
     Args:
-        root: The workspace root.
-        protocol: The resolved protocol, or None.
+        ctx: The tool context.
+        protocol: The resolved protocol, or None for every protocol's.
 
     Returns:
-        The coverage outcome's detail, naming where the call looked; or None
-        when *protocol* names no folder or one of its manifests lists a
-        requirement.
+        The requirements, the manifests found, and why there is no requirement when
+        none was read.
     """
-    reading = _protocol_manifest_reading(root, protocol)
-    if reading is None or reading[0]:
-        return None
-    return (
-        f"{reading[1]}, so there is no requirement to cover: this is a fact "
-        "about the protocol, not about coverage"
+    own = protocol if protocol_folder(ctx.root, protocol) is not None else None
+    found = read_manifests(ctx.root, own, exclude_paths=excluded_folders(ctx))
+    listed = found.requirements
+    if own is None:
+        listed = list({req.id: req for req in listed}.values())
+    return _RequirementsRead(
+        own,
+        listed,
+        found,
+        None if listed else no_requirement_reading(ctx, own, found),
     )
+
+
+def _sentences(*notes: str) -> str:
+    """Join notes into one text, each ended by one full stop."""
+    return " ".join(f"{note.rstrip('.')}." for note in notes)
+
+
+def _coverage_outcome(figures: dict[str, Any], missed: list[str]) -> dict:
+    """Derive the outcome, which claims no zero that an unread list may explain.
+
+    Args:
+        figures: What ``compute_coverage_outcome`` takes.
+        missed: :attr:`_RequirementsRead.untold`.
+
+    Returns:
+        ERROR ``environment_missing`` when no requirement was read and a folder of
+        manifests, or a manifest, could not be; else ``compute_coverage_outcome``'s
+        answer, as it is for a model that is not ready and an empty scope.
+    """
+    outcome = _outcome.compute_coverage_outcome(figures)
+    if (
+        figures["total"]
+        or not missed
+        or outcome["reason"] in ("model_not_ready", "empty_scope")
+    ):
+        return outcome
+    unread = _outcome.make(
+        "ivy_coverage",
+        _outcome.ERROR,
+        reason="environment_missing",
+        detail=_sentences("No requirement to cover was read", *missed),
+        evidence_=_outcome.evidence("requirements"),
+        freshness=outcome["freshness"],
+    )
+    _outcome.validate(unread)
+    return unread
 
 
 def _extraction_tiers(graph: Any) -> list[str] | None:
@@ -166,78 +315,54 @@ def _extraction_tiers(graph: Any) -> list[str] | None:
     return sorted({r.extraction_tier for r in graph.snapshot().requirements.values()})
 
 
-def judged_counts(covered_ids: set[str], readback_req_ids: set[str]) -> dict[str, int]:
-    """How many tag-covered requirements carry an auditor rendering.
-
-    Judged coverage is reported *beside* tag coverage, never instead of it:
-    a rendering means a human can now compare, not that the comparison
-    succeeded. Nothing here may move ``covered`` or ``coverage_percent``.
-
-    The denominator is ``covered_ids`` alone. A rendering recorded against a
-    requirement no tag credits is not counted -- it would otherwise inflate
-    ``judged`` past the coverage it is meant to qualify.
-
-    Args:
-        covered_ids: Requirement ids credited by the existing tag rules.
-        readback_req_ids: Requirement ids that have a stored read-back.
-
-    Returns:
-        ``{"judged": int, "unjudged": int}`` over ``covered_ids`` only.
-    """
-    judged = covered_ids & readback_req_ids
-    return {"judged": len(judged), "unjudged": len(covered_ids - judged)}
-
-
-def _stored_readback_req_ids(
+def _read_current_readbacks(
     ctx: Any, protocol: str | None
-) -> tuple[set[str], str | None]:
-    """Requirement ids with a stored read-back, and whether the lookup ran.
+) -> tuple[ReadbackReading, list[str]]:
+    """A protocol's read-backs held against its sources, and what was not consulted.
 
-    Reuses ``ivy_readback``'s own resolver rather than rebuilding
-    ``protocol-testing/<p>/.ivy-index``, so both tools read the same file.
+    ``ivy_readback``'s own module resolves the directory, so both tools read the
+    same file, also on a server that holds no loaded copy of the stored indexes.
 
-    An unresolvable protocol degrades to the empty set instead of
-    propagating ``_resolve_index_dir``'s ``error_response``. Judged coverage
-    is additive: returning that error would replace a caller's tag-coverage
-    numbers with a failure.
+    An unresolvable protocol degrades to an empty reading instead of
+    propagating the resolver's ``error_response``. What the user said of
+    the read-backs is additive: returning that error would replace a caller's
+    tag-coverage numbers with a failure.
 
-    But an empty set alone would be a lie by omission, because it is
-    byte-identical to "every covered requirement is genuinely unjudged". The
+    But an empty reading alone would be a lie by omission, because it is
+    byte-identical to "nobody compared any covered requirement". The
     two cases it hides are real: an unscoped call with several protocols
     indexed pairs the *widest* ``covered_ids`` -- the handler loads every
     protocol's manifests -- with the emptiest possible lookup; and a protocol
-    whose index simply is not loaded still has real coverage, because
+    that has no index still has real coverage, because
     coverage comes from manifests on disk rather than from the index. So the
-    reason travels back with the set, for the caller to surface. This is the
+    reason travels back with the reading, for the caller to surface. This is the
     same distinction `_extraction_tiers` above draws by returning ``None``
     rather than ``[]``.
 
     Args:
         ctx: MCP ToolContext carrying the loaded workspace context.
         protocol: Protocol whose index stores the read-backs. Pass the
-            already-resolved protocol: ``_resolve_index_dir`` infers with no
+            already-resolved protocol: the resolver infers with no
             path to go on, so handing it the raw argument could send it to a
             different protocol than the coverage numbers were computed for.
 
     Returns:
-        ``(req_ids, warning)``. *req_ids* is the union of every stored
-        record's ``req_ids``. *warning* is ``None`` when the lookup actually
-        ran -- including when it ran and found nothing -- and otherwise says
-        why no read-back index was consulted.
+        ``(reading, warnings)``. *warnings* says why no read-back index
+        was consulted, or names each source that could not be read; it is empty
+        when the lookup ran whole, also when it found nothing.
     """
-    from ivy_lsp.core.semantic.readback import judged_req_ids, load_readbacks
-    from ivy_lsp.mcp.tools.readback import _resolve_index_dir
+    from ivy_lsp.mcp.tools.readback import read_readbacks, resolve_index_dir_anywhere
 
-    resolved = _resolve_index_dir(ctx, protocol)
+    resolved = resolve_index_dir_anywhere(ctx, protocol)
     if isinstance(resolved, dict):
-        return set(), (
-            "Judged coverage was not computed: "
+        return ReadbackReading({}, {}), [
+            "Read-backs were not consulted: "
             f"{resolved.get('message', 'no read-back index resolved')} "
-            "Tag coverage above is unaffected; 'judged' reads 0 because no "
-            "read-back index was consulted, not because nothing is judged."
-        )
-    index_dir, _ = resolved
-    return judged_req_ids(load_readbacks(index_dir)), None
+            "Tag coverage is unaffected; every covered requirement reads as "
+            "unconfirmed for this reason alone."
+        ]
+    index_dir, held = resolved
+    return read_readbacks(index_dir, ctx.root, held, excluded_folders(ctx))
 
 
 #: path -> (mtime, raw lines, comment-masked lines). One read per annotated
@@ -265,38 +390,30 @@ def _annotation_lines(path: str) -> tuple[list[str], list[str]]:
     return raw, masked
 
 
-def _annotated_code_line(ann: Any) -> str:
-    """The code an annotation attaches to, with comments masked out.
+def annotation_code(ann: Any) -> tuple[int | None, str]:
+    """The code an annotation attaches to, read from its file on disk now.
 
     Two annotation shapes are legal (see ``parse_file_rfc_annotations``): the
     tag sits on the code line, or the tag opens a comment on the line above
-    the code it describes. In the second shape the tagged line holds no code
-    at all, so classification has to look ahead to the first line that does.
-    A blank line ends that search -- past it the comment is a section header,
-    not an annotation on the next statement.
+    the code it describes. ``annotated_code_index`` finds the code's line in
+    either shape.
 
     Args:
         ann: An ``RfcAnnotation``. Its ``line`` is 0-based.
 
     Returns:
-        The masked source line, or "" when nothing can be attributed.
+        The code's 0-based line and its masked text, or ``(None, "")`` when
+        nothing can be attributed.
     """
+    from ivy_lsp.core.semantic.rfc_annotations import annotated_code_index
+
     raw, masked = _annotation_lines(ann.file)
-    i = ann.line
-    if i < 0 or i >= len(masked):
-        return ""
-    if masked[i].strip():
-        return masked[i]
-    j = i + 1
-    while j < len(masked) and not masked[j].strip():
-        if not raw[j].strip():
-            return ""
-        j += 1
-    return masked[j] if j < len(masked) else ""
+    j = annotated_code_index(raw, masked, ann.line)
+    return (None, "") if j is None else (j, masked[j])
 
 
 def _trivial_assertion_witness(
-    annotations: list, req_ids: set[str]
+    annotations: list, req_ids: set[str], *, surface: str = "ivy_coverage"
 ) -> tuple[list[dict], list[str]]:
     """Requirement ids whose only exact assertions assert nothing.
 
@@ -307,6 +424,7 @@ def _trivial_assertion_witness(
     Args:
         annotations: The RfcAnnotation nodes in scope.
         req_ids: Manifest requirement ids, for exact tag resolution.
+        surface: The tool the demotion log line names.
 
     Returns:
         ``(trivial_sites, vacuous_ids)``. Site ``line`` numbers are 1-based,
@@ -324,13 +442,13 @@ def _trivial_assertion_witness(
     # pinned bytes out of the refactor.
     scanned = [
         (ann, code, _outcome.is_trivial_assertion(code))
-        for ann, code in ((ann, _annotated_code_line(ann)) for ann in annotations)
+        for ann, (_line, code) in ((ann, annotation_code(ann)) for ann in annotations)
     ]
 
     _covered, vacuous_ids = credit_exact_ids(
         ((ann.tags, trivial) for ann, _code, trivial in scanned),
         req_ids,
-        surface="ivy_coverage",
+        surface=surface,
     )
 
     # This surface's extra: the witness report. A site is worth showing only
@@ -354,6 +472,65 @@ def _trivial_assertion_witness(
     return trivial_sites, sorted(vacuous_ids)
 
 
+def matrix_row(req: Any, sites: list[dict], covered: bool) -> dict:
+    """One requirement's coverage matrix row, its sites sorted, uncut.
+
+    Exact sites come first, then by file and line, in every reply: a cut reply
+    keeps the exact ones, and an uncut one lists the same order.
+
+    Args:
+        req: An ``RfcRequirement``.
+        sites: Its assertion sites, each ``{file, line, exact}`` plus any keys a
+            caller adds, in any order.
+        covered: Whether coverage counts it covered.
+
+    Returns:
+        The row, with ``assertions_total`` the number of *sites*.
+    """
+    ordered = sorted(
+        sites, key=lambda site: (not site["exact"], site["file"], site["line"])
+    )
+    return {
+        "id": req.id,
+        "rfc": req.rfc,
+        "section": req.section,
+        "level": req.level,
+        "text": req.text[:120],
+        "covered": covered,
+        "assertions": ordered,
+        "assertions_total": len(ordered),
+    }
+
+
+def _split_rows_by_scope(result: dict) -> None:
+    """Leave a scoped matrix the rows whose requirement has a site in its scope.
+
+    Over any reading but the whole model, a row stays when its requirement has
+    an assertion site in the scope, exact or coarse, and every other
+    requirement is named in ``unasserted_ids``, in manifest order, counted by
+    ``unasserted_total``. The full matrix is
+    remembered uncut first, so the reply's whole result keeps every row and its
+    closing line names that whole. The counts and the outcome were taken over
+    every row and stay as they are. A result with no reading, an error, is left
+    alone.
+
+    Args:
+        result: A matrix result, changed in place.
+    """
+    reading = result.get("scope_reading")
+    matrix = result.get("matrix")
+    if not isinstance(reading, dict) or not isinstance(matrix, list):
+        return
+    if reading.get("read_as") == "whole_model":
+        return
+    unasserted = [row["id"] for row in matrix if not row["assertions"]]
+    if unasserted:
+        whole_result.remember_uncut(result, "matrix", matrix)
+        result["matrix"] = [row for row in matrix if row["assertions"]]
+    result["unasserted_ids"] = unasserted
+    result["unasserted_total"] = len(unasserted)
+
+
 def _index_freshness(ctx: Any, protocol: str | None) -> str:
     """*protocol*'s index staleness, read from the on-disk manifest at call time.
 
@@ -369,8 +546,8 @@ def _index_freshness(ctx: Any, protocol: str | None) -> str:
     Returns:
         ``fresh``, ``stale_minor``, ``stale_major`` or ``empty``; ``"unknown"``
         for no protocol, no directory, or a read that failed (a WARNING names
-        the cause). Never ``"absent"``: a missing manifest is ``stale_major``
-        when there is something to index, and that is ``check_status``'s call.
+        the cause). A missing manifest is ``stale_major`` when there is something
+        to index, and that is ``check_status``'s call.
     """
     if not protocol:
         return "unknown"
@@ -528,11 +705,64 @@ def _phase_advice(record: dict, done: int, of: int) -> str:
     return advice
 
 
+_CoverageMode = Literal["matrix", "stats", "gaps", "diff"]
+
+
 def register_traceability_tools(mcp: Any, ctx: Any) -> None:
     """Register traceability-related MCP tools."""
     # Coverage baselines: the last stats run's sets per scope, keyed by
     # _baseline_key; a run over some of the scope's files only stores none.
     _coverage_baselines: dict[str, _CoverageBaseline] = {}
+    # How many baselines have been stored, under any key: a kept coverage
+    # answer is dated by it, since a diff reads the baseline and no file or
+    # build dates it. One store-wide count: a call's key needs its resolved
+    # protocol, which its arguments alone do not give.
+    _baselines_stored = [0]
+    _baselines_lock = threading.Lock()
+
+    def _baseline_count() -> int:
+        """Return how many baselines have been stored so far."""
+        with _baselines_lock:
+            return _baselines_stored[0]
+
+    def _readback_versions() -> dict[str, Any]:
+        """The version of each protocol's stored read-backs, None for one with none.
+
+        A protocol without a stored index is left out. They are found by the
+        workspace's layout, so that the stamp of the call which loads the stored
+        indexes is the same before and after. A loaded copy says itself where its
+        read-backs lie, which can be below another folder than this root.
+        """
+        dirs = {
+            protocol: stored_index_dir(ctx.root, protocol)
+            for protocol in map(os.path.basename, protocol_directories(ctx.root))
+        }
+        loaded = getattr(
+            getattr(ctx, "workspace_context", None), "protocol_indexes", {}
+        )
+        dirs |= {
+            protocol: index.index_dir
+            for protocol, index in loaded.items()
+            if index is not None
+        }
+        return {
+            protocol: readbacks_version(index_dir)
+            for protocol, index_dir in dirs.items()
+            if index_dir is not None
+        }
+
+    def _note_answer(read_with: dict[str, Any] | None = None) -> None:
+        """Date the reply, once its body has run.
+
+        Args:
+            read_with: The versions from just before the body looked for the
+                read-backs. What is stored after that voids the reply, a first
+                index too: the reply can say that there is none. The model is
+                built by then, which itself can give a protocol its first index.
+                None for a reply that looked for no read-back.
+        """
+        versions = _readback_versions() if read_with is None else read_with
+        recovery.note_stamp((_baseline_count(), versions))
 
     def _store_baseline(
         effective_protocol: str | None,
@@ -550,13 +780,15 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         _coverage_baselines[_baseline_key(effective_protocol, relative_path)] = (
             _CoverageBaseline(
                 covered_ids=frozenset(result["_covered_ids"]),
-                uncovered_ids=frozenset(result["_uncovered_ids_full"]),
+                uncovered_ids=frozenset(result["uncovered_ids"]),
                 coverage_percent=result["coverage_percent"],
                 extraction_tiers=None if tiers is None else tuple(tiers),
                 scope_reading=dict(result["scope_reading"]),
                 empty_scope=empty_scope,
             )
         )
+        with _baselines_lock:
+            _baselines_stored[0] += 1
 
     # ------------------------------------------------------------------
     # Private helpers (former standalone tool bodies)
@@ -574,39 +806,17 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
 
         extraction_tiers = _extraction_tiers(await get_req_graph_within_build_wait(ctx))
 
-        from ivy_lsp.core.semantic.nodes import RfcAnnotation, RfcRequirement
+        from ivy_lsp.core.semantic.nodes import RfcAnnotation
         from ivy_lsp.core.semantic.rfc_annotations import (
-            coarse_and_unresolvable_tag_warnings,
-            exact_manifest_id,
+            credit_tags,
             no_requirement_tags_warning,
-            normalize_tag_to_manifest_ids,
         )
 
-        effective_protocol = resolve_effective_protocol(
-            protocol, relative_path, ctx.workspace_context
-        )
+        effective_protocol = resolve_effective_protocol(ctx, protocol, relative_path)
 
-        # The resolved protocol's own manifests, as stats and gaps count them: a
-        # model merged over several protocol folders holds every protocol's
-        # requirement nodes, whatever the call names.
-        if effective_protocol:
-            requirements = load_requirements_from_manifests(
-                ctx.root, protocol=effective_protocol
-            )
-        else:
-            requirements = model.get_nodes_by_type(RfcRequirement)
-            # Fallback: if semantic model has no requirements, load from manifests
-            if not requirements:
-                logger.warning(
-                    "[_ivy_traceability_matrix] No protocol filter — "
-                    "loading manifests from all protocols"
-                )
-                requirements.extend(load_requirements_from_manifests(ctx.root))
-        no_requirement = (
-            _no_requirement_detail(ctx.root, effective_protocol)
-            if effective_protocol and not requirements
-            else None
-        )
+        listed = _read_requirements(ctx, effective_protocol)
+        requirements = listed.requirements
+        no_requirement = listed.no_requirement
 
         read = await read_scope(
             relative_path, ctx=ctx, tool="ivy_coverage", protocol=effective_protocol
@@ -621,49 +831,35 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         analysed, analysis_advice = _analysed_reading(ctx, read)
         annotations = read.keep(model.get_nodes_by_type(RfcAnnotation))
 
+        # When none of the manifests lists a requirement, matrix
+        # answers what stats answers for the same call: no obligations for the
+        # whole model, the protocol's folder or a tagged scope, an empty scope
+        # for an analysed path scope with no RFC tag, and the filling window's
+        # answer otherwise.
+        no_obligations = no_requirement is not None and (
+            read.is_whole_model or read.is_protocol or bool(annotations)
+        )
+
         req_ids = {r.id for r in requirements}
-        # rfc_id -> assertion records. A record's "exact" flag distinguishes
-        # a precise tag match from a coarse/prefix match: coarse matches are
-        # kept VISIBLE here (as a flagged weak link) rather than dropped, so
-        # a reader can still see the annotation work exists even though it
-        # doesn't count toward "covered" below -- vanishing them entirely
-        # would hide real (if imprecise) annotation effort from the matrix.
-        covered_tags: dict[str, list[dict]] = {}
-        exact_covered_ids: set[str] = set()
-        warnings: list[str] = []
+        # One walk credits the tags, as stats and the model information walk
+        # them. A site's "exact" flag distinguishes a precise tag match from a
+        # coarse/prefix match: coarse matches are kept VISIBLE here (as a
+        # flagged weak link) rather than dropped, so a reader can still see the
+        # annotation work exists even though it doesn't count toward "covered"
+        # below -- vanishing them entirely would hide real (if imprecise)
+        # annotation effort from the matrix. On a protocol with no requirement
+        # every tag names none: one warning counts them all, in place of a
+        # warning each.
+        credit = credit_tags(
+            annotations, req_ids, protocol_lists_none=no_requirement is not None
+        )
+        exact_covered_ids = set(credit.exact_ids)
+        warnings = listed.warnings(no_obligations)
         # Every tag site that credits nothing, one entry each, as stats keeps
         # them: coarse_matches counts them, and their warnings wait for the
         # credit to be settled.
-        non_exact_tags: list[str] = []
-        # On a protocol with no requirement every tag names none: one warning
-        # counts them all, in place of a warning each.
-        unlisted_tags: list[str] = []
-        for ann in annotations:
-            for tag in ann.tags:
-                exact_id = exact_manifest_id(tag, req_ids)
-                if exact_id is not None:
-                    exact_covered_ids.add(exact_id)
-                    covered_tags.setdefault(exact_id, []).append(
-                        {
-                            "file": ann.file,
-                            "line": one_based_line(ann.line),
-                            "exact": True,
-                        }
-                    )
-                else:
-                    expanded = normalize_tag_to_manifest_ids(tag, req_ids)
-                    if no_requirement is not None:
-                        unlisted_tags.append(tag)
-                    else:
-                        non_exact_tags.append(tag)
-                    for rfc_id in expanded:
-                        covered_tags.setdefault(rfc_id, []).append(
-                            {
-                                "file": ann.file,
-                                "line": one_based_line(ann.line),
-                                "exact": False,
-                            }
-                        )
+        non_exact_tags = credit.non_exact_tags
+        unlisted_tags = credit.unlisted_tags
 
         # A requirement whose only exact assertions are trivial is not
         # covered. The assertion records stay visible, like coarse matches:
@@ -673,14 +869,14 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         exact_covered_ids -= set(vacuous_ids)
         # After the demotion, so a warning never calls credited a requirement
         # this reply counts as uncovered.
-        warnings.extend(
-            coarse_and_unresolvable_tag_warnings(
-                non_exact_tags, req_ids, exact_covered_ids
-            )
+        tag_entries = _tag_warning_entries(
+            non_exact_tags, req_ids, exact_covered_ids, ctx.root
         )
-        if unlisted_tags and effective_protocol:
+        if unlisted_tags and no_requirement is not None and no_requirement.whole:
             warnings.append(
-                no_requirement_tags_warning(unlisted_tags, effective_protocol)
+                no_requirement_tags_warning(
+                    unlisted_tags, listed.protocol or "the workspace"
+                )
             )
 
         # Requirements loaded and no RFC tag read: say what was read, with no
@@ -691,46 +887,27 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
                 "requirement is credited."
             )
 
-        # On a protocol none of whose manifests lists a requirement, matrix
-        # answers what stats answers for the same call: no obligations for the
-        # whole model, the protocol's folder or a tagged scope, an empty scope
-        # for an analysed path scope with no RFC tag, and the filling window's
-        # answer otherwise.
-        no_obligations = no_requirement is not None and (
-            read.is_whole_model or read.is_protocol or bool(annotations)
-        )
-
-        # Warn if annotations exist but no requirements loaded
-        if annotations and not requirements and no_requirement is None:
-            warnings.append(
-                "RFC annotations found but no requirement manifests loaded. "
-                "Coverage cannot be computed."
-            )
         # Any reply in the window carries its advice, a no-obligations one too:
         # its zero stands, and the advice says which files are not yet read.
         if analysis_advice is not None:
             warnings.append(analysis_advice)
 
-        matrix = []
-        for req in requirements:
-            # Exact sites first, then by file and line, in every reply: a cut
-            # reply keeps the exact ones, and an uncut one lists the same order.
-            sites = sorted(
-                covered_tags.get(req.id, []),
-                key=lambda site: (not site["exact"], site["file"], site["line"]),
+        links = linked_protocol_folders(ctx.root)
+        matrix = [
+            matrix_row(
+                req,
+                [
+                    {
+                        "file": root_relative(ctx.root, ann.file, links),
+                        "line": one_based_line(ann.line),
+                        "exact": exact,
+                    }
+                    for ann, exact in credit.sites.get(req.id, [])
+                ],
+                req.id in exact_covered_ids,
             )
-            matrix.append(
-                {
-                    "id": req.id,
-                    "rfc": req.rfc,
-                    "section": req.section,
-                    "level": req.level,
-                    "text": req.text[:120],
-                    "covered": req.id in exact_covered_ids,
-                    "assertions": sites,
-                    "assertions_total": len(sites),
-                }
-            )
+            for req in requirements
+        ]
 
         result: dict[str, Any] = {
             "total_requirements": len(requirements),
@@ -747,14 +924,16 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
             "model_state": model_state,
             "coarse_matches": len(non_exact_tags) + len(unlisted_tags),
         }
+        if tag_entries:
+            result["tag_warnings"] = tag_entries
         if warnings:
             result["warnings"] = warnings
         outcome_input = {**result, "total": len(requirements)}
         if no_obligations:
-            outcome_input["no_requirement_detail"] = no_requirement
+            outcome_input["no_requirement_detail"] = _no_requirement_detail(listed)
         elif no_requirement is not None and analysis_advice is None:
             outcome_input["empty_scope"] = True
-        result["outcome"] = _outcome.compute_coverage_outcome(outcome_input)
+        result["outcome"] = _coverage_outcome(outcome_input, listed.untold)
         return result
 
     async def _ivy_requirement_coverage(
@@ -763,7 +942,7 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         *,
         store_baseline: bool = False,
         read: ScopeRead | None = None,
-    ) -> tuple[dict, str | None]:
+    ) -> tuple[dict, str | None, _RequirementsRead | None]:
         """RFC requirement coverage statistics by level and layer.
 
         Args:
@@ -773,62 +952,45 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
                 folder is the scope read.
             store_baseline: Keep this result's sets as the scope's coverage
                 baseline, an empty scope's result included, unless some of
-                the scope's files are not analysed yet: such a reading never
-                replaces the scope's baseline. Only the ``stats`` mode passes
-                it, so ``gaps`` and ``diff`` compute coverage without moving
-                the baseline.
+                the scope's files are not analysed yet, or a manifest or a
+                folder of manifests could not be read for a scope that is not
+                empty: such a reading never replaces the scope's baseline. Only
+                the ``stats`` mode passes it, so ``gaps`` and ``diff`` compute
+                coverage without moving the baseline.
             read: ``relative_path`` as the caller already read it, so the
                 annotations kept and the ``scope_reading`` named are that
                 reading's, and the path is not read again. Only the ``gaps``
                 mode passes it, to count over the files its lists keep.
 
         Returns:
-            ``(result, advice)``: the coverage result, an empty-scope result,
-            or an error response; and the warning the result carries when some
-            of the scope's files are not analysed yet (see
-            :func:`_analysed_reading`), else None, for ``gaps`` and ``diff``
-            to carry alone.
+            ``(result, advice, listed)``: the coverage result, an empty-scope
+            result, or an error response; the warning the result carries when
+            some of the scope's files are not analysed yet (see
+            :func:`_analysed_reading`), else None; and the requirements it
+            read, None beside an error response. ``gaps`` and ``diff`` carry
+            the warning alone, and say themselves what could not be read.
         """
         model, err = await get_model_or_error(ctx, "ivy_coverage")
         if err:
-            return err, None
+            return err, None, None
         model_state = _model_state(ctx)
 
         extraction_tiers = _extraction_tiers(await get_req_graph_within_build_wait(ctx))
 
-        from ivy_lsp.core.semantic.nodes import RfcAnnotation, RfcRequirement
+        from ivy_lsp.core.semantic.nodes import RfcAnnotation
         from ivy_lsp.core.semantic.rfc_annotations import (
-            coarse_and_unresolvable_tag_warnings,
-            exact_manifest_id,
+            credit_tags,
             no_requirement_tags_warning,
         )
 
-        effective_protocol = resolve_effective_protocol(
-            protocol, relative_path, ctx.workspace_context
-        )
+        effective_protocol = resolve_effective_protocol(ctx, protocol, relative_path)
 
-        # When protocol is known, load only that protocol's manifests
-        # to avoid cross-protocol contamination.
-        if effective_protocol:
-            requirements = load_requirements_from_manifests(
-                ctx.root, protocol=effective_protocol
-            )
-        else:
-            requirements = model.get_nodes_by_type(RfcRequirement)
-            if not requirements:
-                logger.warning(
-                    "[_ivy_requirement_coverage] No protocol filter — "
-                    "loading manifests from all protocols"
-                )
-                requirements.extend(load_requirements_from_manifests(ctx.root))
-        # A protocol none of whose manifests lists a requirement has none to
-        # cover: the zero is read from its manifests at the call, so no file
-        # still to analyse and no stale index can add one.
-        no_requirement = (
-            _no_requirement_detail(ctx.root, effective_protocol)
-            if effective_protocol and not requirements
-            else None
-        )
+        listed = _read_requirements(ctx, effective_protocol)
+        requirements = listed.requirements
+        # A protocol, or a workspace, none of whose manifests lists a requirement
+        # has none to cover: the zero is read from the manifests at the call, so no
+        # file still to analyse and no stale index can add one.
+        no_requirement = listed.no_requirement
 
         if read is None:
             read_or_error = await read_scope(
@@ -841,7 +1003,7 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
                 # An error_response, or the no_test_scope refusal: either way it
                 # comes before the empty-scope branch, so a placed test with no
                 # test scope is never reported as a vacuous one-file scope.
-                return read_or_error, None
+                return read_or_error, None, None
             read = read_or_error
         scope_reading = read.reading
         # The record before the annotations, as in the matrix mode: Tier 1 adds
@@ -877,13 +1039,11 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
                 "by_level": {},
                 "by_layer": {},
                 "uncovered_ids": [],
-                "_uncovered_ids_full": [],
                 "_covered_ids": [],
-                # An empty scope credits nothing, so nothing is judged. The
-                # keys still ship: a caller must not have to tell "no
-                # renderings" from "this result omits the figure".
-                "judged": 0,
-                "unjudged": 0,
+                # An empty scope credits nothing, so there is nothing to
+                # confirm. The keys still ship: a caller must not have to tell
+                # "no renderings" from "this result omits the figure".
+                **ReadbackReading({}, {}).counts(set()),
                 "counting_method": "manifest_annotations",
                 "scope_reading": scope_reading,
                 "analysed": analysed,
@@ -892,6 +1052,9 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
                 "index_freshness": _index_freshness(ctx, effective_protocol),
                 "model_state": model_state,
             }
+            # The zero stands whatever a manifest lists, so it is a baseline.
+            if not_read := listed.warnings(no_obligations):
+                empty["warnings"] = not_read
             empty["outcome"] = _outcome.compute_coverage_outcome(empty)
             if store_baseline:
                 # The last stats run is this one, so it replaces any older
@@ -899,32 +1062,22 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
                 _store_baseline(
                     effective_protocol, relative_path, empty, empty_scope=True
                 )
-            return empty, None
+            return empty, None, listed
 
         req_ids = {r.id for r in requirements}
-        covered_tags: set[str] = set()
-        coverage_warnings: list[str] = []
-        # Every tag site that credits nothing, one entry each: coarse_matches
-        # counts them, and their warnings wait for the credit to be settled.
-        non_exact_tags: list[str] = []
-        # On a protocol with no requirement every tag names none: one warning
-        # counts them all, in place of a warning each.
-        unlisted_tags: list[str] = []
-        for ann in annotations:
-            for tag in ann.tags:
-                # This is not a fourth crediting implementation. Both halves
-                # of the rule are shared: resolution is `exact_manifest_id`,
-                # the same function `credit_exact_ids` calls, and demotion
-                # arrives below as the kernel's `vacuous_ids`. What is local
-                # is the per-tag bookkeeping the kernel's ruled signature
-                # cannot return -- the coarse-match count and the warnings.
-                exact_id = exact_manifest_id(tag, req_ids)
-                if exact_id is not None:
-                    covered_tags.add(exact_id)
-                elif no_requirement is not None:
-                    unlisted_tags.append(tag)
-                else:
-                    non_exact_tags.append(tag)
+        coverage_warnings = listed.warnings(no_obligations)
+        # The matrix's walk, shared: resolution is `exact_manifest_id`, the
+        # same function `credit_exact_ids` calls, and demotion arrives below
+        # as the kernel's `vacuous_ids`. Every tag site that credits nothing is
+        # one entry: coarse_matches counts them, and their warnings wait for
+        # the credit to be settled. On a protocol with no requirement every tag
+        # names none: one warning counts them all, in place of a warning each.
+        credit = credit_tags(
+            annotations, req_ids, protocol_lists_none=no_requirement is not None
+        )
+        covered_tags = set(credit.exact_ids)
+        non_exact_tags = credit.non_exact_tags
+        unlisted_tags = credit.unlisted_tags
         coarse_matches = len(non_exact_tags) + len(unlisted_tags)
 
         # A requirement whose only exact assertions are trivial is not
@@ -936,12 +1089,14 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         trivial_sites, vacuous_ids = _trivial_assertion_witness(annotations, req_ids)
         covered_raw = len(covered_tags)
         covered_tags -= set(vacuous_ids)
-        coverage_warnings.extend(
-            coarse_and_unresolvable_tag_warnings(non_exact_tags, req_ids, covered_tags)
+        tag_entries = _tag_warning_entries(
+            non_exact_tags, req_ids, covered_tags, ctx.root
         )
-        if unlisted_tags and effective_protocol:
+        if unlisted_tags and no_requirement is not None and no_requirement.whole:
             coverage_warnings.append(
-                no_requirement_tags_warning(unlisted_tags, effective_protocol)
+                no_requirement_tags_warning(
+                    unlisted_tags, listed.protocol or "the workspace"
+                )
             )
 
         # Requirements loaded and no RFC tag read: say what was read, with no
@@ -950,13 +1105,6 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
             coverage_warnings.append(
                 "The semantic model holds no RFC tag for this scope, so no "
                 "requirement is credited."
-            )
-
-        # Warn if annotations exist but no requirements loaded
-        if annotations and not requirements and no_requirement is None:
-            coverage_warnings.append(
-                "RFC annotations found but no requirement manifests loaded. "
-                "Coverage cannot be computed."
             )
 
         by_level: dict[str, dict] = {}
@@ -995,25 +1143,20 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
 
         covered_ids = sorted(r.id for r in requirements if r.id in covered_tags)
 
-        # Judged coverage sits beside the tag figures and never replaces
-        # them. A read-back says a human *can* now compare this requirement
-        # against what its witness literally asserts -- not that the
-        # comparison succeeded -- so `covered` and `coverage_percent` above
-        # stay exactly as the tag rules computed them. With no requirement to
-        # cover nothing is credited, so nothing can be judged and no read-back
+        # What the user said of the read-backs sits beside the tag figures and
+        # never replaces them: `covered` and `coverage_percent` above stay
+        # exactly as the tag rules computed them, also for a disputed
+        # requirement. With no requirement to
+        # cover nothing is credited, so nothing can be confirmed and no read-back
         # index is looked up, as for an empty scope.
+        readbacks = ReadbackReading({}, {})
+        read_with = None
         if no_requirement is None:
-            readback_req_ids, readback_warning = _stored_readback_req_ids(
-                ctx, effective_protocol
+            read_with = await asyncio.to_thread(_readback_versions)
+            readbacks, not_consulted = await asyncio.to_thread(
+                _read_current_readbacks, ctx, effective_protocol
             )
-        else:
-            readback_req_ids, readback_warning = set(), None
-        judged = judged_counts(
-            covered_ids=set(covered_ids),
-            readback_req_ids=readback_req_ids,
-        )
-        if readback_warning:
-            coverage_warnings.append(readback_warning)
+            coverage_warnings += not_consulted
         # As in the matrix mode: a no-obligations reply in the window carries
         # the advice too.
         if analysis_advice is not None:
@@ -1026,10 +1169,12 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
             "coverage_percent": round(100 * covered / total, 1) if total else 0,
             "by_level": by_level,
             "by_layer": by_layer,
-            "uncovered_ids": uncovered_ids[:50],
-            "_uncovered_ids_full": uncovered_ids,
+            # Every uncovered id, once: the compact reply cuts it at max_items
+            # and names its total; compact=False shows it whole.
+            "uncovered_ids": uncovered_ids,
             "_covered_ids": covered_ids,
-            **judged,
+            "_read_with": read_with,
+            **readbacks.counts(set(covered_ids)),
             "counting_method": "manifest_annotations",
             "scope_reading": scope_reading,
             "analysed": analysed,
@@ -1041,36 +1186,41 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
             "model_state": model_state,
             "coarse_matches": coarse_matches,
         }
+        if tag_entries:
+            result["tag_warnings"] = tag_entries
         if coverage_warnings:
             result["warnings"] = coverage_warnings
-        result["outcome"] = _outcome.compute_coverage_outcome(
-            {**result, "no_requirement_detail": no_requirement}
-            if no_obligations
-            else result
+        result["outcome"] = _coverage_outcome(
+            (
+                {
+                    **result,
+                    "no_requirement_detail": _no_requirement_detail(listed),
+                }
+                if no_obligations
+                else result
+            ),
+            listed.untold,
         )
+        if listed.found.loaded:
+            result["manifests"] = [name for name, _ in listed.found.loaded]
 
-        # Add manifests summary
-        from ivy_lsp.core.semantic.rfc_annotations import find_manifests
-
-        workspace_root = ctx.root
-        manifests = find_manifests(workspace_root, protocol=effective_protocol)
-        if manifests:
-            result["manifests"] = [
-                os.path.relpath(m, workspace_root) if workspace_root else m
-                for m in manifests
-            ]
-
-        # A reading over some of the scope's files only is never a baseline:
-        # the scope's last complete reading stays the one a diff compares with.
-        # Nor is a protocol's with no requirement: diff refuses it before any
-        # lookup, and a zero baseline would call every requirement a manifest
-        # later brings recovered.
-        if store_baseline and analysis_advice is None and no_requirement is None:
+        # A reading over only some of the scope's files, or of its manifests, is
+        # never a baseline: the scope's last complete reading stays the one a
+        # diff compares with.
+        # Nor is a zero that no manifest gave a requirement for: diff refuses it
+        # before any lookup, and a zero baseline would call every requirement a
+        # manifest later brings recovered.
+        if (
+            store_baseline
+            and analysis_advice is None
+            and no_requirement is None
+            and not listed.missed
+        ):
             _store_baseline(
                 effective_protocol, relative_path, result, empty_scope=False
             )
 
-        return result, analysis_advice
+        return result, analysis_advice, listed
 
     async def _ivy_coverage_gaps(
         relative_path: str | None = None,
@@ -1086,7 +1236,9 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
 
         At a test scope, a state variable is guarded and written only by the
         requirements, properties and write sites inside it; at any other
-        reading, the whole graph supplies that evidence.
+        reading, the whole graph supplies that evidence. The model's own
+        variables come before the instance expansions (``expansion`` marks
+        them), so a cut at ``max_items`` loses the expansions first.
 
         ``uncoveredRfcRequirements``, whose entries carry no file, is
         recomputed the way ``stats`` computes it, from the same reading, so the
@@ -1117,9 +1269,7 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
             return err
         from ivy_lsp.lsp.viz_coverage import handle_coverage_gaps
 
-        effective_protocol = resolve_effective_protocol(
-            protocol, relative_path, ctx.workspace_context
-        )
+        effective_protocol = resolve_effective_protocol(ctx, protocol, relative_path)
 
         # The one read every list below keeps to. A refusal -- a path that
         # fails validation, or a placed test with no test scope -- is this
@@ -1132,17 +1282,21 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
 
         # The RFC uncovered requirements below come from the same logic as
         # _ivy_requirement_coverage() so stats and gaps agree.
-        stats, analysis_advice = await _ivy_requirement_coverage(
+        stats, analysis_advice, listed = await _ivy_requirement_coverage(
             relative_path=relative_path, protocol=effective_protocol, read=read
         )
-        if stats.get("success") is False:
+        if listed is None:
             return stats
 
-        params, err = build_viz_params(ctx, protocol=effective_protocol)
+        params, err = build_viz_params(
+            ctx, protocol=effective_protocol, tool="ivy_coverage"
+        )
         if err:
             return err
         server_proxy = await ctx.make_viz_server_proxy()
-        result = handle_coverage_gaps(server_proxy, params, read=read)
+        result = handle_coverage_gaps(
+            server_proxy, params, read=read, basis=orphan_basis_for(ctx, model)
+        )
         # The handler also answers the Language Server's own 0-based request.
         for key in ("unguardedStateVars", "orphanRequirements"):
             for entry in result.get(key, []):
@@ -1153,40 +1307,9 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         result["scope_reading"] = stats["scope_reading"]
 
         try:
-            uncovered_ids = set(stats.get("_uncovered_ids_full", []))
-            model = await get_model_if_ready(ctx)
-
-            # Build req_map: prefer protocol-filtered manifests when protocol
-            # is specified (or inferred), otherwise use the semantic model.
-            req_map: dict[str, Any] = {}
-            if effective_protocol:
-                for r in load_requirements_from_manifests(
-                    ctx.root, protocol=effective_protocol
-                ):
-                    req_map[r.id] = r
-            elif model is not None:
-                from ivy_lsp.core.semantic.nodes import RfcRequirement
-
-                requirements = model.get_nodes_by_type(RfcRequirement)
-                req_map = {r.id: r for r in requirements}
-
-            # Fallback: when neither manifests nor model produced entries,
-            # use the requirement graph -- never for a resolved protocol, whose
-            # own manifests are all it has to cover, while the graph holds
-            # every protocol's requirements.
-            if not req_map and not effective_protocol:
-                graph = await get_req_graph_within_build_wait(ctx)
-                if graph is not None:
-                    snap = graph.snapshot()
-                    for rid, rfc_req in snap.rfc_requirements.items():
-                        req_map[rid] = rfc_req
-                    # If _ivy_requirement_coverage returned empty uncovered_ids
-                    # because the model was empty, compute them from the same
-                    # copy of the graph
-                    if not uncovered_ids:
-                        uncovered_ids = set(
-                            r.id for r in snap.get_uncovered_requirements()
-                        )
+            uncovered_ids = set(stats.get("uncovered_ids", []))
+            # The requirements stats counted.
+            req_map: dict[str, Any] = {r.id: r for r in listed.requirements}
 
             result["uncoveredRfcRequirements"] = [
                 {
@@ -1199,9 +1322,8 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
                 for rid in sorted(uncovered_ids)
                 if rid in req_map
             ]
-            # M9 fix: align summary counts with stats overlay.
-            # Use stats total when available; fall back to req_map size
-            # (covers graph-only mode where semantic model is empty).
+            # M9 fix: align summary counts with stats overlay. An empty scope
+            # counts no requirement, while the manifests may list some.
             stats_total = stats.get("total", 0)
             result["summary"]["totalRfcReqs"] = stats_total or len(req_map)
             result["summary"]["uncoveredRfcCount"] = len(
@@ -1210,30 +1332,17 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         except KeyError:
             pass  # Fall back to visualization handler result
 
-        # Apply protocol filter to unguarded state vars (file-path based).
-        # RFC requirements are already protocol-scoped via the stats overlay
-        # above (which uses manifest-filtered requirements when protocol is set).
-        protocol_filter = params.get("protocolFilter", "")
-        if protocol_filter:
-            result["unguardedStateVars"] = [
-                v
-                for v in result.get("unguardedStateVars", [])
-                if not v.get("file") or protocol_filter in v.get("file", "")
-            ]
-            if "summary" in result:
-                result["summary"]["unguardedCount"] = len(
-                    result.get("unguardedStateVars", [])
-                )
-
         result["counting_method"] = "requirement_graph_with_stats_overlay"
 
-        # On a protocol none of whose manifests lists a requirement, the empty
-        # RFC lists say why. The other lists are real readings, so the outcome
+        # When none of the manifests lists a requirement, the empty RFC lists say
+        # why. The other lists are real readings, so the outcome
         # stays this mode's own.
-        if effective_protocol and not stats.get("total"):
-            no_requirement = _no_requirement_detail(ctx.root, effective_protocol)
-            if no_requirement is not None:
-                result.setdefault("warnings", []).append(no_requirement)
+        if listed.untold:
+            result.setdefault("warnings", []).extend(listed.untold)
+        elif listed.no_requirement is not None:
+            result.setdefault("warnings", []).append(_no_requirement_detail(listed))
+        if listed.found.entries_not_read:
+            result.setdefault("warnings", []).extend(listed.found.entries_not_read)
 
         # While some of the scope's files are not analysed, the lists read the
         # analysed ones only: the reply says so and answers the filling window's
@@ -1244,6 +1353,14 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         if analysis_advice is not None:
             result.setdefault("warnings", []).append(analysis_advice)
             result["outcome"] = _outcome.compute_coverage_outcome(stats)
+
+        # After the handler's protocol filter, which reads the protocol in each path:
+        # the reply names files as ivy_search does, under the workspace root.
+        links = linked_protocol_folders(ctx.root)
+        for key in ("unguardedStateVars", "orphanRequirements"):
+            for entry in result.get(key, []):
+                if entry.get("file"):
+                    entry["file"] = root_relative(ctx.root, entry["file"], links)
 
         return result
 
@@ -1263,15 +1380,13 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         analysed is not compared: the reply carries the current figures, no
         new gap and no recovery, and the current reading's outcome.
         """
-        effective_protocol = resolve_effective_protocol(
-            protocol, relative_path, ctx.workspace_context
-        )
+        effective_protocol = resolve_effective_protocol(ctx, protocol, relative_path)
 
         # Computed, not stored: only stats sets the baseline, so successive
         # diffs all compare against the last stats. Pass the same protocol
         # through so "current" is computed under the same effective_protocol
         # used to look up the baseline below.
-        current, analysis_advice = await _ivy_requirement_coverage(
+        current, analysis_advice, listed = await _ivy_requirement_coverage(
             relative_path, protocol=protocol
         )
 
@@ -1279,21 +1394,28 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         # test with no test scope -- is this mode's reply whole, ahead of the
         # baseline lookup: there is no current coverage to compare, and "no
         # baseline cached" would hide why.
-        if current.get("success") is False:
+        if listed is None:
             return current
+
+        # Nor is a current reading compared when a manifest, or a folder of
+        # manifests, could not be read: each requirement listed there would read
+        # as a new gap. An empty scope counts no requirement whatever is listed, and
+        # stats stores its zero, so it is compared.
+        if listed.untold and not current.get("empty_scope"):
+            said = ["Coverage not compared", *listed.untold]
+            if listed.found.not_read:
+                said.append(
+                    "A stats run of this scope stores no baseline while a "
+                    "manifest is not read, so an earlier one stays as it is"
+                )
+            return _diff_refused("environment_missing", _sentences(*said))
 
         # No requirement loaded comes ahead of the baseline lookup too: "run
         # stats first" would send the caller to a stats that cannot help. An
         # empty scope is not that case; it is compared like any other reading.
         if not current.get("total") and not current.get("empty_scope"):
-            # The protocol's folder is named only when it exists: for a name
-            # with no folder, manifest discovery searched every protocol's.
-            reading = _protocol_manifest_reading(ctx.root, effective_protocol)
-            if reading is not None:
-                _, detail = reading
-            else:
-                detail = "No requirements manifest in the workspace lists a requirement"
-            return _diff_refused("no_requirements", detail)
+            assert listed.no_requirement is not None
+            return _diff_refused("no_requirements", listed.no_requirement.detail)
 
         # A current reading over some of the scope's files only is not
         # compared, ahead of the baseline lookup too: every requirement the
@@ -1313,6 +1435,9 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
                 "outcome": current["outcome"],
             }
 
+        # The baseline this diff reads dates a kept answer: a stats run
+        # that replaces it before this call finishes, or after, voids it.
+        _note_answer()
         baseline = _coverage_baselines.get(
             _baseline_key(effective_protocol, relative_path)
         )
@@ -1331,7 +1456,7 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
             )
 
         current_covered = set(current["_covered_ids"])
-        current_uncovered = set(current["_uncovered_ids_full"])
+        current_uncovered = set(current["uncovered_ids"])
 
         new_gaps = sorted(baseline.covered_ids - current_covered)
         recovered = sorted(current_covered - baseline.covered_ids)
@@ -1365,7 +1490,7 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         # since dropped) compares two different sets of files.
         baseline_reading = baseline.scope_reading
         current_reading = current["scope_reading"]
-        warnings: list[str] = []
+        warnings = listed.warnings(no_obligations=False)
         if baseline_reading != current_reading:
             warnings.append(
                 f"The baseline's scope reading ({_reading_words(baseline_reading)}) "
@@ -1420,10 +1545,12 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
     @safe_tool(ctx=ctx)
     async def ivy_coverage(
         mode: Annotated[
-            Literal["matrix", "stats", "gaps", "diff"],
+            _CoverageMode,
             Field(
                 description="Which analysis to run; the description lists the "
-                "four modes."
+                "four modes. A matrix over any reading but whole_model has a row "
+                "per requirement with an assertion in scope and names the rest "
+                "in unasserted_ids, counted by unasserted_total."
             ),
         ] = "stats",
         relative_path: Annotated[
@@ -1456,40 +1583,58 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         compact: Annotated[
             bool,
             Field(
-                description="When True (default), strip internal fields "
-                "(_uncovered_ids_full, _covered_ids) from stats results to "
-                "reduce context window usage."
+                description="When True (default), strip the internal field "
+                "_covered_ids from stats results; when False, stats lists "
+                "every uncovered id under Uncovered (all N)."
             ),
         ] = True,
         max_items: Annotated[
             int,
             Field(
                 description="Maximum number of list items to return (default "
-                "50); 0 disables every cut. matrix: cuts the matrix rows, and "
+                "50); 0 disables every cut. matrix: cuts the matrix rows and "
+                "unasserted_ids (unasserted_total gives its full count), and "
                 "each row's assertions to 4, exact first, then by file and line "
                 "(assertions_total gives the full count). gaps: cuts "
                 "uncoveredRfcRequirements, unguardedStateVars and "
                 "orphanRequirements. diff: cuts new_gaps and recovered. stats: "
-                "cuts uncovered_ids only when compact is True, and uncovered_ids "
-                "is capped at 50 whatever max_items is."
+                "cuts uncovered_ids only when compact is True (uncovered_ids_total "
+                "gives the full count)."
             ),
         ] = 50,
     ) -> dict:
         """Analyzes RFC requirement coverage across Ivy protocol models.
 
         Modes:
-        - matrix: requirement-to-annotation traceability map -> {total_requirements, covered, uncovered, matrix, scope_reading, analysed}
-        - stats: coverage by priority (MUST/SHOULD/MAY) and layer -> {total, covered, uncovered, coverage_percent, by_level, by_layer, uncovered_ids, scope_reading, analysed}
-        - gaps: unguarded state vars, uncovered requirements, orphan annotations -> {unguardedStateVars, uncoveredRfcRequirements, orphanRequirements, scope_reading, analysed}
-        - diff: delta against last stats baseline -> {delta_percent, delta_direction, new_gaps, recovered, baseline_scope_reading, current_scope_reading, analysed}
+        - matrix: requirement-to-annotation traceability map -> {total_requirements, \
+covered, uncovered, matrix, scope_reading, analysed}
+        - stats: coverage by priority (MUST/SHOULD/MAY) and layer -> {total, covered, \
+uncovered, coverage_percent, by_level, by_layer, uncovered_ids, scope_reading, analysed}
+        - gaps: unguarded state vars, uncovered requirements, orphan annotations -> \
+{unguardedStateVars, uncoveredRfcRequirements, orphanRequirements, scope_reading, \
+analysed}
+        - diff: delta against last stats baseline -> {delta_percent, delta_direction, \
+new_gaps, recovered, baseline_scope_reading, current_scope_reading, analysed}
 
-        analysed.files < analysed.of (a Language Server still analysing) answers INCOMPLETE still_computing over the analysed files only. ivy_index rewrites a protocol's stored index; it never reloads a Language Server's model. Requirements come from the protocol directory's saved manifests (ivy_manifest mode=info).
+        analysed.files < analysed.of (a Language Server still analysing) answers \
+INCOMPLETE still_computing over the analysed files only. ivy_index rewrites a \
+protocol's stored index; it never reloads a Language Server's model. Requirements come \
+from the protocol directory's saved manifests (ivy_manifest mode=info).
 
-        IMPORTANT: point relative_path at a test entry point for NCT-aligned results -- a test is read as its test scope, the scope the methodology is defined over. A placed test with no test scope is refused, ERROR no_test_scope. scope_reading {path, read_as, files} names the reading: read_as test_scope, directory, file, protocol (no path, a protocol's folder), or whole_model (neither); diff warns when its two readings differ.
+        IMPORTANT: point relative_path at a test entry point for NCT-aligned results \
+-- a test is read as its test scope, the scope the methodology is defined over. A \
+placed test with no test scope is refused, ERROR no_test_scope. scope_reading {path, \
+read_as, files} names the reading: read_as test_scope, directory, file, protocol (no \
+path, a protocol's folder), or whole_model (neither); diff warns when its two readings \
+differ.
 
-        Every result also carries preserved_output: the uncut result, before max_items and compact, kept never rotated in the named protocol's preserved-output store ({digest, size, sub_kind, protocol}), or why none was kept.
+        Every result also carries preserved_output: the uncut result, before max_items \
+and compact, kept never rotated in the named protocol's preserved-output store \
+({digest, size, sub_kind, protocol}), or why none was kept.
 
-        In a Language Server, a result also names the files that server counts from text the disk does not hold -- unsaved_documents [{path, version}] and changed_on_disk [{path}], each with a warning -- with counts and outcome unchanged.
+        In a Language Server, a result also names the files that server counts from \
+text the disk does not hold -- unsaved_documents [{path, version}] and changed_on_disk \
+[{path}], each with a warning -- with counts and outcome unchanged.
         """
         logger.debug(
             "[ivy_coverage] workspace=%s, args=%r",
@@ -1508,21 +1653,40 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
                 "protocol": protocol,
             },
         )
-        _valid_modes = {"matrix", "stats", "gaps", "diff"}
-        if mode not in _valid_modes:
+        if mode not in get_args(_CoverageMode):
             return _tc.finish(
-                error_response(
-                    f"Unknown mode '{mode}'. Valid modes: {sorted(_valid_modes)}"
+                invalid_argument(
+                    "ivy_coverage",
+                    f"Unknown mode '{mode}'. "
+                    f"Valid modes: {sorted(get_args(_CoverageMode))}",
                 )
             )
-        # An explicit protocol is joined and walked by find_manifests in every mode.
+        # An explicit protocol is joined and walked by find_manifests in every
+        # mode, and one with no folder would have it search every protocol's.
+        refusal: dict | None = None
         if protocol:
-            refusal = validated_identifier_or_error("protocol", protocol)
-            if refusal is not None:
-                return _tc.finish(refusal)
+            folder, refusal = existing_protocol_dir_or_error(
+                ctx.root, protocol, "ivy_coverage"
+            )
+            if folder is not None:
+                protocol = os.path.basename(folder)
+        if refusal is None and relative_path:
+            path, refusal = placed_scope_or_error(ctx, relative_path, "ivy_coverage")
+            if path is not None and os.path.isdir(path):
+                listed = listed_folder(ctx.root, path)
+                if listed != path:
+                    relative_path = os.path.relpath(listed, os.path.realpath(ctx.root))
+        if refusal is not None:
+            return _tc.finish(refusal)
+
+        # Read on both sides of the graph: a Re-index that starts after it opens
+        # a window of its own, and a run still going before it may end early after.
+        # A Re-index that starts and reads every file in between leaves the note
+        # standing though it is out of date: a note too many is the safer error.
+        ended_before = deep_index_ended_early(ctx)
 
         def _note_deep_index_ended_early(result_dict: Any) -> None:
-            """Mark a reply that read a test scope when the latest deep index ended early.
+            """Mark a reply that read a test scope if the latest deep index ended early.
 
             The test scopes are built again once the deep index has read every
             test entry point and harness; a run that ended first left them as
@@ -1535,94 +1699,135 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
             )
             if not isinstance(reading, dict) or reading.get("read_as") != "test_scope":
                 return
-            ended_early = deep_index_ended_early(ctx)
+            ended_early = ended_before or deep_index_ended_early(ctx)
             if ended_early is not None:
                 result_dict["deep_index_ended_early"] = ended_early
 
         def _preserve_uncut(result_dict: Any) -> None:
-            """Preserve a mode's result before its cuts, as sorted-key JSON.
+            """Preserve a mode's result before its cuts, as indented sorted-key JSON.
 
             Only the protocol the call named gives a home, never one inferred
-            from ``relative_path``. Sorted keys make equal results equal bytes.
+            from ``relative_path``. Sorted keys make equal results equal bytes
+            (:func:`whole_result.document`). With no home, each cut list is
+            remembered uncut instead, and the reply's whole result goes to the
+            Session folder.
             """
             if isinstance(result_dict, dict):
-                content = json.dumps(result_dict, sort_keys=True, default=str)
-                preserved.keep_tool_output(
-                    result_dict, ctx, protocol, content.encode("utf-8")
-                )
+                # Shaped first, so the kept whole states each fact once as the
+                # reply does; a list the size backstop cut is put
+                # back from its remembered copy.
+                facts_once.shape("ivy_coverage", result_dict)
+                content = whole_result.document(whole_result.whole_of(result_dict))
+                preserved.keep_tool_output(result_dict, ctx, protocol, content)
+
+        def _cut(result_dict: dict, key: str, total_key: str, trunc_key: str) -> None:
+            """Cut *key*'s list to ``max_items``; name its total, remember it uncut."""
+            items = result_dict.get(key, [])
+            if max_items > 0 and len(items) > max_items:
+                whole_result.remember_uncut(result_dict, key, items)
+                result_dict[key] = items[:max_items]
+                result_dict[trunc_key] = True
+                # A list the size backstop already cut has its whole length
+                # under this key; the length here is the cut one's.
+                result_dict.setdefault(total_key, len(items))
 
         if mode == "matrix":
             result_dict = await _ivy_traceability_matrix(relative_path, protocol)
+            # Dated by the baseline count too, as every coverage answer is:
+            # the registration below judges the whole tool so.
+            _note_answer()
             inject_counted_text(result_dict, ctx.counted_text_report())
             _note_deep_index_ended_early(result_dict)
             _preserve_uncut(result_dict)
+            # After the keep, which holds the matrix as computed; the split
+            # remembers every row too, for a whole kept in the Session folder.
+            _split_rows_by_scope(result_dict)
             if max_items > 0:
                 matrix = result_dict.get("matrix", [])
-                if len(matrix) > max_items:
-                    result_dict["matrix"] = matrix[:max_items]
-                    result_dict["matrix_truncated"] = True
-                    result_dict["matrix_total"] = len(matrix)
-                for row in result_dict.get("matrix", []):
-                    row["assertions"] = row["assertions"][:_SITES_PER_MATRIX_ROW]
+                _cut(result_dict, "matrix", "matrix_total", "matrix_truncated")
+                # unasserted_total, always present, is the one count.
+                _cut(
+                    result_dict,
+                    "unasserted_ids",
+                    "unasserted_total",
+                    "unasserted_ids_truncated",
+                )
+                # Each row keeps its first sites; a new row dict, so the
+                # remembered matrix keeps every site.
+                shown = [
+                    {**row, "assertions": row["assertions"][:_SITES_PER_MATRIX_ROW]}
+                    for row in result_dict.get("matrix", [])
+                ]
+                if any(
+                    len(row["assertions"]) > _SITES_PER_MATRIX_ROW for row in matrix
+                ):
+                    whole_result.remember_uncut(result_dict, "matrix", matrix)
+                result_dict["matrix"] = shown
             return _tc.finish(result_dict)
         elif mode == "gaps":
             result_dict = await _ivy_coverage_gaps(relative_path, protocol)
+            _note_answer()
             inject_counted_text(result_dict, ctx.counted_text_report())
             _note_deep_index_ended_early(result_dict)
             _preserve_uncut(result_dict)
-            if max_items > 0:
-                for key, trunc_key, total_key in (
-                    (
-                        "uncoveredRfcRequirements",
-                        "uncovered_requirements_truncated",
-                        "uncovered_requirements_total",
-                    ),
-                    (
-                        "unguardedStateVars",
-                        "unguarded_vars_truncated",
-                        "unguarded_vars_total",
-                    ),
-                    (
-                        "orphanRequirements",
-                        "orphan_requirements_truncated",
-                        "orphan_requirements_total",
-                    ),
-                ):
-                    items = result_dict.get(key, [])
-                    if len(items) > max_items:
-                        result_dict[key] = items[:max_items]
-                        result_dict[trunc_key] = True
-                        result_dict[total_key] = len(items)
+            for key, trunc_key, total_key in (
+                (
+                    "uncoveredRfcRequirements",
+                    "uncovered_requirements_truncated",
+                    "uncovered_requirements_total",
+                ),
+                (
+                    "unguardedStateVars",
+                    "unguarded_vars_truncated",
+                    "unguarded_vars_total",
+                ),
+                (
+                    "orphanRequirements",
+                    "orphan_requirements_truncated",
+                    "orphan_requirements_total",
+                ),
+            ):
+                _cut(result_dict, key, total_key, trunc_key)
             return _tc.finish(result_dict)
         elif mode == "diff":
             result_dict = await _ivy_coverage_diff(relative_path, protocol)
             inject_counted_text(result_dict, ctx.counted_text_report())
             _note_deep_index_ended_early(result_dict)
             _preserve_uncut(result_dict)
-            if max_items > 0:
-                for key in ("new_gaps", "recovered"):
-                    items = result_dict.get(key, [])
-                    if len(items) > max_items:
-                        result_dict[key] = items[:max_items]
-                        result_dict[f"{key}_truncated"] = True
-                        result_dict[f"{key}_total"] = len(items)
+            for key in ("new_gaps", "recovered"):
+                _cut(result_dict, key, f"{key}_total", f"{key}_truncated")
             return _tc.finish(result_dict)
         else:  # default: stats
-            result_dict, _advice = await _ivy_requirement_coverage(
+            result_dict, _advice, _listed = await _ivy_requirement_coverage(
                 relative_path, protocol=protocol, store_baseline=True
             )
+            # After its own store: a stats run moves the count itself, and
+            # noted after, it still keeps; one that ran beside it voids it.
+            _note_answer(result_dict.pop("_read_with", None))
             inject_counted_text(result_dict, ctx.counted_text_report())
             _note_deep_index_ended_early(result_dict)
             _preserve_uncut(result_dict)
             if compact:
-                result_dict.pop("_uncovered_ids_full", None)
+                # max_items=0 shows every uncovered id, and any other cut names
+                # its total; compact=False shows the list whole.
                 result_dict.pop("_covered_ids", None)
-                if max_items > 0:
-                    uncovered = result_dict.get("uncovered_ids", [])
-                    if len(uncovered) > max_items:
-                        result_dict["uncovered_ids"] = uncovered[:max_items]
-                        result_dict["uncovered_ids_truncated"] = True
+                _cut(
+                    result_dict,
+                    "uncovered_ids",
+                    "uncovered_ids_total",
+                    "uncovered_ids_truncated",
+                )
             return _tc.finish(result_dict)
+
+    # A kept coverage answer is dated by the workspace, as every covered
+    # tool's is, and by what its body noted: a diff answered against a baseline a
+    # later stats replaced is never handed back, nor are figures read before a
+    # read-back or an answer to one was stored.
+    recovery.register(
+        getattr(ivy_coverage, "__wrapped__", ivy_coverage),
+        is_fresh=lambda noted: noted == (_baseline_count(), _readback_versions()),
+        workspace=True,
+    )
 
     # ------------------------------------------------------------------
     # Delegate extraction / manifest tools to traceability_extraction.py

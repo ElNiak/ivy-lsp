@@ -1,7 +1,10 @@
 """Tests for parallel deep indexing worker functions."""
 
 import sys
+import threading
+from pathlib import Path
 
+import ivy  # noqa: F401
 import pytest
 
 from ivy_lsp.core.indexer.parallel_indexer import (
@@ -9,6 +12,7 @@ from ivy_lsp.core.indexer.parallel_indexer import (
     _worker_init,
     worker_parse_file,
 )
+from tests.helpers.process_pools import pool_with_a_slow_worker
 
 # Minimal .ivy source that parses via the full AST path (not fallback_scan),
 # carries an `export action` so worker-side export extraction has something
@@ -46,6 +50,14 @@ class TestWorkerParseFile:
         assert result.filepath == str(f)
         assert len(result.symbols) >= 1
 
+    def test_a_file_that_is_not_utf_8_fails_by_itself(self, tmp_path):
+        f = tmp_path / "a.ivy"
+        f.write_bytes("#lang ivy1.7\n# caf\xe9\ntype t\n".encode("latin-1"))
+        result = worker_parse_file(str(f))
+        assert (result.success, result.symbols) == (False, [])
+        [error] = result.errors
+        assert "0xe9" in error
+
     def test_requirement_extraction_failure_does_not_lose_exports(
         self, tmp_path, monkeypatch
     ):
@@ -60,7 +72,6 @@ class TestWorkerParseFile:
         requirements-side exception also nulled exports that never even
         ran (and would likely have succeeded independently).
         """
-        pytest.importorskip("ivy")
         f = tmp_path / "a.ivy"
         f.write_text(_VALID_IVY_SOURCE)
 
@@ -86,7 +97,6 @@ class TestWorkerParseFile:
         self, tmp_path, monkeypatch
     ):
         """Mirror case: an exports-extraction crash must not lose requirements."""
-        pytest.importorskip("ivy")
         f = tmp_path / "a.ivy"
         f.write_text(_VALID_IVY_SOURCE)
 
@@ -135,6 +145,60 @@ class TestParallelDeepIndexer:
         indexer = ParallelDeepIndexer(num_workers=2)
         results = indexer.parse_files([str(f)])
         assert len(results) == 1
+
+
+class TestASlowWorker:
+    """A file whose worker takes longer than ``SLOW_RESULT_SECONDS``."""
+
+    @pytest.fixture
+    def slow(self, tmp_path, monkeypatch):
+        """Return the pool, four files, and a function that acts on each WARNING."""
+        from ivy_lsp.core.indexer import parallel_indexer
+
+        pool = pool_with_a_slow_worker()
+        monkeypatch.setattr(parallel_indexer, "ProcessPoolExecutor", pool)
+        monkeypatch.setattr(
+            parallel_indexer.ParallelDeepIndexer, "SLOW_RESULT_SECONDS", 0.05
+        )
+        files = [str(tmp_path / f"f{i}.ivy") for i in range(4)]
+        for i, path in enumerate(files):
+            Path(path).write_text(f"#lang ivy1.7\ntype t{i}\n")
+
+        def at_each_warning(act):
+            warn = parallel_indexer.logger.warning
+
+            def _warn_then_act(*args, **kwargs):
+                warn(*args, **kwargs)
+                act()
+
+            monkeypatch.setattr(parallel_indexer.logger, "warning", _warn_then_act)
+
+        return pool, files, at_each_warning
+
+    def test_its_late_result_is_used_and_a_warning_names_the_file(self, slow, caplog):
+        from ivy_lsp.core.indexer.parallel_indexer import ParallelDeepIndexer
+
+        pool, files, at_each_warning = slow
+        # Released some waits later: one WARNING, not one for each wait.
+        at_each_warning(lambda: threading.Timer(0.3, pool.released.set).start())
+
+        results = ParallelDeepIndexer(num_workers=2).parse_files(files)
+
+        assert [path for path in files if results[path].success] == files
+        named = [r for r in caplog.records if files[0] in r.getMessage()]
+        assert [r.levelname for r in named] == ["WARNING"]
+
+    def test_a_stop_ends_the_wait_and_drops_the_other_files(self, slow):
+        from ivy_lsp.core.indexer.parallel_indexer import ParallelDeepIndexer
+
+        pool, files, at_each_warning = slow
+        stop = threading.Event()
+        at_each_warning(stop.set)
+
+        results = ParallelDeepIndexer(num_workers=2, stop_event=stop).parse_files(files)
+
+        assert results == {}
+        assert pool.read == files[:1]
 
 
 class TestWorkerInit:

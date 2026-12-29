@@ -1,8 +1,6 @@
 """Regression test for the silent-empty MCP payload bug.
 
-Observed in session 5611907a-131f-422f-a908-e07a141fc452 (2026-05-04),
-debug-log lines 3879, 3889, 4130, 4230. Diagnostic memo at
-.claude/plans/brainstorm-analyse-deeply-effervescent-lightning.md §4.
+Observed in a session of 2026-05-04.
 
 Every read-only MCP tool must return either a non-empty dict on success or an
 explicit error envelope (success=False, message=...) on failure. None and {}
@@ -101,7 +99,7 @@ async def test_the_reply_survives_the_production_format_path(
 ) -> None:
     """Production-path counterpart to the test above.
 
-    The session-5611907a debug log showed empty {} payloads to PostToolUse
+    A session's debug log showed empty {} payloads to PostToolUse
     hooks. In the production code path (IVY_LSP_RAW_JSON unset), ``safe_tool``
     calls ``_format_result``, which converts the handler's dict into markdown
     opening with its reply header. On stdio the reply carries that text alone,

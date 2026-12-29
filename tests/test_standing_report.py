@@ -16,7 +16,9 @@ import pytest
 from ivy_lsp.mcp.tools import record_reader as rr
 from ivy_lsp.mcp.tools import standing_report
 from tests import record_fixtures as fx
-from tests.test_tool_workflow_state import MockToolContext, _register_and_capture
+from tests.helpers.access_denied import CLOSED_STORES
+from tests.helpers.broken_folder import BROKEN_FOLDERS, broken_folder
+from tests.helpers.workflow_state_tool import MockToolContext
 
 _FOOTER = (
     "Cannot see: questions asked without a framing · determinations refused for "
@@ -26,10 +28,9 @@ _FOOTER = (
 
 
 @pytest.fixture
-def tool(tmp_path):
-    for home in ("bgp", "quic"):
-        (tmp_path / "protocol-testing" / home).mkdir(parents=True)
-    return _register_and_capture(MockToolContext(root=str(tmp_path))), tmp_path
+def tool(record_tool):
+    """The workflow-state handler and its workspace root, under a short name."""
+    return record_tool
 
 
 async def _standing(fn, protocol="bgp", **kw):
@@ -93,6 +94,76 @@ async def test_an_unreadable_record_is_counted_and_warned(tool):
     result = await _standing(fn)
     assert result["counts"]["unreadable"] == 1
     assert any("t-000000000002" in w for w in result["warnings"])
+
+
+@BROKEN_FOLDERS
+async def test_a_report_names_what_stands_in_the_state_folders_place(
+    tool, shape, fault, remedy
+):
+    fn, root = tool
+    broken_folder(fx.state(root), shape)
+    result = await fn(action="standing", protocol="bgp")
+    assert result["success"] is False, result
+    assert result["message"] == (
+        f"{fx.state(root)} {fault}, so nothing in the home of protocol 'bgp' can be "
+        f"read. {remedy}."
+    )
+
+
+async def test_a_broken_state_folder_is_named_before_an_unknown_effort(tool):
+    fn, root = tool
+    broken_folder(fx.state(root), "a file")
+    result = await fn(action="standing", protocol="bgp", effort_id="e-0000000000ff")
+    assert result["success"] is False, result
+    assert result["message"].startswith(f"{fx.state(root)} is not a folder, ")
+
+
+async def test_an_unreadable_record_folder_is_not_counted_as_one_record(tool):
+    fn, root = tool
+    fx.ticket(root, "t-000000000001")
+    (fx.state(root) / "tickets" / "t-000000000002.yaml").write_text("[bad\n")
+    for folder in ("efforts", "determinations"):
+        (fx.state(root) / folder).symlink_to(root / "gone")
+    counts = (await _standing(fn))["counts"]
+    assert (counts["unreadable"], counts["unreadable_folders"]) == (1, 2)
+
+
+@pytest.mark.parametrize("action", ["standing", "dossier"])
+@pytest.mark.parametrize("unreadable", ["folder", "effort"])
+async def test_a_report_on_an_effort_it_cannot_read_says_so(tool, action, unreadable):
+    fn, root = tool
+    eid = "e-000000000001"
+    efforts = fx.state(root) / "efforts"
+    if unreadable == "folder":
+        efforts.parent.mkdir()
+        efforts.symlink_to(root / "gone")
+        reason = (
+            f"every effort: unreadable: {efforts} is a link that leads nowhere. "
+            "Repair or remove the link."
+        )
+    else:
+        fx.effort(root, "e-000000000002")
+        (efforts / f"{eid}.yaml").write_text("- not a mapping\n")
+        reason = f"effort {eid}: unreadable: not a mapping"
+    result = await fn(action=action, protocol="bgp", effort_id=eid)
+    assert result["success"] is False
+    assert result["message"].startswith(
+        f"effort '{eid}' of home 'bgp' cannot be read; {reason}"
+    )
+
+
+@pytest.mark.parametrize("action", ["standing", "dossier"])
+async def test_a_report_on_an_effort_the_home_does_not_hold_says_so(tool, action):
+    fn, root = tool
+    fx.effort(root, "e-000000000001")
+    (fx.state(root) / "efforts" / "e-000000000002.yaml").write_text("[bad\n")
+    (fx.state(root) / "tickets").symlink_to(root / "gone")
+    result = await fn(action=action, protocol="bgp", effort_id="e-0000000000ff")
+    assert result["message"] == (
+        "no effort 'e-0000000000ff' in home 'bgp'. 'effort_id' takes the id of an "
+        "effort that home holds."
+    )
+    assert result["outcome"]["reason"] == "invalid_argument"
 
 
 # ---------------------------------------------------------------------------
@@ -409,3 +480,26 @@ async def test_the_footer_states_the_stores_size(tool):
     store.mkdir(parents=True)
     (store / ("a" * 64)).write_bytes(b"x" * 1234)
     assert _lines(await _standing(fn))[-1] == "Store: 1,234 bytes in this home"
+
+
+@CLOSED_STORES
+async def test_a_report_says_that_the_store_was_not_counted(
+    tool, monkeypatch, deny, closed
+):
+    fn, root = tool
+    folder = fx.state(root) / "preserved" / "ai_output"
+    folder.mkdir(parents=True)
+    (folder / ("a" * 64)).write_bytes(b"x" * 10)
+    counted = await _standing(fn)
+    deny(monkeypatch, fx.state(root) / closed)
+
+    result = await _standing(fn)
+
+    assert "Store: 10 bytes in this home" in _lines(counted)
+    assert "warnings" not in counted
+    why = (
+        f"not counted, {fx.state(root) / closed} cannot be read or entered. "
+        "Change its permissions."
+    )
+    assert _line_with(result, "Store: ") == f"Store: {why}"
+    assert result["warnings"] == [f"store {why}"]

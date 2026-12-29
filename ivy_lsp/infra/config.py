@@ -14,10 +14,11 @@ order of precedence:
    row) and ``ivy_install`` (``refuse_on_mismatch``, ``canonical_root``);
 3. the built-in default.
 
-The root is ``IVY_WORKSPACE_ROOT``, else the current directory. The file is read once, at the first :func:`get_config`, and again only
-when ``IVY_SESSION_ID`` changes. A bad file never stops the server: each problem
-logs one WARNING naming the file and the key, and the loader continues with the
-defaults plus the environment.
+The root is ``IVY_WORKSPACE_ROOT``, else the current directory. The file is read
+once, at the first :func:`get_config`, and again only when ``IVY_SESSION_ID``
+changes. A bad file never stops the server: each problem logs one WARNING naming
+the file and the key, and the loader continues with the defaults plus the
+environment.
 
 *Bootstrap keys* locate the file or are read before it (the workspace roots and
 the log setup), so they are environment-only; a file that sets one is warned
@@ -42,6 +43,10 @@ from typing import Any, List
 
 import yaml
 
+from ivy_lsp.infra.utils.serialization import (
+    UNREADABLE_YAML_ERRORS,
+    unreadable_yaml_reason,
+)
 from ivy_lsp.mcp.tool_budgets import (
     DEFAULT_TIMEOUT,
     DELEGATION_MARGIN_SECS,
@@ -56,17 +61,18 @@ _TOOL_TIMEOUT_ENV_PREFIX = "IVY_LSP_TOOL_TIMEOUT_"
 _TOOL_TIMEOUT_SCALE_ENV = "IVY_LSP_TOOL_TIMEOUT_SCALE"
 _DEFAULT_ROW = "default"
 
-# The one built-in row whose default is derived, in ServerConfig.__post_init__,
-# when no file row sets it: ivy_assumptions waits for one compile, which runs
-# up to compile_timeout, so its budget is that plus this headroom.
-_ASSUMPTIONS_ROW = "ivy_assumptions"
-_ASSUMPTIONS_HEADROOM_S = 60.0
+# The built-in rows whose default is derived, in ServerConfig.__post_init__,
+# when no file row sets them: each tool waits for one compile, which runs up to
+# compile_timeout, so its budget is that plus this headroom.
+_COMPILE_ROWS = ("ivy_assumptions", "ivy_compile")
+_COMPILE_HEADROOM_S = 60.0
 
 
 def _builtin_tool_rows() -> dict[str, float]:
-    """Return the built-in rows and the ``default`` row, the derived row left out."""
+    """Return the built-in rows and the ``default`` row, the derived rows left out."""
     rows = {**TOOL_TIMEOUTS, _DEFAULT_ROW: DEFAULT_TIMEOUT}
-    del rows[_ASSUMPTIONS_ROW]
+    for row in _COMPILE_ROWS:
+        del rows[row]
     return rows
 
 
@@ -144,8 +150,11 @@ _KEYS: tuple[_Key, ...] = (
     _Key("model_build_timeout", "float", "IVY_LSP_MODEL_BUILD_TIMEOUT", 600.0, 30.0),
     _Key("model_retry_cooldown", "float", "IVY_LSP_MODEL_RETRY_COOLDOWN", 30.0, 5.0),
     _Key("req_graph_cooldown", "float", "IVY_LSP_REQ_GRAPH_COOLDOWN", 30.0, 5.0),
-    _Key("prewarm_model", "bool", "IVY_LSP_PREWARM_MODEL", True),
-    _Key("prewarm_graph", "bool", "IVY_LSP_PREWARM_GRAPH", True),
+    _Key("prewarm_model", "bool", "IVY_LSP_PREWARM_MODEL", False),
+    _Key("prewarm_graph", "bool", "IVY_LSP_PREWARM_GRAPH", False),
+    # The workspace index's file cache on disk; see the fields.
+    _Key("persistent_cache", "bool", "IVY_LSP_PERSISTENT_CACHE", False),
+    _Key("cache_dir", "opt_str", "IVY_LSP_CACHE_DIR"),
     # Tool timeout scale (the per-tool rows are the ``tool_timeouts`` map)
     _Key("tool_timeout_scale", "float", _TOOL_TIMEOUT_SCALE_ENV, 1.0, floor=0.1),
     _Key("max_raw_output_length", "int", "IVY_LSP_MAX_RAW_OUTPUT_LENGTH", 2000),
@@ -185,7 +194,9 @@ _KEYS: tuple[_Key, ...] = (
     _Key("cancel_grace", "float", "IVY_LSP_CANCEL_GRACE", 5.0, floor=0.0),
     _Key("iut_cancel_grace", "float", "IVY_LSP_IUT_CANCEL_GRACE", 30.0, floor=0.0),
     _Key("progress_retention", "float", "IVY_LSP_PROGRESS_RETENTION", 900.0, 0.0),
-    _Key("runtime_dir", "str", "IVY_LSP_RUNTIME_DIR", "/tmp"),
+    # Processes meet here, so the default is one fixed folder: the plugin's hooks
+    # look for the port files in /tmp too, unless the same variable moves both.
+    _Key("runtime_dir", "str", "IVY_LSP_RUNTIME_DIR", "/tmp"),  # nosec B108
     # Ivy install
     _Key("ivy_install.refuse_on_mismatch", "bool", "IVY_LSP_REFUSE_ON_MISMATCH", False),
     _Key("ivy_install.canonical_root", "opt_str", "IVY_CANONICAL_ROOT"),
@@ -195,7 +206,7 @@ _KEYS: tuple[_Key, ...] = (
     _Key("trace_all_functions", "bool", "IVY_LSP_TRACE_ALL_FUNCTIONS", False),
     # A profiled run's tool; see ``ivy_lsp.infra.observability.profile``.
     _Key("profile", "opt_str", "IVY_LSP_PROFILE", bootstrap=True),
-    # Parsing tier override (0 = auto, 1/2/3 = force specific tier)
+    # The tier the tiered extractor starts at; see the field.
     _Key("force_tier", "int", "IVY_LSP_FORCE_TIER", 0),
     # Session observability
     _Key(
@@ -221,7 +232,7 @@ _KEYS: tuple[_Key, ...] = (
     _Key("rfc_local_dir", "opt_str", "IVY_LSP_RFC_LOCAL_DIR"),
     _Key("rfc_offline", "bool", "IVY_LSP_RFC_OFFLINE", False),
     # Diagnostics and output formatting
-    _Key("diagnostic_mode", "str", "IVY_LSP_DIAGNOSTIC_MODE", "standard"),
+    _Key("diagnostic_mode", "str", "IVY_LSP_DIAGNOSTIC_MODE", "strict"),
     _Key("debounce_delay", "float", "IVY_LSP_DEBOUNCE_DELAY", 0.3, floor=0.0),
     _Key("raw_json", "bool", "IVY_LSP_RAW_JSON", False),
     _Key("no_context_banner", "bool", "IVY_LSP_NO_CONTEXT_BANNER", False),
@@ -247,7 +258,14 @@ _KIND_LABEL = {
 
 
 #: Keys naming a directory the engine writes runtime files into.
-_ABSOLUTE_DIR_KEYS = frozenset({"runtime_dir"})
+_ABSOLUTE_DIR_KEYS = frozenset({"runtime_dir", "cache_dir"})
+
+#: The values ``force_tier`` takes; any other falls back to the default, 0.
+_FORCE_TIERS = (0, 1, 2, 3)
+
+#: The names ``diagnostic_mode`` takes, in any case; any other falls back to the
+#: default, ``strict``. The modes are in ``ivy_lsp.core.diagnostics.modes``.
+DIAGNOSTIC_MODE_NAMES = ("basic", "standard", "strict")
 
 #: The boolean spelling set (Statusline Repair ticket 16, ruling 4), matched
 #: case-insensitively after stripping blanks; any other text does not parse.
@@ -402,15 +420,27 @@ class ServerConfig:
     model_build_timeout: float = 600.0
     model_retry_cooldown: float = 30.0
     req_graph_cooldown: float = 30.0
-    prewarm_model: bool = True
-    prewarm_graph: bool = True
+    prewarm_model: bool = False
+    prewarm_graph: bool = False
+
+    # The workspace index's file cache, kept on disk between two starts of a
+    # Language Server. ``cache_dir`` names the folder, by its absolute path; None
+    # is ``~/.cache/ivy-lsp``. Only what the workspace scan reads is stored: a
+    # parsed file's rows also hold what its included files declare, so the next
+    # start scans that file again. A stored file is used again only while its
+    # content, the engine's commit and the content of the installed Ivy's lexer are
+    # the ones it was stored under. A server that was not told its engine's commit,
+    # that runs uncommitted engine files or that cannot read the lexer's files keeps
+    # the cache in memory, as every server does while the setting is off.
+    persistent_cache: bool = False
+    cache_dir: str | None = None
 
     # Tool timeouts: the scale, the per-tool rows (built-in table overlaid by the
     # file's ``tool_timeouts`` map, plus a ``default`` row), and the explicit
     # ``IVY_LSP_TOOL_TIMEOUT_<TOOL>`` overrides (lower-cased tool name, or
     # ``default``). Use :meth:`effective_tool_timeout`, not these, to read a budget.
-    # A map without an ``ivy_assumptions`` row derives it as compile_timeout + 60
-    # (resolved in __post_init__).
+    # A map without an ``ivy_assumptions`` or ``ivy_compile`` row derives it as
+    # compile_timeout + 60 (resolved in __post_init__).
     tool_timeout_scale: float = 1.0
     tool_timeouts: dict[str, float] = field(default_factory=_builtin_tool_rows)
     tool_timeout_overrides: dict[str, float] = field(default_factory=dict)
@@ -440,7 +470,8 @@ class ServerConfig:
     cancel_grace: float = 5.0
     iut_cancel_grace: float = 30.0
     progress_retention: float = 900.0
-    runtime_dir: str = "/tmp"
+    # The same default as this field's key above, which gives the reason.
+    runtime_dir: str = "/tmp"  # nosec B108
 
     # Ivy installation checks
     ivy_install: IvyInstallConfig = field(default_factory=IvyInstallConfig)
@@ -455,7 +486,16 @@ class ServerConfig:
     # ticket 13, ruling P2); a server refuses to start on a value it cannot run.
     profile: str | None = None
 
-    # Parsing tier override (0 = auto, 1/2/3 = force specific tier)
+    # The tier a ``TieredExtractor`` starts at when its caller names none: 0 is
+    # the automatic cascade (parser, scanner, text patterns), 2 starts at the
+    # scanner and 3 reads text patterns only. 1 names the parser, where the
+    # cascade starts anyway; any other number warns and counts as 0. It reaches
+    # the files a full index build reads and those a model build with an include
+    # resolver reads itself. It does not reach an extractor built without the
+    # parser (a fast index build, a model build without a resolver, the unsaved
+    # overlay, the include lists), nor code that calls the parser directly (for
+    # example the MCP server's requirement graph, the workspace indexers,
+    # document symbols, diagnostics).
     force_tier: int = 0
 
     # Session observability
@@ -476,7 +516,10 @@ class ServerConfig:
     rfc_offline: bool = False
 
     # Diagnostics and output formatting
-    diagnostic_mode: str = "standard"
+    # Which severities the Language Server shows its client, pushed or pulled:
+    # ``strict`` every one, ``standard`` all but hints, ``basic`` errors only.
+    # It does not filter an ``ivy_diagnostics`` answer.
+    diagnostic_mode: str = "strict"
     debounce_delay: float = 0.3
     raw_json: bool = False
     no_context_banner: bool = False
@@ -490,11 +533,13 @@ class ServerConfig:
             object.__setattr__(self, "compile_bulk_window", 2 * self.compile_workers)
         if self.tool_pool_size is None:
             object.__setattr__(self, "tool_pool_size", self.max_concurrent_tools)
-        if _ASSUMPTIONS_ROW not in self.tool_timeouts:
-            derived = self.compile_timeout + _ASSUMPTIONS_HEADROOM_S
-            object.__setattr__(
-                self, "tool_timeouts", {**self.tool_timeouts, _ASSUMPTIONS_ROW: derived}
-            )
+        derived = {
+            row: self.compile_timeout + _COMPILE_HEADROOM_S
+            for row in _COMPILE_ROWS
+            if row not in self.tool_timeouts
+        }
+        if derived:
+            object.__setattr__(self, "tool_timeouts", {**self.tool_timeouts, **derived})
 
     def effective_tool_timeout(self, tool_name: str) -> float:
         """Return the effective timeout for *tool_name*, in seconds.
@@ -553,9 +598,8 @@ class ServerConfig:
     def _load(cls) -> tuple[ServerConfig, list[tuple[int, str]]]:
         """Build the config and collect, without emitting, its log lines.
 
-        Collecting first matters: a log record can reach
-        ``SessionJsonLogHandler.emit``, which calls :func:`get_config`, so a
-        line logged while :func:`get_config` holds its lock would deadlock.
+        Collecting first lets :func:`get_config` log them once: of two loads made
+        at the same time, only the one whose configuration is kept logs its lines.
 
         Returns:
             ``(config, lines)``, where each line is ``(logging level, message)``.
@@ -592,9 +636,12 @@ class ServerConfig:
             else:
                 continue
             # A runtime file directory that is empty or relative would put the
-            # port file in the process's working directory. Collected, not
-            # logged: this runs under _config_lock.
-            if key.name in _ABSOLUTE_DIR_KEYS and not os.path.isabs(values[key.name]):
+            # port file in the process's working directory. A null names no directory.
+            if (
+                key.name in _ABSOLUTE_DIR_KEYS
+                and values[key.name] is not None
+                and not os.path.isabs(values[key.name])
+            ):
                 lines.append(
                     (
                         logging.WARNING,
@@ -608,12 +655,40 @@ class ServerConfig:
                     values[key.name] = key.default
                 else:
                     del values[key.name]
+            # Another number would match no tier and read every file by text
+            # patterns, without a word.
+            if key.name == "force_tier" and values[key.name] not in _FORCE_TIERS:
+                lines.append(
+                    (
+                        logging.WARNING,
+                        f"ivy-lsp configuration: {key.name} from {source_name} "
+                        f"is {values[key.name]!r}, not 0, 1, 2 or 3; using "
+                        f"{key.default}, the automatic cascade",
+                    )
+                )
+                env_sourced = [n for n in env_sourced if n != key.name]
+                values[key.name] = key.default
+            # A mistyped mode hides nothing.
+            if (
+                key.name == "diagnostic_mode"
+                and values[key.name].lower() not in DIAGNOSTIC_MODE_NAMES
+            ):
+                lines.append(
+                    (
+                        logging.WARNING,
+                        f"ivy-lsp configuration: {key.name} from {source_name} "
+                        f"is {values[key.name]!r}, not basic, standard or strict; "
+                        f"using {key.default}, which shows every diagnostic",
+                    )
+                )
+                env_sourced = [n for n in env_sourced if n != key.name]
+                values[key.name] = key.default
 
         overrides = _tool_timeout_overrides()
         env_sourced += [f"tool_timeouts.{tool}" for tool in overrides]
 
-        # The derived row stays out unless the file sets it, so __post_init__
-        # derives it from the effective compile_timeout.
+        # The derived rows stay out unless the file sets them, so __post_init__
+        # derives them from the effective compile_timeout.
         tool_timeouts = {**_builtin_tool_rows(), **tool_rows}
         install = IvyInstallConfig(
             refuse_on_mismatch=values.pop("ivy_install.refuse_on_mismatch"),
@@ -638,7 +713,7 @@ class ServerConfig:
 
 
 def _emit(lines: list[tuple[int, str]]) -> None:
-    """Log the loader's collected lines (call with no lock held)."""
+    """Log the loader's collected lines (call without the config's lock)."""
     for level, message in lines:
         logger.log(level, "%s", message)
 
@@ -711,17 +786,19 @@ def _read_file(
         lines.append(
             (
                 logging.WARNING,
-                f"{path}: cannot read the file ({exc}); using defaults and environment",
+                f"{path}: cannot read the file ({unreadable_yaml_reason(exc)}); "
+                "using defaults and environment",
             )
         )
         return {}, {}, f"{path} (unreadable)"
     try:
         data = yaml.safe_load(text)
-    except yaml.YAMLError as exc:
+    except UNREADABLE_YAML_ERRORS as exc:
         lines.append(
             (
                 logging.WARNING,
-                f"{path}: not valid YAML ({exc}); using defaults and environment",
+                f"{path}: not valid YAML ({unreadable_yaml_reason(exc)}); "
+                "using defaults and environment",
             )
         )
         return {}, {}, f"{path} (ignored)"
@@ -851,7 +928,11 @@ def _read_ivy_install(
 
 # Module-level singleton, lazily initialised.
 _config: ServerConfig | None = None
-_config_lock = threading.Lock()
+# Held only to compare and to store, never while anything is read, built or logged.
+# Python can collect garbage wherever something is built, and a lost asyncio task then
+# logs. That waits for a log handler, whose lock can be held by a thread that waits for
+# the configuration.
+_config_lock = threading.RLock()
 _config_session_id: str | None = None
 
 
@@ -861,11 +942,13 @@ def get_config() -> ServerConfig:
     On first call, loads the file and the environment via
     :meth:`ServerConfig._load`. If ``IVY_SESSION_ID`` changes (e.g. a new Claude
     session starts), the config is rebuilt so a fresh file and fresh environment
-    variables are picked up. Thread-safe via a double-checked locking pattern.
+    variables are picked up.
 
-    The loader's log lines are emitted after the lock is released: a log record
-    can reach ``SessionJsonLogHandler.emit``, which calls this function, and
-    the lock is not reentrant.
+    The sources are read before the lock is taken. When two threads load at the
+    same time, or a load asks for the configuration again (a log handler can), the
+    first one stored is everybody's, and it alone logs its lines. They are logged
+    after the lock is released, since a log record can reach
+    ``SessionJsonLogHandler.emit``, which calls this function.
 
     Returns:
         The current configuration.
@@ -875,11 +958,11 @@ def get_config() -> ServerConfig:
     # Fast path: config exists and session unchanged
     if _config is not None and current_session == _config_session_id:
         return _config
+    config, lines = ServerConfig._load()
     with _config_lock:
-        # Double-check after acquiring lock
+        # Another load may have been first
         if _config is not None and current_session == _config_session_id:
             return _config
-        config, lines = ServerConfig._load()
         _config = config
         _config_session_id = current_session
     _emit(lines)

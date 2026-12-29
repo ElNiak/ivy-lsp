@@ -4,7 +4,7 @@ Each case goes through the handler ``register`` puts on the server, the seam an
 editor reaches, with a semantic model on the server. The item's detail must
 still be the row's own (``detail_with_keyword``), with nothing of the model
 appended: a lookup by bare name reaches another declaration of the same name,
-and tier 2's action nodes carry Ivy's ``fml:`` names.
+and tier 2's action nodes carried Ivy's ``fml:`` names until engine-landing 411.
 
 A label's item is made from one row, the one ``rank_label_rows`` puts first, so a
 declaration's detail wins over a statement row (``after send``) whichever the walk

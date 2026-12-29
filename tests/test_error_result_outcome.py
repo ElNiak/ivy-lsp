@@ -29,7 +29,7 @@ def test_model_not_ready_is_an_environment_error_not_a_measurement():
     """A tool whose model never finished building has measured nothing.
 
     Typing this as ERROR is what stops a consumer reading the empty numbers in
-    the payload as a result: next_action becomes fix_environment, not a count.
+    the payload as a result: it is a fault of the environment, not a count.
     """
     res = _error_result(
         {"success": False, "message": "model not ready", "tool": "ivy_coverage"},
@@ -39,13 +39,12 @@ def test_model_not_ready_is_an_environment_error_not_a_measurement():
     out = _outcome_of(res)
     assert out["status"] == oc.ERROR
     assert out["reason"] == "model_not_ready"
-    assert oc.next_action(out["status"]) == "fix_environment"
     oc.validate(out)
 
 
 @pytest.mark.parametrize("reason", ["queue_timeout", "timeout", "cancelled", "aborted"])
 def test_decorator_interruptions_are_incomplete(reason):
-    """A tool that never ran has not failed. next_action must never be fix_model.
+    """A tool that never ran has not failed. It must never read as a refuted model.
 
     ``partial`` is asserted against :func:`~ivy_lsp.mcp.outcome.is_partial`
     rather than a literal, because it does not follow from INCOMPLETE: a
@@ -60,7 +59,6 @@ def test_decorator_interruptions_are_incomplete(reason):
     out = _outcome_of(res)
     assert out["status"] == oc.INCOMPLETE
     assert out["partial"] is oc.is_partial(reason)
-    assert oc.next_action(out["status"]) == "retry_with_budget"
     oc.validate(out)
 
 

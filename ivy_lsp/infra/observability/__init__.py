@@ -9,6 +9,7 @@ from ivy_lsp.infra.observability.core import (
     LogEvent,
     StructuredLogAdapter,
     _log_session_event,
+    apply_subsystem_levels,
     call_context,
     describe_logging_config,
     enable_package_instrumentation,
@@ -22,16 +23,16 @@ from ivy_lsp.infra.observability.core import (
 )
 from ivy_lsp.infra.observability.handlers import (
     DebugTracer,
-    DedupFilter,
+    ShownMessages,
     ToolTraceContext,
     get_tracer,
     init_tracer,
+    reset_tracer,
     trace_tool,
 )
 from ivy_lsp.infra.observability.session import (
     SessionEventLogger,
     SessionJsonLogHandler,
-    _read_session_file,
     get_session_id,
     get_session_id_with_source,
     get_session_logger,
@@ -51,6 +52,7 @@ __all__ = [
     "LogEvent",
     "StructuredLogAdapter",
     "_log_session_event",
+    "apply_subsystem_levels",
     "call_context",
     "describe_logging_config",
     "enable_package_instrumentation",
@@ -63,15 +65,15 @@ __all__ = [
     "timed_phase",
     # handlers
     "DebugTracer",
-    "DedupFilter",
+    "ShownMessages",
     "ToolTraceContext",
     "get_tracer",
     "init_tracer",
+    "reset_tracer",
     "trace_tool",
     # session
     "SessionEventLogger",
     "SessionJsonLogHandler",
-    "_read_session_file",
     "workspace_hash",
     "get_session_id",
     "get_session_id_with_source",

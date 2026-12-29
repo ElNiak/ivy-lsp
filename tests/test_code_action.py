@@ -86,6 +86,44 @@ class TestUnresolvedInclude:
         # end_line should not exceed the last line index (1)
         assert edit.range.end.line <= 1
 
+    def test_a_misspelt_include_can_be_removed_too(self):
+        """The error that suggests a name offers that name, then the removal."""
+        from ivy_lsp.lsp.code_action import compute_code_actions
+        from ivy_lsp.lsp.diagnostics.compute import check_structural_issues
+
+        indexer = MagicMock()
+        indexer.resolver.resolve.return_value = None
+        indexer.resolver.workspace_modules.return_value = {"cid_types"}
+        source = "#lang ivy1.7\ninclude cid_typs\ntype cid\n"
+        [diag] = check_structural_issues(source, "/ws/m.ivy", indexer=indexer)
+        assert "Did you mean 'cid_types'?" in diag.message
+
+        replace, remove = compute_code_actions("file:///ws/m.ivy", source, [diag])
+
+        assert replace.title == "Replace with 'cid_types'"
+        assert replace.kind == CodeActionKind.QuickFix
+        assert replace.diagnostics == [diag]
+        [edit] = replace.edit.changes["file:///ws/m.ivy"]
+        assert edit.new_text == "cid_types"
+        assert edit.range == Range(start=Position(1, 8), end=Position(1, 16))
+        assert remove.title == "Remove unresolved include"
+        [edit] = remove.edit.changes["file:///ws/m.ivy"]
+        assert edit.new_text == ""
+        assert edit.range == Range(start=Position(1, 0), end=Position(2, 0))
+
+    def test_a_suggestion_without_its_data_is_only_removed(self):
+        """A client may leave the data out, and the message is not read for it."""
+        from ivy_lsp.lsp.code_action import compute_code_actions
+
+        diag = Diagnostic(
+            range=Range(start=Position(1, 8), end=Position(1, 16)),
+            message="Cannot resolve include 'cid_typs'. Did you mean 'cid_types'?",
+            code="ivy.include.nearMiss",
+        )
+        source = "#lang ivy1.7\ninclude cid_typs\n"
+        [fix] = compute_code_actions("file:///ws/m.ivy", source, [diag])
+        assert fix.title == "Remove unresolved include"
+
 
 class TestNoMatchingDiagnostic:
     def test_no_actionable_diagnostics(self):
@@ -426,7 +464,7 @@ class TestNoMonitorQuickFixPlacement:
     def test_without_the_ivy_lexer_the_fix_keeps_the_line_after_the_hint(
         self, monkeypatch, caplog
     ):
-        """One warning for the request, and the fix beside the hints is still offered."""
+        """One warning for the request; the fix beside the hints is still offered."""
         import logging
         import sys
 

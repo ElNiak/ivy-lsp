@@ -9,44 +9,20 @@ no resolver, instead of ``success: True`` over a check that never ran.
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
-from typing import Any
 
 import pytest
 
 from ivy_lsp.mcp import outcome as oc
-from tests.helpers.mcp_helpers import extract_text
+from tests.helpers.diagnostics_tool import (
+    SpyResolver,
+    diagnostics_reply,
+    standalone_context,
+)
 
 pytestmark = pytest.mark.unit
 
 _SOURCE = "#lang ivy1.7\ninclude alpha_mod\ninclude beta_mod\ntype t\n"
-
-
-class _SpyResolver:
-    """A resolver that records every ``resolve`` call and answers nothing."""
-
-    def __init__(self) -> None:
-        self.calls: list[tuple[str, str]] = []
-
-    def resolve(self, name: str, from_file: str) -> str | None:
-        self.calls.append((name, from_file))
-        return None
-
-
-def _state_context(root: Path, resolver: Any = None):
-    """A standalone-server ToolContext, with or without a resolver."""
-    from ivy_lsp.mcp.server import McpServerState
-
-    state = McpServerState(root=str(root), resolver=resolver)
-    return state, state.build_tool_context()
-
-
-async def _diagnostics(ctx, **args: Any) -> dict[str, Any]:
-    from ivy_lsp.mcp.server import create_mcp_app
-
-    result = await create_mcp_app(ctx).call_tool("ivy_diagnostics", args)
-    return json.loads(extract_text(result))
 
 
 class TestStandaloneFactory:
@@ -54,7 +30,7 @@ class TestStandaloneFactory:
         from ivy_lsp.core.indexer.include_resolver import IncludeResolver
 
         resolver = IncludeResolver(str(tmp_path))
-        state, _ctx = _state_context(tmp_path, resolver)
+        state, _ctx = standalone_context(tmp_path, resolver)
 
         cb = state.make_resolve_callback()
 
@@ -62,7 +38,7 @@ class TestStandaloneFactory:
         assert cb.__self__ is resolver
 
     def test_no_resolver_means_no_callback(self, tmp_path: Path):
-        state, ctx = _state_context(tmp_path)
+        state, ctx = standalone_context(tmp_path)
 
         assert state.make_resolve_callback() is None
         assert ctx.make_resolve_callback() is None
@@ -75,9 +51,9 @@ class TestNoResolverEnvelope:
         self, tmp_path: Path, args: dict[str, str]
     ):
         (tmp_path / "m.ivy").write_text(_SOURCE + "}\n")
-        _state, ctx = _state_context(tmp_path)
+        _state, ctx = standalone_context(tmp_path)
 
-        parsed = await _diagnostics(ctx, relative_path="m.ivy", **args)
+        parsed = await diagnostics_reply(ctx, relative_path="m.ivy", **args)
 
         assert parsed["success"] is False
         assert parsed["includes_unchecked"] == 2
@@ -97,9 +73,9 @@ class TestNoResolverEnvelope:
         self, tmp_path: Path, args: dict[str, str]
     ):
         (tmp_path / "m.ivy").write_text(_SOURCE)
-        _state, ctx = _state_context(tmp_path)
+        _state, ctx = standalone_context(tmp_path)
 
-        parsed = await _diagnostics(ctx, relative_path="m.ivy", **args)
+        parsed = await diagnostics_reply(ctx, relative_path="m.ivy", **args)
 
         assert parsed["success"] is False
         assert parsed["includes_unchecked"] == 2
@@ -110,9 +86,9 @@ class TestNoResolverEnvelope:
     @pytest.mark.asyncio
     async def test_a_file_with_no_includes_counts_zero(self, tmp_path: Path):
         (tmp_path / "m.ivy").write_text("#lang ivy1.7\ntype t\n")
-        _state, ctx = _state_context(tmp_path)
+        _state, ctx = standalone_context(tmp_path)
 
-        parsed = await _diagnostics(ctx, relative_path="m.ivy", mode="structural")
+        parsed = await diagnostics_reply(ctx, relative_path="m.ivy", mode="structural")
 
         assert parsed["outcome"]["reason"] == "resolver_unavailable"
         assert parsed["includes_unchecked"] == 0
@@ -122,9 +98,9 @@ class TestNoResolverEnvelope:
         self, tmp_path: Path
     ):
         (tmp_path / "m.ivy").write_text(_SOURCE)
-        _state, ctx = _state_context(tmp_path)
+        _state, ctx = standalone_context(tmp_path)
 
-        parsed = await _diagnostics(
+        parsed = await diagnostics_reply(
             ctx, relative_path="m.ivy", mode="full", layers=["lexer"]
         )
 
@@ -136,10 +112,10 @@ class TestNoResolverEnvelope:
         self, tmp_path: Path
     ):
         (tmp_path / "m.ivy").write_text(_SOURCE)
-        spy = _SpyResolver()
-        _state, ctx = _state_context(tmp_path, spy)
+        spy = SpyResolver()
+        _state, ctx = standalone_context(tmp_path, spy)
 
-        await _diagnostics(ctx, relative_path="m.ivy", mode="structural")
+        await diagnostics_reply(ctx, relative_path="m.ivy", mode="structural")
 
         assert [name for name, _ in spy.calls] == ["alpha_mod", "beta_mod"]
 
@@ -149,10 +125,10 @@ class TestNoResolverEnvelope:
         self, tmp_path: Path, args: dict[str, str]
     ):
         (tmp_path / "m.ivy").write_text(_SOURCE)
-        spy = _SpyResolver()
-        _state, ctx = _state_context(tmp_path, spy)
+        spy = SpyResolver()
+        _state, ctx = standalone_context(tmp_path, spy)
 
-        parsed = await _diagnostics(ctx, relative_path="m.ivy", **args)
+        parsed = await diagnostics_reply(ctx, relative_path="m.ivy", **args)
 
         # Full mode also builds the semantic model, which resolves includes
         # through the same resolver; the lint's own questions must be among them.

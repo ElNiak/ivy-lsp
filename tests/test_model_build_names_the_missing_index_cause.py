@@ -28,9 +28,10 @@ import pytest
 from ivy_lsp import __version__
 from ivy_lsp.core.semantic.model import SemanticModel
 from ivy_lsp.core.semantic.nodes import RfcRequirement
-from ivy_lsp.core.workspace.context import WorkspaceContext
+from ivy_lsp.core.workspace.context import StalenessInfo, WorkspaceContext
 from ivy_lsp.lsp.index_builder import INDEX_FORMAT_VERSION
 from ivy_lsp.mcp import model_builder
+from tests.helpers.log_records import without_session_notice
 
 pytestmark = pytest.mark.unit
 
@@ -41,6 +42,10 @@ _OTHER_FORMAT_REASON = (
 _CORRUPT_REASON = "manifest.json is corrupt or unreadable"
 _MEMORY_ONLY = "Rebuilt in memory only"
 _EVERY_START = "again at every start"
+_ADVICE = (
+    'rebuild it with ivy_index(protocol="quic"), or `ivy_lsp index <protocol dir>` '
+    "in a shell"
+)
 
 
 @pytest.fixture
@@ -155,7 +160,6 @@ def _build(root, rebuilds, ctx, caplog, **kwargs):
         model = model_builder.build_mcp_model(
             workspace_context=ctx,
             root=str(root),
-            include_paths=[],
             exclude_dirs=frozenset(),
             resolver=None,
             find_ivy_files_fn=lambda _r: ["protocol-testing/quic/quic.ivy"],
@@ -173,12 +177,12 @@ def _build(root, rebuilds, ctx, caplog, **kwargs):
     return model, written, loaded[0], [m for m in lines if _MEMORY_ONLY in m]
 
 
-def _loaded_index(proto_dir, semantic_model, staleness: str):
+def _loaded_index(proto_dir, semantic_model, staleness: str, reason=None):
     return SimpleNamespace(
         manifest={"builder_version": __version__},
         semantic_model=semantic_model,
         index_dir=str(proto_dir / ".ivy-index"),
-        staleness=SimpleNamespace(status=staleness),
+        staleness=StalenessInfo(staleness, 0, 0, reason=reason),
     )
 
 
@@ -218,8 +222,46 @@ def test_a_refused_stored_index_is_named_with_its_reason(ws, rebuilds, caplog):
     ), rebuilt
     assert written == []
     assert len(memory_only) == 1, memory_only
-    assert _EVERY_START in memory_only[0] and "quic" in memory_only[0]
-    assert "ivy_index" in memory_only[0]
+    assert _EVERY_START in memory_only[0]
+    assert memory_only[0].endswith(f": quic ({_ADVICE}).")
+    records = without_session_notice(caplog.records)
+    [warning] = [r.getMessage() for r in records if r.levelname == "WARNING"]
+    assert warning.endswith(f"was not loaded: {_OTHER_FORMAT_REASON}; {_ADVICE}")
+
+
+def test_no_call_is_named_for_a_protocol_that_no_build_reads(ws, rebuilds, caplog):
+    proto_dir = _protocol(ws, "quic")
+    (proto_dir / "test").mkdir()
+    (proto_dir / "quic.ivy").rename(proto_dir / "test" / "quic.ivy")
+    _manifest(proto_dir, json.dumps({"version": _OTHER_FORMAT, "files": {}}))
+    ctx = WorkspaceContext.load(str(ws))
+
+    _, _, _, memory_only = _build(ws, rebuilds, ctx, caplog)
+
+    assert len(memory_only) == 1 and memory_only[0].endswith(": quic.")
+    assert _OTHER_FORMAT_REASON in caplog.text
+    assert "rebuild it with" not in caplog.text
+
+
+def test_a_closed_protocol_is_named_as_absent_from_the_model(ws, caplog):
+    _protocol(ws, "quic")
+    closed = _protocol(ws, "closed")
+    closed.chmod(0)
+    try:
+        model_builder.build_mcp_model(
+            workspace_context=None,
+            root=str(ws),
+            exclude_dirs=frozenset(),
+            resolver=None,
+            find_ivy_files_fn=lambda _r: ["protocol-testing/quic/quic.ivy"],
+        )
+    finally:
+        closed.chmod(0o755)
+
+    assert (
+        f"Protocol closed is absent from the semantic model: {closed} cannot be "
+        "read or entered. Change its permissions."
+    ) in caplog.text
 
 
 def test_a_refusal_is_read_beside_another_protocols_loaded_index(
@@ -296,19 +338,23 @@ def test_a_manifest_the_load_never_read_predicts_nothing(tmp_path, rebuilds, cap
     assert "quic" in memory_only[0] and _EVERY_START not in memory_only[0]
 
 
+@pytest.mark.parametrize("reason", [None, "it was built with other folders"])
 def test_a_stale_loaded_index_keeps_its_label_and_the_every_start_line(
-    tmp_path, rebuilds, caplog
+    tmp_path, rebuilds, caplog, reason
 ):
     proto_dir = _protocol(tmp_path, "quic")
     ctx = SimpleNamespace(
         has_index=lambda: True,
-        protocol_indexes={"quic": _loaded_index(proto_dir, None, "stale_major")},
+        protocol_indexes={
+            "quic": _loaded_index(proto_dir, None, "stale_major", reason)
+        },
         index_refusals={},
     )
 
     _, written, rebuilt, memory_only = _build(tmp_path, rebuilds, ctx, caplog)
 
-    assert rebuilt.endswith("(rebuilt quic(stale_major))"), rebuilt
+    label = "stale_major" if reason is None else f"stale_major: {reason}"
+    assert rebuilt.endswith(f"(rebuilt quic({label}))"), rebuilt
     assert written == []
     assert len(memory_only) == 1 and _EVERY_START in memory_only[0]
     assert "ivy_index" in memory_only[0]

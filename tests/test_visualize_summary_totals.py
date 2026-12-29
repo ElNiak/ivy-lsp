@@ -18,13 +18,18 @@ The fixture workspace, under ``tmp_path``::
                                                that constrains no action
     protocol-testing/q/q_stack/c.ivy         act_c  reads v3; tags q:2
 
-The graph has loaded ``p:1 p:2 p:3 q:1 q:2`` (not ``p:4``), so the graph's
-denominator (5) differs from protocol p's manifest on disk (4).
+The graph has loaded ``p:1 p:2 p:3 q:1 q:2`` (not ``p:4``), so its ids (5) are
+neither protocol p's list on disk (4) nor both lists (6).
 """
 
 from __future__ import annotations
 
+import json
 import logging
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
 
 from ivy_lsp.core.analysis.requirement_graph import (
     ActionNode,
@@ -35,8 +40,12 @@ from ivy_lsp.core.analysis.requirement_graph import (
 )
 from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel
 from ivy_lsp.core.semantic.nodes import RfcRequirement
+from ivy_lsp.core.workspace.detection import detect_ivy_workspace
+from ivy_lsp.lsp.server import IvyLanguageServer
 from ivy_lsp.lsp.visualization import handle_model_summary_table
-from tests.test_visualization import _FakeServer
+from ivy_lsp.mcp.startup import start_mcp
+from tests.helpers.graph_views import GraphServer
+from tests.helpers.mcp_helpers import extract_text
 
 _P_IDS = ("p:1", "p:2", "p:3", "p:4")
 _Q_IDS = ("q:1", "q:2")
@@ -79,7 +88,7 @@ def _req(
             formula_text if formula_text is not None else f"{action}_holds({line})"
         ),
         line=line,
-        col=0,
+        start_col=0,
         file=file,
         monitor_action=action,
         mixin_kind="before",
@@ -111,9 +120,7 @@ def _build_workspace(root) -> ScopedRequirementModel:
 
     graph = ScopedRequirementModel()
     graph.add_file_requirements(paths["a"], [r_a1, r_a2])
-    graph.add_file_requirements(
-        paths["b"], [r_b1, r_orphan], writes=[("v2", paths["b"], 22)]
-    )
+    graph.add_file_requirements(paths["b"], [r_b1, r_orphan])
     graph.add_file_requirements(paths["c"], [r_c1])
     for action, key, line in (
         ("act_a", "a", 9),
@@ -145,6 +152,7 @@ def _build_workspace(root) -> ScopedRequirementModel:
     graph.add_edge(r_a1.id, EdgeType.READS, "/v1")
     graph.add_edge(r_b1.id, EdgeType.READS, "/v1")
     graph.add_edge(r_c1.id, EdgeType.READS, "/v3")
+    graph.add_edge("/act_b", EdgeType.WRITES, "/v2")
     for req_id in _LOADED_IDS:
         graph.add_rfc_requirement(
             RfcRequirement(
@@ -159,7 +167,7 @@ def _build_workspace(root) -> ScopedRequirementModel:
 
 
 def _server(tmp_path, *, root=True):
-    server = _FakeServer(_build_workspace(tmp_path))
+    server = GraphServer(_build_workspace(tmp_path))
     if root:
         server.workspace_root = str(tmp_path)
     return server
@@ -253,27 +261,41 @@ class TestScopedRfcPair:
         assert result["totals"]["rfcTagsTotal"] == 4
 
     def test_root_from_the_indexer(self, tmp_path):
-        """With no server.workspace_root, the indexer's _workspace_root is used."""
-        server = _server(tmp_path, root=False)
-        server.indexer._workspace_root = str(tmp_path)
-        result = handle_model_summary_table(
-            server, {"protocolFilter": "protocol-testing/p/"}
+        """The language server's workspace root is its indexer's."""
+        indexer = SimpleNamespace(
+            requirement_graph=_build_workspace(tmp_path),
+            workspace_root=str(tmp_path),
+            resolver=SimpleNamespace(exclude_paths=()),
         )
+        with patch.object(IvyLanguageServer, "indexer", indexer):
+            result = handle_model_summary_table(
+                IvyLanguageServer(), {"protocolFilter": "protocol-testing/p/"}
+            )
         assert result["totals"]["rfcTagsTotal"] == 4
 
     def test_requirement_on_no_scoped_action_does_not_credit(self, tmp_path):
-        """No protocol: the orphan's p:3 is not credited; 4 of the 5 loaded ids."""
+        """No protocol: the orphan's p:3 is not credited; 4 of the 6 listed ids."""
         server = _server(tmp_path)
         result = handle_model_summary_table(server, {})
         assert result["totals"]["actions"] == 3
         assert result["totals"]["rfcTagsCovered"] == 4
-        assert result["totals"]["rfcTagsTotal"] == 5
+        assert result["totals"]["rfcTagsTotal"] == 6
 
-    def test_no_protocol_takes_the_loaded_denominator(self, tmp_path):
-        """No protocol: rfcTagsTotal is the graph's 5 loaded ids, not the 6 on disk."""
+    def test_no_protocol_counts_the_lists_on_disk(self, tmp_path):
+        """Not the graph's 5 loaded ids: both counts and the rows follow the disk."""
         server = _server(tmp_path)
-        result = handle_model_summary_table(server, {})
-        assert result["totals"]["rfcTagsTotal"] == len(_LOADED_IDS)
+        (tmp_path / "protocol-testing/q/q_requirements.yaml").unlink()
+        without_q = handle_model_summary_table(server, {})
+        _write_manifest(tmp_path, "p", ("p:1", "p:5"))
+        rewritten = handle_model_summary_table(server, {})
+
+        for result, total, credited in (
+            (without_q, 4, {"p:1", "p:2"}),
+            (rewritten, 2, {"p:1"}),
+        ):
+            assert result["totals"]["rfcTagsTotal"] == total
+            assert result["totals"]["rfcTagsCovered"] == len(credited)
+            assert _union(result) == credited
 
 
 # ---------------------------------------------------------------------------
@@ -326,6 +348,24 @@ class TestNoWorkspaceRoot:
         assert "workspace root" in warnings[0].getMessage()
         assert "'p'" in warnings[0].getMessage()
 
+    def test_of_no_protocol_it_says_so_too(self, tmp_path, caplog):
+        server = _server(tmp_path, root=False)
+        with caplog.at_level(logging.WARNING, logger="ivy_lsp.lsp.visualization"):
+            result = handle_model_summary_table(server, {})
+        assert result["totals"]["rfcTagsTotal"] == len(_LOADED_IDS)
+        assert "no workspace root on the server" in caplog.text
+
+    def test_a_private_root_on_the_indexer_is_not_read(self, tmp_path, caplog):
+        """Only the server's public root counts: the 5 loaded ids, and a WARNING."""
+        server = _server(tmp_path, root=False)
+        server.indexer._workspace_root = str(tmp_path)
+        with caplog.at_level(logging.WARNING, logger="ivy_lsp.lsp.visualization"):
+            result = handle_model_summary_table(
+                server, {"protocolFilter": "protocol-testing/p/"}
+            )
+        assert result["totals"]["rfcTagsTotal"] == len(_LOADED_IDS)
+        assert "no workspace root on the server" in caplog.text
+
 
 # ---------------------------------------------------------------------------
 # 63 / 59 Q1-Q3: each row credits by the totals' rule
@@ -334,7 +374,7 @@ class TestNoWorkspaceRoot:
 _P_PARAMS = {"protocolFilter": "protocol-testing/p/"}
 
 
-def _small_server(tmp_path, actions) -> _FakeServer:
+def _small_server(tmp_path, actions) -> GraphServer:
     """Return a server over a one-protocol graph built from *actions*.
 
     Args:
@@ -362,7 +402,7 @@ def _small_server(tmp_path, actions) -> _FakeServer:
                 protocol="",
             )
         )
-    server = _FakeServer(graph)
+    server = GraphServer(graph)
     server.workspace_root = str(tmp_path)
     return server
 
@@ -455,3 +495,68 @@ class TestRowUnionIsTheTotalsCoveredSet:
         server = _server(tmp_path, root=False)
         result = handle_model_summary_table(server, _P_PARAMS)
         self._check(result, {"p:1", "q:1", "p:2"})
+
+
+class TestAProtocolWhoseFolderIsNotSearched:
+    @pytest.mark.parametrize("excluded", ["protocol-testing/p", None])
+    @pytest.mark.parametrize(
+        ("tool", "mode"),
+        [
+            ("ivy_visualize", "dependencies"),
+            ("ivy_visualize", "state_machine"),
+            ("ivy_visualize", "layers"),
+            ("ivy_visualize", "summary"),
+            ("ivy_visualize", "requirements"),
+            ("ivy_quality", "suggestions"),
+        ],
+    )
+    async def test_each_view_says_so(self, tmp_path, excluded, tool, mode):
+        graph = _build_workspace(tmp_path)
+        marker = {"version": 3, "exclude_paths": [excluded] if excluded else []}
+        (tmp_path / ".ivyworkspace").write_text(json.dumps(marker))
+        app = start_mcp(
+            workspace_root=str(tmp_path),
+            ws_config=detect_ivy_workspace(start_dir=str(tmp_path)),
+            requirement_graph=graph,
+            _return_app=True,
+        )
+
+        for protocol, said in (
+            (
+                "p",
+                "protocol-testing/p/ is not searched: the project excludes "
+                "protocol-testing/p",
+            ),
+            ("q", None),
+            (None, None),
+        ):
+            reply = await app.call_tool(tool, {"mode": mode, "protocol": protocol})
+            result = json.loads(extract_text(reply))
+            assert "error" not in result
+            assert result.get("warnings") == ([said] if excluded and said else None)
+
+    async def test_the_summary_says_so_for_a_name_in_another_letter_case(
+        self, tmp_path
+    ):
+        graph = _build_workspace(tmp_path)
+        protocols = tmp_path / "protocol-testing"
+        # On a disk that tells letter case apart, P must be a folder of its own.
+        name = "p" if (protocols / "P").exists() else "P"
+        (protocols / "p").rename(protocols / name)
+        folder = f"protocol-testing/{name}"
+        marker = {"version": 3, "exclude_paths": [folder]}
+        (tmp_path / ".ivyworkspace").write_text(json.dumps(marker))
+        app = start_mcp(
+            workspace_root=str(tmp_path),
+            ws_config=detect_ivy_workspace(start_dir=str(tmp_path)),
+            requirement_graph=graph,
+            _return_app=True,
+        )
+
+        reply = await app.call_tool(
+            "ivy_visualize", {"mode": "summary", "protocol": "P"}
+        )
+
+        assert json.loads(extract_text(reply))["warnings"] == [
+            f"{folder}/ is not searched: the project excludes {folder}"
+        ]

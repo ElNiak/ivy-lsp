@@ -2,7 +2,7 @@
 
 ``WorkspaceContext._check_staleness`` and ``IndexBuilder.check_status`` are
 line-for-line parallel implementations of the same decision, reached by
-different callers: the offline index loader and ``ivy_index(status=True)``.
+different callers: the offline index loader and ``ivy_index(action="status")``.
 An empty ``files`` map is the one case where they historically disagreed.
 
 The disagreement is expensive rather than cosmetic.  ``build_mcp_model()``
@@ -17,7 +17,9 @@ import hashlib
 import json
 import os
 
-from ivy_lsp.core.workspace.context import WorkspaceContext
+import pytest
+
+from ivy_lsp.core.workspace.context import WorkspaceContext, read_stored_manifests
 from ivy_lsp.core.workspace.detection import WorkspaceConfig
 from ivy_lsp.lsp.index_builder import INDEX_FORMAT_VERSION, IndexBuilder
 
@@ -227,3 +229,21 @@ def test_absent_manifest_with_sources_reads_stale_major(tmp_path):
     builder = IndexBuilder(str(tmp_path), config)
 
     assert builder.check_status(str(proto_dir))["status"] == "stale_major"
+
+
+@pytest.mark.parametrize("indexed", [True, False])
+def test_a_closed_folder_is_the_reason_on_both_surfaces(tmp_path, indexed):
+    """No build can renew the index before the folder is open."""
+    proto_dir = _make_protocol(tmp_path, with_source=False)
+    if not indexed:
+        (proto_dir / ".ivy-index" / "manifest.json").unlink()
+    closed = proto_dir / "src"
+    closed.mkdir(mode=0)
+    try:
+        status = IndexBuilder(str(tmp_path), None).check_status(str(proto_dir))
+        [stored] = read_stored_manifests(str(tmp_path))
+    finally:
+        closed.chmod(0o755)
+    assert status["status"] == "stale_major"
+    assert status["reason"] == (stored.reason if indexed else stored.refusal)
+    assert status["reason"].startswith(f"{closed} cannot be read or entered")

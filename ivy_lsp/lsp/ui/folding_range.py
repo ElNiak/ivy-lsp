@@ -7,13 +7,14 @@ lines, and consecutive include directives.
 from __future__ import annotations
 
 import asyncio
-import logging
 from dataclasses import dataclass
 from typing import List, Optional
 
 from lsprotocol import types as lsp
 
-logger = logging.getLogger(__name__)
+from ivy_lsp.infra.observability import get_logger
+
+logger = get_logger(__name__)
 
 
 @dataclass

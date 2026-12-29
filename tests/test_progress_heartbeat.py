@@ -18,24 +18,24 @@ cleanly, measured on the wire. What does not happen is rendering -- Claude Code
 2.1.268 never displays MCP progress. So these tests guard a mechanism that is
 deliberately dormant: they are what will tell a future reader that the silence
 is the client's, not ours, and they are the regression guard if a later client
-starts rendering. See wayfinder ticket 12 before deleting them as tests of
-something "nobody uses".
+starts rendering. Do not delete them as tests of something "nobody uses".
+
+Each beat is rendered from the call's record in the progress registry, so
+these tests begin a record and hand the beat its id.
 """
 
 import asyncio
-import time
+import re
 
 import pytest
 
 import ivy_lsp.mcp.tools as tools_mod  # noqa: E402
-from ivy_lsp.mcp.tools import (  # noqa: E402
-    HEARTBEAT_INTERVAL_S,
-    _Heartbeat,
-    safe_tool,
-    tool_phase,
-)
+from ivy_lsp.infra.observability.core import call_context  # noqa: E402
+from ivy_lsp.infra.progress import progress, render_line, set_detail  # noqa: E402
+from ivy_lsp.mcp.tools import HEARTBEAT_INTERVAL_S, _Heartbeat, safe_tool  # noqa: E402
 
 FAST = 0.02  # beat interval for tests; the real one is 10s
+CALL_ID = "ivy_verify-1-1"
 
 
 class RecordingCtx:
@@ -66,15 +66,16 @@ def fast_beat(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _fresh_phase_cell():
-    """Install the per-call cell ``safe_tool._wrapper`` would install.
+def _a_running_call():
+    """Hold the record ``safe_tool._wrapper`` would begin for a call, then drop it.
 
-    ``tool_phase.set`` is a no-op without one, by design: a phase set outside a
-    tool call has nothing listening.
+    The beat renders that record; ``set_detail`` outside a call has nothing to
+    write to, by design.
     """
-    tool_phase.begin_call()
+    progress.clear()
+    progress.begin(CALL_ID, "call", "ivy_verify")
     yield
-    tool_phase.begin_call()
+    progress.clear()
 
 
 # --- the beat itself --------------------------------------------------------
@@ -89,7 +90,7 @@ async def test_a_call_shorter_than_the_interval_says_nothing(fast_beat):
     table of tool names can drift out of step with ``tool_budgets``.
     """
     ctx = RecordingCtx()
-    async with _Heartbeat(ctx, "ivy_status", "running locally", time.monotonic()):
+    async with _Heartbeat(ctx, CALL_ID):
         await asyncio.sleep(FAST / 4)
     assert ctx.beats == []
 
@@ -98,7 +99,7 @@ async def test_a_call_shorter_than_the_interval_says_nothing(fast_beat):
 @pytest.mark.asyncio
 async def test_a_slow_call_beats_repeatedly(fast_beat):
     ctx = RecordingCtx()
-    async with _Heartbeat(ctx, "ivy_verify", "running locally", time.monotonic()):
+    async with _Heartbeat(ctx, CALL_ID):
         await asyncio.sleep(FAST * 4.5)
     assert len(ctx.beats) >= 3, ctx.beats
 
@@ -113,7 +114,7 @@ async def test_a_total_is_never_sent(fast_beat):
     100% of the clock with no verdict at all.
     """
     ctx = RecordingCtx()
-    async with _Heartbeat(ctx, "ivy_verify", "running locally", time.monotonic()):
+    async with _Heartbeat(ctx, CALL_ID):
         await asyncio.sleep(FAST * 3.5)
     assert ctx.beats
     assert all(beat["total"] is None for beat in ctx.beats)
@@ -123,29 +124,45 @@ async def test_a_total_is_never_sent(fast_beat):
 @pytest.mark.unit
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "phase",
+    ("phase", "detail"),
     [
-        "queued for a concurrency slot",
-        "delegated to the LSP sidecar",
-        "running locally",
+        ("queued", "waiting for a concurrency slot"),
+        ("running", "delegated to the LSP sidecar (port 19847, own)"),
+        ("running", None),
     ],
 )
-async def test_each_phase_names_itself(fast_beat, phase):
-    """A queued call and a working one must not read identically."""
+async def test_each_phase_names_itself(fast_beat, phase, detail):
+    """A queued call and a working one must not read identically.
+
+    The frame is the record's own line: its phase, its detail, its elapsed time.
+    """
+    progress.update(CALL_ID, phase=phase, detail=detail)
     ctx = RecordingCtx()
-    async with _Heartbeat(ctx, "ivy_verify", phase, time.monotonic()):
+    async with _Heartbeat(ctx, CALL_ID):
         await asyncio.sleep(FAST * 2.5)
     assert ctx.beats
-    assert phase in ctx.beats[0]["message"]
-    assert "ivy_verify" in ctx.beats[0]["message"]
+    message = ctx.beats[0]["message"]
+    # The record's own line, whole but for its elapsed seconds: those are the
+    # beat's reading, which a loaded machine moves, so only their shape is pinned.
+    line, _, elapsed = message.rpartition(", ")
+    assert line == render_line(progress.get(CALL_ID)).rpartition(", ")[0]
+    assert re.fullmatch(r"\d+s elapsed", elapsed)
+    assert message.startswith(f"ivy_verify — {phase}")
+    assert detail is None or detail in message
 
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_elapsed_is_reported_and_grows(fast_beat):
+async def test_elapsed_is_reported_and_grows(monkeypatch):
+    """The record's elapsed seconds, which the registry rounds to 0.1.
+
+    A beat interval of 0.06 s keeps the first reading at 0.1 or above; at the
+    other tests' 0.02 s it would round to 0.0.
+    """
+    monkeypatch.setattr(tools_mod, "HEARTBEAT_INTERVAL_S", 0.06)
     ctx = RecordingCtx()
-    async with _Heartbeat(ctx, "ivy_verify", "running locally", time.monotonic()):
-        await asyncio.sleep(FAST * 3.5)
+    async with _Heartbeat(ctx, CALL_ID):
+        await asyncio.sleep(0.06 * 3.5)
     progresses = [beat["progress"] for beat in ctx.beats]
     assert progresses == sorted(progresses)
     assert progresses[0] > 0
@@ -156,7 +173,7 @@ async def test_elapsed_is_reported_and_grows(fast_beat):
 async def test_a_failing_emit_never_fails_the_tool(fast_beat):
     """A spinner is not worth an exception on a ten-minute verification."""
     ctx = ExplodingCtx()
-    async with _Heartbeat(ctx, "ivy_verify", "running locally", time.monotonic()):
+    async with _Heartbeat(ctx, CALL_ID):
         await asyncio.sleep(FAST * 3.5)
     assert ctx.calls >= 1
     # And it stops rather than raising on every tick.
@@ -167,9 +184,7 @@ async def test_a_failing_emit_never_fails_the_tool(fast_beat):
 @pytest.mark.asyncio
 async def test_no_context_means_no_task(fast_beat):
     """The runtime injects no context when the caller sent no progress token."""
-    async with _Heartbeat(
-        None, "ivy_verify", "running locally", time.monotonic()
-    ) as hb:
+    async with _Heartbeat(None, CALL_ID) as hb:
         await asyncio.sleep(FAST * 2)
         assert hb._task is None
 
@@ -184,7 +199,7 @@ async def test_the_beat_is_awaited_not_merely_cancelled(fast_beat):
     call, taken here for the notification.
     """
     ctx = RecordingCtx()
-    hb = _Heartbeat(ctx, "ivy_verify", "running locally", time.monotonic())
+    hb = _Heartbeat(ctx, CALL_ID)
     async with hb:
         await asyncio.sleep(FAST * 2.5)
     assert hb._task is None
@@ -195,7 +210,7 @@ async def test_the_beat_is_awaited_not_merely_cancelled(fast_beat):
 async def test_the_beat_stops_when_the_block_raises(fast_beat):
     """Every return path, error paths included."""
     ctx = RecordingCtx()
-    hb = _Heartbeat(ctx, "ivy_verify", "running locally", time.monotonic())
+    hb = _Heartbeat(ctx, CALL_ID)
     with pytest.raises(ValueError):
         async with hb:
             await asyncio.sleep(FAST * 2)
@@ -206,29 +221,31 @@ async def test_the_beat_stops_when_the_block_raises(fast_beat):
     assert len(ctx.beats) == before, "the beat outlived its block"
 
 
-# --- the phase slot ---------------------------------------------------------
+# --- the detail a body sets -------------------------------------------------
 
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_a_tool_phase_overrides_the_wrapper_phase(fast_beat):
+async def test_a_body_detail_reaches_the_beat(fast_beat):
     """The only thing a tool body can tell the beat, and only in-process.
 
     ``_run_isolates`` sets this. Under delegation the body runs in another
-    process, so the slot stays empty and the wrapper's own phase stands -- that
+    process, so the record here keeps the delegation's own detail -- that
     absence is by construction, not a defect.
 
     **This is also the regression guard for the bug that shaped the design.**
-    The phase is set *after* the heartbeat task already exists, which is how a
+    The detail is set *after* the heartbeat task already exists, which is how a
     real tool body behaves. ``asyncio.create_task`` snapshots the context, so a
     ContextVar holding the phase *string* would leave the beat reading the
-    value from creation time forever -- measured, and the reason the var holds
-    a mutable cell instead. Keep the ``set`` inside the ``async with``: moving
-    it above would make this test pass against the broken design.
+    value from creation time forever -- measured. The beat reads the call's
+    record by its id instead, so a later write reaches it. Keep the
+    ``set_detail`` inside the ``async with``: moving it above would make this
+    test pass against the broken design.
     """
     ctx = RecordingCtx()
-    async with _Heartbeat(ctx, "ivy_verify", "running locally", time.monotonic()):
-        tool_phase.set("isolate 3 of 16")
+    async with _Heartbeat(ctx, CALL_ID):
+        with call_context(CALL_ID):
+            set_detail("isolate 3 of 16")
         await asyncio.sleep(FAST * 2.5)
     assert ctx.beats
     assert "isolate 3 of 16" in ctx.beats[-1]["message"]
@@ -239,8 +256,9 @@ async def test_a_tool_phase_overrides_the_wrapper_phase(fast_beat):
 async def test_an_isolate_count_is_work_not_time(fast_beat):
     """A work ratio in the text is allowed; a time ratio as `total` is not."""
     ctx = RecordingCtx()
-    async with _Heartbeat(ctx, "ivy_verify", "running locally", time.monotonic()):
-        tool_phase.set("isolate 3 of 16")
+    async with _Heartbeat(ctx, CALL_ID):
+        with call_context(CALL_ID):
+            set_detail("isolate 3 of 16")
         await asyncio.sleep(FAST * 2.5)
     assert all(beat["total"] is None for beat in ctx.beats)
 
@@ -256,13 +274,12 @@ async def test_safe_tool_injects_pops_and_beats(fast_beat):
     Without the pop the tool body raises ``TypeError: got an unexpected keyword
     argument 'mcp_ctx'`` -- the pop is load-bearing, not tidiness.
 
-    The body also sets a phase, which is the end-to-end proof of the cell. The
-    cell this body mutates is the one ``_wrapper.begin_call()`` installed, and
-    the body runs inside the **third** ``_Heartbeat`` block -- two beats have
-    already been created and torn down by then, each having snapshotted the
-    same cell object. Delegation and the semaphore are skipped here (``ctx=None``
-    means no sidecar, and the slot is free), but the ordering of the installs
-    is identical, which is what this asserts.
+    The body also sets a detail, which is the end-to-end proof of the record:
+    the wrapper begins the call's record and its one beat before delegation,
+    and the body's ``set_detail`` finds that record through the call id the
+    wrapper entered at its top. Delegation and the semaphore are skipped here
+    (``ctx=None`` means no sidecar, and the slot is free), but the ordering is
+    identical, which is what this asserts.
     """
     from mcp.server.fastmcp.tools.base import Tool
 
@@ -270,7 +287,7 @@ async def test_safe_tool_injects_pops_and_beats(fast_beat):
     async def ivy_demo(relative_path: str, timeout: int = 60) -> dict:
         """Demo tool."""
         await asyncio.sleep(FAST * 2)
-        tool_phase.set("a phase set from the body")
+        set_detail("a phase set from the body")
         await asyncio.sleep(FAST * 2)
         return {"ok": relative_path}
 
@@ -279,11 +296,13 @@ async def test_safe_tool_injects_pops_and_beats(fast_beat):
     result = await tool.run({"relative_path": "x.ivy"}, context=ctx)
 
     assert "x.ivy" in str(result)
+    # One beat runs for the whole call, so a frame may fall while the call is
+    # still queued or already reporting: the body's detail need only reach one.
     assert ctx.beats, "no heartbeat reached the context"
-    assert "running locally" in ctx.beats[0]["message"]
-    assert "a phase set from the body" in ctx.beats[-1]["message"], (
-        "the body's phase never reached the beat -- the cell the wrapper "
-        "installed is not the one the body mutated"
+    assert all(beat["message"].startswith("ivy_demo — ") for beat in ctx.beats)
+    assert any("a phase set from the body" in b["message"] for b in ctx.beats), (
+        "the body's detail never reached the beat -- the record the wrapper "
+        "began is not the one the body wrote to"
     )
 
 

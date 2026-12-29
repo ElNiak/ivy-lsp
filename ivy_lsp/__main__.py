@@ -10,9 +10,12 @@ Supports three modes:
 # that says why, before any other import of this module runs.
 import ivy_lsp.python_floor  # noqa: F401  isort:skip
 import atexit
+import contextlib
 import functools
+import gc
 import logging
 import os
+import queue
 import signal
 import sys
 import tempfile
@@ -24,6 +27,7 @@ from ivy_lsp.core.staging.flat import drain_staging_dirs
 from ivy_lsp.infra.engine_code import LIVE_FALLBACK, running_engine
 from ivy_lsp.infra.observability import (
     LogCategory,
+    apply_subsystem_levels,
     call_context,
     enable_package_instrumentation,
     log_phase,
@@ -41,8 +45,13 @@ from ivy_lsp.infra.observability.profile import (
 from ivy_lsp.infra.utils.async_subprocess import (
     kill_all_registered,
     kill_multiprocessing_children,
+    starts_a_command_here,
 )
-from ivy_lsp.mcp.client import set_sidecar_client, set_sidecar_port
+from ivy_lsp.infra.utils.private_files import (
+    PrivateRotatingFileHandler,
+    make_private_folder,
+)
+from ivy_lsp.mcp.client import set_sidecar_port
 from ivy_lsp.mcp.sdk_requirement import UnusableMcpError
 from ivy_lsp.mcp.sidecar import _remove_port_file
 
@@ -74,11 +83,13 @@ def _patch_pygls_converter(server: Any) -> None:
     converter.register_structure_hook(JsonRPCNotification, _fixed_params_hook)
 
 
-def _setup_log_rotation() -> str:
+def _setup_log_rotation() -> str | None:
     """Add a rotating file handler for MCP/LSP server logs.
 
     Writes to the session log directory when available, falling back to
-    ``/tmp/ivy-lsp.log``.  Returns the resolved log path.
+    ``/tmp/ivy-lsp.log``.  Returns the resolved log path, or None when that file
+    cannot be opened: one WARNING says so and the server logs to stderr alone.
+    Only the file's owner can read it.
 
     The launcher (``start-ivy-server.sh``) normally names the file and hands
     it over as ``IVY_LSP_LOG_FILE``. A spawn that carries no environment --
@@ -95,8 +106,7 @@ def _setup_log_rotation() -> str:
       - ``IVY_LSP_LOG_MAX_BYTES``: max bytes per file (default 10 MB)
       - ``IVY_LSP_LOG_BACKUP_COUNT``: rotated backup count (default 3)
     """
-    from logging.handlers import RotatingFileHandler
-
+    log = logging.getLogger(__name__)
     log_path = os.environ.get("IVY_LSP_LOG_FILE", "")
     if not log_path:
         try:
@@ -112,12 +122,17 @@ def _setup_log_rotation() -> str:
                 )
             else:
                 session_dir = resolve_session_log_dir(session_id)
-                session_dir.mkdir(parents=True, exist_ok=True)
+                make_private_folder(session_dir)
                 log_path = str(session_dir / _launcher_style_log_name())
         except Exception as exc:
-            log_path = "/tmp/ivy-lsp.log"
-            logging.getLogger(__name__).warning(
-                "Session log path resolution failed (%s: %s); logging to %s",
+            # The last resort: the steps above failed, so the name depends on
+            # nothing. Others on the machine can foresee it, which is accepted:
+            # log lines go there, and the engine never reads the file back. A link
+            # planted there may be followed; the file it leads to is then closed to
+            # other users.
+            log_path = "/tmp/ivy-lsp.log"  # nosec B108
+            log.warning(
+                "Session log path resolution failed (%s: %s); trying %s",
                 type(exc).__name__,
                 exc,
                 log_path,
@@ -130,12 +145,21 @@ def _setup_log_rotation() -> str:
         backup_count = int(os.environ.get("IVY_LSP_LOG_BACKUP_COUNT", "3"))
     except (ValueError, TypeError):
         backup_count = 3
-    handler = RotatingFileHandler(
-        log_path,
-        maxBytes=max_bytes,
-        backupCount=backup_count,
-        encoding="utf-8",
-    )
+    try:
+        handler = PrivateRotatingFileHandler(
+            log_path,
+            maxBytes=max_bytes,
+            backupCount=backup_count,
+            encoding="utf-8",
+        )
+    except OSError as exc:
+        log.warning(
+            "Log file %s cannot be opened (%s: %s); logging to stderr alone",
+            log_path,
+            type(exc).__name__,
+            exc,
+        )
+        return None
     handler.setFormatter(
         logging.Formatter("%(asctime)s %(name)s %(levelname)s: %(message)s")
     )
@@ -221,7 +245,10 @@ def _unlink_quietly(path: str) -> None:
 
 
 def _cleanup_and_exit(actions: list[Callable[[], Any]], exit_code: int) -> None:
-    """Kill subprocesses and pool workers, run the cleanup actions, and terminate.
+    """End subprocesses and pool workers, run the cleanup actions, and terminate.
+
+    An experiment of ``ivy_iut_test`` is only asked to end, and cleans up after this
+    process is gone (:func:`kill_all_registered`). All others are killed.
 
     Uses os._exit() to avoid the threading deadlock that occurs when
     SystemExit is raised during interpreter finalization. Avoids
@@ -397,9 +424,10 @@ def end_cleanly(
 
     Runs, in order, what ``_cleanup_and_exit`` runs for *actions*, then the
     staging drain, then the last log line and the handler close, and ends
-    with ``os._exit(0)``. Running work is not waited on. An action that
-    raises ends the cleanup there: the actions after it, the drain and the
-    last line are skipped, and ``os._exit(0)`` still runs.
+    with ``os._exit(0)``. Work still running after pygls returned is not
+    waited on. An action that raises ends the cleanup there: the actions
+    after it, the drain and the last line are skipped, and ``os._exit(0)``
+    still runs.
 
     Args:
         actions: The shared cleanup actions the signal path also runs; they
@@ -430,8 +458,9 @@ def end_cleanly(
 
 def _make_signal_handler(
     cleanup_and_exit: Callable[[int], None],
+    leave_to_the_watchdog: Callable[[int], None],
 ) -> Callable[[int, Any], None]:
-    """Build the one handler ``_main_impl`` registers for SIGINT and SIGTERM.
+    """Build the one handler ``_main_impl`` registers for the signals that end it.
 
     The handler writes one line tagged with the signal's name straight to
     fd 2, then hands over to *cleanup_and_exit* with ``128 + signum``.
@@ -442,26 +471,76 @@ def _make_signal_handler(
 
     There is deliberately no ``except``: the ``finally`` runs whatever the
     write raises, and *cleanup_and_exit* never returns, so nothing leaves the
-    handler (engine-landing ticket 43, ruling 2).
+    handler that way (engine-landing ticket 43, ruling 2).
+
+    A signal can interrupt this thread while it starts a command that runs and is
+    not registered yet. The handler then returns, so that the start goes on, and
+    the watchdog's thread ends the server; that waits for the start, but not long
+    (:func:`kill_all_registered`). A write that fails there, on a terminal that is
+    gone say, is dropped: its error would leave the handler and break the start off.
 
     Args:
         cleanup_and_exit: Called with the exit code; expected never to return.
+        leave_to_the_watchdog: Called with the exit code to have another thread end
+            the server. It must be safe to call twice at once on one thread.
 
     Returns:
         A handler to pass to ``signal.signal``.
     """
 
+    def _say_so(signum: int) -> None:
+        os.write(
+            2,
+            f"[{signal.Signals(signum).name}] Server received signal {signum} "
+            f"(PID={os.getpid()}). Shutting down.\n".encode(),
+        )
+
     def _signal_handler(signum: int, frame: Any) -> None:
+        if starts_a_command_here():
+            with contextlib.suppress(OSError):
+                _say_so(signum)
+            leave_to_the_watchdog(128 + signum)
+            return
         try:
-            os.write(
-                2,
-                f"[{signal.Signals(signum).name}] Server received signal {signum} "
-                f"(PID={os.getpid()}). Shutting down.\n".encode(),
-            )
+            _say_so(signum)
         finally:
             cleanup_and_exit(128 + signum)
 
     return _signal_handler
+
+
+# The largest third threshold ``gc.set_threshold`` accepts: CPython 3.11 parses
+# each threshold as a C ``int``, and one more raises ``OverflowError``.
+_C_INT_MAX = 2**31 - 1
+
+
+def stop_full_collections(log: logging.Logger) -> tuple[int, int, int]:
+    """Put the third collection threshold out of reach, for this process's life.
+
+    A full collection walks the whole heap with the GIL held, so on a large
+    workspace it stops every thread for tens of seconds (engine-landing ticket
+    369, rulings 4 and 6-7). CPython starts one only after this many
+    generation-1 collections; at the largest accepted value that count is never
+    reached, so no full collection starts. The two younger thresholds are kept,
+    and nothing calls ``gc.collect()``. The Language Server branch of
+    ``_main_impl`` calls this first; the ``--mcp`` server and the deep index's
+    workers keep CPython's defaults (ruling 3).
+
+    Args:
+        log: The logger that gets one INFO line stating the three thresholds.
+
+    Returns:
+        The three thresholds, read back after setting them.
+    """
+    young, middle, _ = gc.get_threshold()
+    gc.set_threshold(young, middle, _C_INT_MAX)
+    thresholds = gc.get_threshold()
+    log.info(
+        "[GC] Automatic full collections off for this Language Server: "
+        "thresholds (%d, %d, %d)",
+        *thresholds,
+    )
+    return thresholds
 
 
 def main():
@@ -516,24 +595,27 @@ def _main_impl(startup_t0: float) -> None:
 
     # Demote stderr to WARNING since the rotating file is the primary log sink.
     # Without this, every log line appears twice (stderr + file) when the MCP
-    # process's stderr is redirected to the same log destination.
+    # process's stderr is redirected to the same log destination. With no file,
+    # stderr is the only sink and keeps its level.
     for _h in logging.getLogger().handlers:
         if (
-            isinstance(_h, logging.StreamHandler)
+            resolved_log_path is not None
+            and isinstance(_h, logging.StreamHandler)
             and not isinstance(_h, logging.FileHandler)
             and getattr(_h, "stream", None) is sys.stderr
         ):
             _h.setLevel(logging.WARNING)
             break
 
-    log_phase(
-        log,
-        category=LogCategory.MILESTONE,
-        phase="startup",
-        message="Rotating log configured",
-        data={"log_file": resolved_log_path},
-        level=logging.INFO,
-    )
+    if resolved_log_path is not None:
+        log_phase(
+            log,
+            category=LogCategory.MILESTONE,
+            phase="startup",
+            message="Rotating log configured",
+            data={"log_file": resolved_log_path},
+            level=logging.INFO,
+        )
     log_phase(
         log,
         category=LogCategory.MILESTONE,
@@ -558,15 +640,11 @@ def _main_impl(startup_t0: float) -> None:
         level=logging.WARNING if engine.mode == LIVE_FALLBACK else logging.INFO,
     )
 
-    # Add dedup filter to suppress cascading duplicate messages
-    from ivy_lsp.infra.observability import DedupFilter
-
-    logging.getLogger().addFilter(DedupFilter())
-
     # Initialize debug tracer if enabled
     from ivy_lsp.infra.config import get_config
 
     cfg = get_config()
+    apply_subsystem_levels()
     if cfg.debug_log:
         from ivy_lsp.infra.observability import init_tracer
 
@@ -575,7 +653,8 @@ def _main_impl(startup_t0: float) -> None:
             workspace_root=ws_root,
             log_path=cfg.debug_log_path,
         )
-        log.info("Debug tracing enabled: %s", tracer.log_path)
+        if tracer is not None:
+            log.info("Debug tracing enabled: %s", tracer.log_path)
 
     try:
         from ivy_lsp.infra.observability import (
@@ -629,7 +708,12 @@ def _main_impl(startup_t0: float) -> None:
     # watchdog, the sidecar and every worker, so it covers them; a value this
     # server cannot run stops it here (ticket 05, ruling R12).
     try:
-        profile_path = start_server_profile(cfg.profile, resolved_log_path)
+        # The log's path names the profile; with no log, one in the temporary folder.
+        profile_path = start_server_profile(
+            cfg.profile,
+            resolved_log_path
+            or os.path.join(tempfile.gettempdir(), _launcher_style_log_name()),
+        )
     except ProfileRefused as exc:
         log.critical("[PROFILE] %s The server does not start.", exc)
         sys.exit(1)
@@ -660,11 +744,21 @@ def _main_impl(startup_t0: float) -> None:
     _cleanup_actions: list[Callable[[], Any]] = []
     _exit_with_cleanup = functools.partial(_cleanup_and_exit, _cleanup_actions)
 
-    # One handler for SIGINT and SIGTERM, registered before the mode split so
-    # the delegator (--mcp) and the sidecar host both get it.
-    _signal_handler = _make_signal_handler(_exit_with_cleanup)
+    # The exit codes of signals whose handler left the end to the watchdog below.
+    # A SimpleQueue, whose put() a second signal may interrupt without a deadlock.
+    _left_to_the_watchdog: queue.SimpleQueue[int] = queue.SimpleQueue()
+
+    # One handler for SIGINT, SIGTERM and SIGHUP, registered before the mode split
+    # so the delegator (--mcp) and the sidecar host both get it.
+    _signal_handler = _make_signal_handler(
+        _exit_with_cleanup, _left_to_the_watchdog.put
+    )
     signal.signal(signal.SIGINT, _signal_handler)
     signal.signal(signal.SIGTERM, _signal_handler)
+    # The terminal closed. A server started under nohup keeps ignoring that, and
+    # Windows has no such signal.
+    if hasattr(signal, "SIGHUP") and signal.getsignal(signal.SIGHUP) == signal.SIG_DFL:
+        signal.signal(signal.SIGHUP, _signal_handler)
 
     # Overwrite PID file with real Python PID (bash script wrote the uvx
     # wrapper PID which becomes stale when uvx exits after spawning us).
@@ -687,13 +781,17 @@ def _main_impl(startup_t0: float) -> None:
     # Parent-process watchdog: detect when Claude Code (our parent) dies.
     # On macOS/Linux, an orphaned process is reparented to PID 1 (launchd/init).
     # When this happens, the stdio pipes are broken and the server is useless.
+    # It also ends the server for a signal handler that could not.
     _parent_pid = os.getppid()
 
     def _parent_watchdog():
-        import time
-
         while True:
-            time.sleep(5)
+            try:
+                left_exit_code = _left_to_the_watchdog.get(timeout=5)
+            except queue.Empty:
+                pass
+            else:
+                _exit_with_cleanup(left_exit_code)
             current_ppid = os.getppid()
             if current_ppid != _parent_pid:
                 # Call _exit_with_cleanup directly instead of
@@ -742,7 +840,6 @@ def _main_impl(startup_t0: float) -> None:
             _MAX_MCP_RESTARTS = 3
             for _attempt in range(1, _MAX_MCP_RESTARTS + 1):
                 # Reset stale sidecar state so each retry starts fresh
-                set_sidecar_client(None)
                 set_sidecar_port(None)
                 try:
                     start_mcp(
@@ -788,7 +885,8 @@ def _main_impl(startup_t0: float) -> None:
                             _MAX_MCP_RESTARTS,
                         )
                         continue
-                    raise  # non-cancel-scope RuntimeError — let outer handler deal with it
+                    # non-cancel-scope RuntimeError — let outer handler deal with it
+                    raise
         except UnusableMcpError as e:
             # The package is installed, so its message, not "Missing dependency".
             log.critical("[MCP-FATAL] %s", e)
@@ -805,6 +903,7 @@ def _main_impl(startup_t0: float) -> None:
             sys.exit(1)
     else:
         # LSP server mode (default): stdio + optional MCP HTTP sidecar
+        stop_full_collections(log)
         try:
             from lsprotocol import types as lsp
 

@@ -1,28 +1,21 @@
 """Tests for RFC-analyzer-routed manifest generation.
 
-Covers the routing of ``_ivy_generate_manifest`` / ``_ivy_extract_requirements_logic``
-through ``RfcAnalyzer`` for stable, per-section requirement identity (replacing the
+Covers the routing of ``ivy_extract_requirements``, in its two modes, through
+``RfcAnalyzer`` for stable, per-section requirement identity (replacing the
 global positional counter and the period-blind ``_RFC_REQ_PATTERN`` regex), plus the
 abbreviation-hardening fix to the analyzer's sentence splitting.
 """
 
 from __future__ import annotations
 
-import sys
+import json
 from pathlib import Path
 
 import pytest
 
-IVY_ROOT = Path(__file__).resolve().parent.parent
-if str(IVY_ROOT) not in sys.path:
-    sys.path.insert(0, str(IVY_ROOT))
-
 from ivy_lsp.core.rfc.analyzer import RfcAnalyzer
 from ivy_lsp.core.rfc.parser import RfcSection
-from ivy_lsp.mcp.tools.traceability_extraction import (
-    _ivy_extract_requirements_logic,
-    _ivy_generate_manifest,
-)
+from tests.helpers.mcp_helpers import extract_text, get_mcp_app
 
 # RFC-shaped text with two real section headers, matching the parser's
 # "N.  Title" + blank-line-before signal, so RfcAnalyzer sees real sections.
@@ -44,12 +37,35 @@ RFC4271_EXCERPT = """\
 """
 
 
+async def _extracted(root: Path, rfc_name: str, rfc_text: str) -> dict:
+    """The structured reply: the requirements of *rfc_text*, one by one."""
+    result = await get_mcp_app(workspace_root=str(root)).call_tool(
+        "ivy_extract_requirements",
+        {"mode": "structured", "rfc_name": rfc_name, "rfc_text": rfc_text},
+    )
+    return json.loads(extract_text(result))
+
+
+async def _manifest(root: Path, rfc_name: str, rfc_text: str, protocol: str) -> dict:
+    """The manifest reply: the requirements of *rfc_text* as a manifest's YAML."""
+    result = await get_mcp_app(workspace_root=str(root)).call_tool(
+        "ivy_extract_requirements",
+        {
+            "mode": "manifest",
+            "rfc_name": rfc_name,
+            "rfc_text": rfc_text,
+            "protocol": protocol,
+        },
+    )
+    return json.loads(extract_text(result))
+
+
 class TestManifestSectionIdentity:
     """Property 1 & 2 from the task brief: real per-section IDs."""
 
     @pytest.mark.asyncio
-    async def test_id_begins_with_real_section_not_global_ordinal(self):
-        result = await _ivy_generate_manifest("RFC4271", RFC4271_EXCERPT, "bgp")
+    async def test_id_begins_with_real_section_not_global_ordinal(self, tmp_path):
+        result = await _manifest(tmp_path, "RFC4271", RFC4271_EXCERPT, "bgp")
         yaml_text = result["yaml"]
         assert "rfc4271:6.2" in yaml_text
         # There is exactly one requirement in section 4.2 and two in 6.2, so a
@@ -59,8 +75,8 @@ class TestManifestSectionIdentity:
         assert "rfc4271:3:" not in yaml_text
 
     @pytest.mark.asyncio
-    async def test_two_requirements_same_section_share_prefix_and_field(self):
-        result = await _ivy_generate_manifest("RFC4271", RFC4271_EXCERPT, "bgp")
+    async def test_two_requirements_same_section_share_prefix_and_field(self, tmp_path):
+        result = await _manifest(tmp_path, "RFC4271", RFC4271_EXCERPT, "bgp")
         yaml_text = result["yaml"]
         # First requirement in 6.2 keeps the bare section id (curated
         # convention: rfc4271:6.2, rfc4271:6.2.2 both carry section: '6.2').
@@ -70,10 +86,8 @@ class TestManifestSectionIdentity:
         assert yaml_text.count("section: '6.2'") == 2
 
     @pytest.mark.asyncio
-    async def test_structured_mode_carries_id_and_section(self):
-        result = await _ivy_extract_requirements_logic(
-            RFC4271_EXCERPT, rfc_name="RFC4271"
-        )
+    async def test_structured_mode_carries_id_and_section(self, tmp_path):
+        result = await _extracted(tmp_path, "RFC4271", RFC4271_EXCERPT)
         reqs = result["requirements"]
         assert len(reqs) == 3
         sixdottwo = [r for r in reqs if r["section"] == "6.2"]
@@ -95,17 +109,15 @@ class TestNotRecommendedLevel:
     """
 
     @pytest.mark.asyncio
-    async def test_structured_mode_reads_should_not(self):
-        result = await _ivy_extract_requirements_logic(
-            NOT_RECOMMENDED_TEXT, rfc_name="RFC9999"
-        )
+    async def test_structured_mode_reads_should_not(self, tmp_path):
+        result = await _extracted(tmp_path, "RFC9999", NOT_RECOMMENDED_TEXT)
         (req,) = result["requirements"]
         assert (req["keyword"], req["level"]) == ("NOT RECOMMENDED", "SHOULD NOT")
         assert result["by_level"] == {"SHOULD NOT": 1}
 
     @pytest.mark.asyncio
-    async def test_the_generated_manifest_writes_should_not(self):
-        result = await _ivy_generate_manifest("RFC9999", NOT_RECOMMENDED_TEXT, "x")
+    async def test_the_generated_manifest_writes_should_not(self, tmp_path):
+        result = await _manifest(tmp_path, "RFC9999", NOT_RECOMMENDED_TEXT, "x")
         assert "    level: SHOULD NOT\n" in result["yaml"]
 
 
@@ -174,16 +186,16 @@ class TestSuggestedPathNeverCollidesWithCurated:
     """Hard constraint: the generator must never point at a curated manifest."""
 
     @pytest.mark.asyncio
-    async def test_suggested_path_is_not_the_curated_filename(self):
-        result = await _ivy_generate_manifest("RFC4271", RFC4271_EXCERPT, "bgp")
+    async def test_suggested_path_is_not_the_curated_filename(self, tmp_path):
+        result = await _manifest(tmp_path, "RFC4271", RFC4271_EXCERPT, "bgp")
         curated_path = "protocol-testing/bgp/rfc4271_requirements.yaml"
         assert result["suggested_path"] != curated_path
         assert result["suggested_path"].startswith("protocol-testing/bgp/")
 
     @pytest.mark.asyncio
-    async def test_suggested_path_is_not_the_quic_curated_filename(self):
-        result = await _ivy_generate_manifest(
-            "RFC9000", "9.  Test\n\n   The sender MUST do X.\n", "quic"
+    async def test_suggested_path_is_not_the_quic_curated_filename(self, tmp_path):
+        result = await _manifest(
+            tmp_path, "RFC9000", "9.  Test\n\n   The sender MUST do X.\n", "quic"
         )
         curated_path = "protocol-testing/quic/rfc9000_requirements.yaml"
         assert result["suggested_path"] != curated_path

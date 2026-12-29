@@ -8,23 +8,28 @@ dots (``relation a.r``) is named by the whole name and, where Ivy's parser
 accepts the form, nested where Ivy's parser nests it; a dotted ``export`` or
 ``import`` (``import lower.send``) is nested by the same rule. A ``var`` inside an
 action's, a monitor's or an ``implement``'s body is a local variable and gets no
-row, as Ivy's parser gives it none.
+row, as Ivy's parser gives it none. A ``variant this of B`` gives the row Ivy's
+parser gives its scope's sort, keyword ``variant`` and detail ``of B``, from which
+the method calls read each sort's variants
+(``reference_extraction.variants_from_rows``); a struct's fields give no row.
 """
 
 from __future__ import annotations
 
-import logging
+from dataclasses import replace
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
 from lsprotocol.types import SymbolKind
 
+from ivy_lsp.core.parsing.statements import DECLARATION_MODIFIERS
 from ivy_lsp.core.parsing.symbols import IvySymbol
-from ivy_lsp.core.parsing.token_stream import tokenize_ivy
+from ivy_lsp.core.parsing.token_stream import closing_bracket, tokenize_ivy
+from ivy_lsp.infra.observability import get_logger
 
 if TYPE_CHECKING:
     from ivy_lsp.core.parsing.token_stream import TokenStream
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 # ---------------------------------------------------------------------------
 # Keyword-to-SymbolKind mapping
@@ -91,7 +96,8 @@ _EXPORT_KEYWORDS = {"EXPORT", "IMPORT"}
 # Keywords after which Ivy's parser accepts a dotted declared name (``relation a.r``):
 # the scan reads the whole name and nests the row where Ivy's parser does (see
 # ``_nest_dotted_rows``). ``instance`` lexes as INSTANTIATE; ``instantiate``
-# lexes the same but names the module it instantiates, so it keeps its first part.
+# lexes the same and declares a name where a ``:`` follows (``instantiate a.i : m``);
+# elsewhere it names the module it instantiates, so it keeps its first part.
 _NESTED_DOTTED_KEYWORDS = {
     "RELATION",
     "FUNCTION",
@@ -115,6 +121,15 @@ _WHOLE_DOTTED_KEYWORDS = {
     "VAR",
     "ALIAS",
 }
+
+# Keywords Ivy's parser lets name several things, a comma between them
+# (``individual a, b : t``): each name gets a row. It refuses a list after any other.
+# ``instantiate``, the other spelling of ``instance``, lists modules where no ``:``
+# follows (``instantiate m(t), n(t)``), so it is no word of these: see
+# :func:`declares_names`.
+LISTING_WORDS = frozenset(
+    "relation function individual var destructor constructor derived instance".split()
+)
 
 # Row kinds a dotted name prefers to nest under when several rows share its prefix,
 # as Ivy's parser's rows do: an object, module or isolate row over a ``type`` of one
@@ -225,6 +240,33 @@ def _opens_statement_body(tokens: list, start: int) -> bool:
     return i < len(tokens) and tokens[i].type == "LCB"
 
 
+def statement_body_spans(stream: "TokenStream") -> List[Tuple[int, int]]:
+    """Find the bodies of a file's actions, monitors and implements.
+
+    A ``var`` inside one is a local variable. A body that nothing closes, as in a
+    text being typed, runs to the end of the text.
+
+    Args:
+        stream: The file's tokens, Ivy's lexer's or those read by pattern.
+
+    Returns:
+        For each body, the offset of its ``{`` and of the ``}`` that closes it.
+    """
+    tokens = stream.tokens
+    spans = []
+    for i, tok in enumerate(tokens):
+        if tok.type not in _STATEMENT_BODY_KEYWORDS:
+            continue
+        name, after = _read_dotted_name(tokens, i + 1)
+        if name is None or not _opens_statement_body(tokens, after):
+            continue
+        opening = next(j for j in range(after, len(tokens)) if tokens[j].type == "LCB")
+        closing = closing_bracket(tokens, opening)
+        end = len(stream.source) if closing is None else tokens[closing].lexpos
+        spans.append((tokens[opening].lexpos, end))
+    return spans
+
+
 # ---------------------------------------------------------------------------
 # Declaration keyword helpers
 # ---------------------------------------------------------------------------
@@ -290,6 +332,100 @@ def _has_definition(tokens: list, start: int) -> bool:
     return i < len(tokens) and tokens[i].type == "EQ"
 
 
+# The words that start the next declaration or section, where one with a body ends.
+# Ivy reserves each but ``unprovable``, so none is a declared name.
+_DECLARATION_WORDS = frozenset(
+    {
+        _TOKEN_TYPE_TO_WRITTEN_KEYWORD.get(kind, kind.lower())
+        for kind in _KEYWORD_TO_KIND
+    }
+    | {"instantiate", "autoinstance", "variant", "include", "class", "extract"}
+    | {"delegate", "method", "concept", "progress", "rely", "mixord", "mixin"}
+    | {"init", "update", "macro", "scenario", "proof", "finite", "ghost", "using"}
+    | {"specification", "implementation", "private", "assert", "execute"}
+    | DECLARATION_MODIFIERS
+)
+
+
+def _after_definition(tokens: list, start: int) -> int:
+    """Return the index after the ``=`` body that starts at *start*.
+
+    The body ends at the comma before another name, at a brace, or where the next
+    declaration starts. A comma before a capital parts a quantifier's variables
+    (``forall X, Y. ...``): Ivy starts no declared name with one.
+    """
+    depth = 0
+    for i in range(start, len(tokens)):
+        tok = tokens[i]
+        if tok.type in ("LPAREN", "LB"):
+            depth += 1
+        elif tok.type in ("RPAREN", "RB"):
+            depth -= 1
+        elif depth:
+            continue
+        elif tok.type in ("LCB", "RCB") or tok.value in _DECLARATION_WORDS:
+            return i
+        elif tok.type == "COMMA" and i + 1 < len(tokens):
+            if not str(tokens[i + 1].value)[:1].isupper():
+                return i
+    return len(tokens)
+
+
+def declares_names(tokens: list, i: int) -> bool:
+    """Tell whether the word at *i* declares the names after it, which may be a list.
+
+    Args:
+        tokens: The file's tokens, Ivy's lexer's or those read by pattern.
+        i: The index of the word.
+
+    Returns:
+        True for a word of :data:`LISTING_WORDS`, and for an ``instantiate`` whose
+        module has a name for its copy before it (``instantiate i : m(t)``).
+    """
+    if tokens[i].value != "instantiate":
+        return tokens[i].value in LISTING_WORDS
+    name, after = _read_dotted_name(tokens, i + 1)
+    if after < len(tokens) and tokens[after].type == "LPAREN":
+        after = _after_parentheses(tokens, after)
+    return name is not None and after < len(tokens) and tokens[after].type == "COLON"
+
+
+def listed_names(tokens: list, start: int) -> List[Tuple[str, int, int]]:
+    """Read the names one keyword declares, a comma between two of them.
+
+    Each may have a parameter list, a ``: sort`` with arguments of its own, as an
+    instance's module has, and an ``=`` body: ``a, b(X:t) : u = X, i : m(t)``.
+
+    Args:
+        tokens: The file's tokens, Ivy's lexer's or those read by pattern.
+        start: The index of the token after the keyword.
+
+    Returns:
+        Each name, the index of its first token and the index after the last token of
+        its own declaration.
+    """
+    names: List[Tuple[str, int, int]] = []
+    i = start
+    while True:
+        name, after = _read_dotted_name(tokens, i)
+        # After a comma still being typed the next declaration's keyword stands.
+        if name is None or (names and name in _DECLARATION_WORDS):
+            return names
+        first, i = i, after
+        if i < len(tokens) and tokens[i].type == "LPAREN":
+            i = _after_parentheses(tokens, i)
+        if i < len(tokens) and tokens[i].type == "COLON":
+            i = _after_sort(tokens, i + 1)
+            if i < len(tokens) and tokens[i].type == "LPAREN":
+                i = _after_parentheses(tokens, i)
+        if i < len(tokens) and tokens[i].type == "EQ":
+            i = _after_definition(tokens, i + 1)
+        names.append((name, first, i))
+        if i >= len(tokens) or tokens[i].type != "COMMA":
+            return names
+        i += 1
+
+
 def _declaration_keyword(tok, tokens: list, after_name: int) -> str:
     """Return the word of ``DECL_KEYWORDS`` a declaration token's row stores.
 
@@ -335,6 +471,55 @@ def _line_symbol(
         detail=lines[detail_idx].strip() if detail_idx < len(lines) else fallback,
         decl_keyword=decl_keyword,
     )
+
+
+def _variant_row(
+    lines: List[str],
+    filename: str,
+    tokens: list,
+    start: int,
+    scope: Optional[IvySymbol],
+) -> Tuple[Optional[IvySymbol], int]:
+    """Read the ``variant V of B`` declaration whose ``variant`` token is at *start*.
+
+    Its row is the one Ivy's parser gives the type a variant declares: keyword
+    ``variant``, detail ``of B`` with ``B`` as written. ``variant this`` declares
+    the sort of the scope it is written in, and its row, as a ``type this``'s in
+    Ivy's parser's rows, is named by the scope's last name part and nested under
+    the scope's row (``frame.ack.ack`` for ``object ack`` in ``object frame``).
+    A named ``variant V of B`` is named ``V`` as written, as ``type V`` is.
+
+    Args:
+        lines: The source's lines.
+        filename: File path to attach to the row.
+        tokens: The file's tokens.
+        start: The index of the ``variant`` token.
+        scope: The innermost open object's or module's row, or None.
+
+    Returns:
+        The row, or None when the declaration is not read (``variant this``
+        outside every scope, no ``of``, no base), and the index after what was
+        read.
+    """
+    i = start + 1
+    if i < len(tokens) and tokens[i].type == "THIS":
+        if scope is None:
+            return None, i + 1
+        name: Optional[str] = scope.name.rsplit(".", 1)[-1]
+        i += 1
+    else:
+        name, i = _read_dotted_name(tokens, i)
+        if name is None:
+            return None, start + 1
+    if i >= len(tokens) or tokens[i].type != "OF":
+        return None, i
+    base, after = _read_dotted_name(tokens, i + 1)
+    if base is None:
+        return None, i + 1
+    row = _line_symbol(
+        lines, filename, name, SymbolKind.Class, tokens[start].lineno, "variant"
+    )
+    return replace(row, detail=f"of {base}"), after
 
 
 # A dotted row as the scan recorded it: the row, the rows of the scopes open at it
@@ -561,12 +746,29 @@ def fallback_scan(
             i = after
             continue
 
+        # -- VARIANT: the row of the type a variant declares --------------
+        # ``variant this of B`` gives the row Ivy's parser gives its scope's
+        # sort (see ``_variant_row``), in the current scope; ``struct {…}``'s
+        # fields give none, as no reading below Tier 1 gives a field a row.
+        if tok.type == "VARIANT":
+            sym, i = _variant_row(
+                lines,
+                filename,
+                tokens,
+                i,
+                scope_stack[-1][0] if scope_stack else None,
+            )
+            if sym is not None:
+                attach(sym)
+            continue
+
         # -- Declaration keywords ---------------------------------------
         if tok.type in _KEYWORD_TO_KIND:
             kind = _KEYWORD_TO_KIND[tok.type]
             keyword_str = tok.type.lower()
             line_no = tok.lineno  # 1-based from PLY
             name: Optional[str] = None
+            listed: List[Tuple[str, int, int]] = []
 
             if tok.type in _DOTTED_NAME_KEYWORDS:
                 # BEFORE / AFTER / ATTRIBUTE: read dotted name like ``foo.step``
@@ -617,6 +819,13 @@ def fallback_scan(
                     i += 1
                     continue
 
+            elif declares_names(tokens, i):
+                listed = listed_names(tokens, i + 1)
+                if not listed:
+                    i += 1
+                    continue
+                name, i = _read_dotted_name(tokens, i + 1)
+
             else:
                 # Generic: keyword + PRESYMBOL, read whole where a dotted name
                 # declares the row's own name.
@@ -641,19 +850,28 @@ def fallback_scan(
                 # reading gives it a row.
                 continue
 
-            # A row spanning the keyword's line, in the current scope.
-            sym = _line_symbol(
-                lines,
-                filename,
-                name,
-                kind,
-                line_no,
-                decl_keyword=_declaration_keyword(tok, tokens, i),
-                fallback=keyword_str,
-            )
-            attach(sym)
-            if tok.type in _NESTED_DOTTED_KEYWORDS and "." in name:
-                record_dotted(sym, dotted_declarations)
+            # A row spanning the keyword's line, in the current scope; each further
+            # name of a list has one on its own line, whose detail states the name's
+            # own declaration: the keyword, then the text from the name on, as far as
+            # the declaration and its line go.
+            for row_name, own, end in [(name, None, i), *listed[1:]]:
+                after_name = i if own is None else _read_dotted_name(tokens, own)[1]
+                sym = _line_symbol(
+                    lines,
+                    filename,
+                    row_name,
+                    kind,
+                    line_no if own is None else tokens[own].lineno,
+                    decl_keyword=_declaration_keyword(tok, tokens, after_name),
+                    fallback=keyword_str,
+                )
+                if own is not None:
+                    stop = tokens[end].lexpos if end < len(tokens) else len(source)
+                    text = source[tokens[own].lexpos : stop].partition("\n")[0]
+                    sym = replace(sym, detail=f"{tok.value} {text.rstrip()}")
+                attach(sym)
+                if tok.type in _NESTED_DOTTED_KEYWORDS and "." in row_name:
+                    record_dotted(sym, dotted_declarations)
             if tok.type in _STATEMENT_BODY_KEYWORDS and _opens_statement_body(
                 tokens, i
             ):

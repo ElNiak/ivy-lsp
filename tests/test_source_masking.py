@@ -12,8 +12,12 @@ The cases below pin both directions -- the noise stays silent, and a real unmatc
 brace is still reported, including one that follows a native block.
 """
 
+from ivy_lsp.core.semantic.readback_input import build_blind_input  # noqa: E402
 from ivy_lsp.core.structural_lint import check_structural_issues  # noqa: E402
-from ivy_lsp.infra.utils.source_masking import mask_non_code  # noqa: E402
+from ivy_lsp.infra.utils.source_masking import (  # noqa: E402
+    blank_quoted_symbols,
+    mask_non_code,
+)
 
 
 def _codes(source: str) -> list[str]:
@@ -69,6 +73,45 @@ class TestMaskContent:
         assert mask_non_code(src).count("{") == 1
 
 
+class TestQuotedSymbols:
+    """Ivy's lexer reads ``".*?"`` on one line as a symbol, with no escapes."""
+
+    def test_a_comment_or_native_mark_inside_quotes_opens_nothing(self):
+        src = 'a := "#"; b := "<<<" }\nc := "x" # gone\n'
+        assert mask_non_code(src) == 'a := "#"; b := "<<<" }\nc := "x"       \n'
+
+    def test_a_backslash_does_not_escape_the_closing_quote(self):
+        src = 'a := "\\" # "gone"\n'
+        assert mask_non_code(src) == 'a := "\\"         \n'
+
+    def test_an_unclosed_quote_is_ordinary_text(self):
+        """A quote its line does not close opens nothing, on that line or the next."""
+        src = 'a := "x # gone\nb := y" # gone\n'
+        assert mask_non_code(src) == 'a := "x       \nb := y"       \n'
+
+    def test_a_quote_inside_a_comment_or_a_native_block_opens_nothing(self):
+        src = '# it"s\na := "}" <<< "x" >>> b := "}"\n'
+        assert mask_non_code(src) == '      \na := "}"             b := "}"\n'
+
+    def test_quoted_symbols_are_blanked_in_place(self):
+        src = 'a := "}"; { b := "{" }\nc := "x }\n'
+        blanked = blank_quoted_symbols(mask_non_code(src))
+        assert blanked == 'a :=    ; { b :=     }\nc := "x }\n'
+
+    def test_an_empty_quoted_symbol_ends_at_its_second_quote(self):
+        blanked = blank_quoted_symbols(mask_non_code('a := ""; { b := "}" }\n'))
+        assert blanked == "a :=   ; { b :=     }\n"
+
+    def test_the_read_back_input_keeps_a_quoted_comment_mark_and_what_follows(self):
+        src = (
+            "#lang ivy1.7\naction a = {\n"
+            '    require tag = "#1" & x > 0; # [rfc1:2] It MUST be so\n}\n'
+        )
+        assert build_blind_input(src, line=2, context_lines=0) == (
+            '    require tag = "#1" & x > 0;' + " " * len(" # [rfc1:2] It MUST be so")
+        )
+
+
 class TestBraceCounterStaysSilent:
     def test_unbalanced_cpp_in_a_native_block(self):
         src = (
@@ -79,6 +122,10 @@ class TestBraceCounterStaysSilent:
 
     def test_brace_in_an_ivy_comment(self):
         src = "#lang ivy1.7\naction a = {\n    x := 1   # trailing }\n}\n"
+        assert "ivy.syntax.unmatchedBrace" not in _codes(src)
+
+    def test_brace_in_a_quoted_symbol(self):
+        src = '#lang ivy1.7\nobject o = {\n    after init { m := "{" }\n}\n'
         assert "ivy.syntax.unmatchedBrace" not in _codes(src)
 
 
@@ -96,6 +143,15 @@ class TestBraceCounterStillFires:
         src = "#lang ivy1.7\nobject o = {\n  <<< impl\n  int f(){}\n  >>>\n}\n}\n"
         assert _codes(src).count("ivy.syntax.unmatchedBrace") == 1
 
+    def test_a_brace_after_a_quoted_one_is_found_at_its_own_column(self):
+        src = '#lang ivy1.7\nattribute a = "{" }\n'
+        found = [
+            d
+            for d in check_structural_issues(src, "f.ivy")
+            if d.code == "ivy.syntax.unmatchedBrace"
+        ]
+        assert [(d.line, d.character) for d in found] == [(1, 18)]
+
 
 class TestActionBodyScanner:
     def test_a_commented_require_is_not_a_guard(self):
@@ -105,6 +161,31 @@ class TestActionBodyScanner:
 
     def test_a_real_require_still_guards(self):
         src = "#lang ivy1.7\naction a = {\n    require x > 0;\n    y := 1\n}\n"
+        assert "ivy.action.unguardedWrite" not in _codes(src)
+
+    def test_a_quoted_brace_does_not_end_the_body(self):
+        src = (
+            "#lang ivy1.7\naction a = {\n"
+            '    m := "}";\n    require x > 0;\n    y := 1\n}\n'
+        )
+        assert "ivy.action.unguardedWrite" not in _codes(src)
+
+    def test_a_quoted_opening_brace_does_not_run_the_body_on(self):
+        """A body that ran on would take the next action's guard for its own."""
+        src = (
+            '#lang ivy1.7\naction a = {\n    m := "{"\n}\n'
+            "action b = {\n    require x > 0;\n    y := 1\n}\n"
+        )
+        unguarded = [
+            d.line
+            for d in check_structural_issues(src, "f.ivy")
+            if d.code == "ivy.action.unguardedWrite"
+        ]
+        assert unguarded == [1]
+
+    def test_a_guard_word_inside_quotes_still_counts_as_a_guard(self):
+        """A known limit: only the brace counts read the text without its symbols."""
+        src = '#lang ivy1.7\naction a = {\n    m := "# require x"; y := 1\n}\n'
         assert "ivy.action.unguardedWrite" not in _codes(src)
 
 
@@ -123,6 +204,22 @@ class TestAfterInitScanner:
             "    r(X) := false\n"
             "}\n"
         )
+        assert "ivy.state.missingInit" not in _codes(src)
+
+    def test_a_quoted_brace_does_not_close_the_init_block(self):
+        src = (
+            "#lang ivy1.7\n"
+            "relation r(X:t)\n"
+            "after init {\n"
+            '    m := "}";\n'
+            "    r(X) := false\n"
+            "}\n"
+        )
+        assert "ivy.state.missingInit" not in _codes(src)
+
+    def test_an_assignment_inside_quotes_still_counts(self):
+        """A known limit: only the brace counts read the text without its symbols."""
+        src = '#lang ivy1.7\nrelation r(X:t)\nafter init { m := "# r := 1" }\n'
         assert "ivy.state.missingInit" not in _codes(src)
 
     def test_a_real_assignment_counts(self):

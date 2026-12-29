@@ -26,6 +26,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+import ivy.ivy_parser  # noqa: F401
 import pytest
 
 from ivy_lsp.core.indexer.include_resolver import IncludeResolver
@@ -95,8 +96,6 @@ class TestParserFallsBackOnUnloadableCallbackResult:
         Before the repair this raised ``module helper.ivy not found`` even
         though ``helper.ivy`` sat next to the including file.
         """
-        pytest.importorskip("ivy.ivy_parser")
-
         from ivy_lsp.core.parsing.parser_session import IvyParserWrapper
 
         (tmp_path / "helper.ivy").write_text("#lang ivy1.7\ntype helper_t\n")
@@ -119,8 +118,6 @@ class TestParserFallsBackOnUnloadableCallbackResult:
 
     def test_none_result_still_falls_back(self, tmp_path: Path) -> None:
         """The pre-existing ``None`` path is unchanged by the repair."""
-        pytest.importorskip("ivy.ivy_parser")
-
         from ivy_lsp.core.parsing.parser_session import IvyParserWrapper
 
         (tmp_path / "helper.ivy").write_text("#lang ivy1.7\ntype helper_t\n")

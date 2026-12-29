@@ -1,18 +1,20 @@
-"""A graph reader reads the graph build's status, and a failure past its cooldown is retried.
+"""Graph readers read the graph build's status; a failure past its cooldown is retried.
 
-The tool context reads the requirement graph's build status as it reads the model's. On the
-stdio MCP process a graph reader that finds a build running, or queued behind another build,
-answers at once; only the call that starts the build, or finds it queued behind the
-stored-index load, waits up to ``server.STORED_INDEX_LOAD_WAIT_SECONDS``. Each graph reader's
-not-ready answer says whether the build runs (INCOMPLETE ``still_computing``) or failed
-(ERROR ``model_not_ready``), and none advises ``ivy_index``. A Language Server's graph status
-reads ``building`` while it initialises, ``ready`` once it has, and a permanent failure when it
-ended with no workspace indexer. A transient failure whose cooldown has passed is retried by
-the next reader, on the model path as on the graph's; the builder reports a cooldown's
-remaining seconds rounded up, so ``retry_in_seconds`` reads 0 only once it has passed.
+The tool context reads the requirement graph's build status as it reads the model's. On
+the stdio MCP process a graph reader that finds a build running, or queued behind
+another build, answers at once; only the call that starts the build, or finds it queued
+behind the stored-index load, waits up to ``server.STORED_INDEX_LOAD_WAIT_SECONDS``.
+Each graph reader's not-ready answer says whether the build runs (INCOMPLETE
+``still_computing``) or failed (ERROR ``model_not_ready``), and none advises
+``ivy_index``. A Language Server's graph status reads ``building`` while it initialises,
+``ready`` once it has, and a permanent failure when it ended with no workspace indexer.
+Its model status reads ``ready`` too when initialisation left a pipeline and no model.
+A transient failure whose cooldown has passed is retried by the next reader, on the
+model path as on the graph's; the builder reports a cooldown's remaining seconds rounded
+up, so ``retry_in_seconds`` reads 0 only once it has passed.
 
-The helpers under test are imported inside each test that calls them, so a run on code that
-lacks them fails test by test.
+The helpers under test are imported inside each test that calls them, so a run on code
+that lacks them fails test by test.
 """
 
 from __future__ import annotations
@@ -34,31 +36,19 @@ from ivy_lsp.mcp.tools._helpers import (
     get_model_or_error,
     get_req_graph_within_build_wait,
 )
+from tests.helpers.gated_builds import assert_lands, loaded_state
 from tests.helpers.mcp_helpers import extract_text
-from tests.test_coverage_scope_reading import (
-    FRAME,
-    UNHELD,
-    _app_with_graph,
-    _mode,
-    quic_workspace,
+from tests.helpers.quic_coverage import FRAME, UNHELD, app_with_graph, coverage_mode
+from tests.helpers.stored_index_load import (
+    BOUND,
+    ROOMY_BOUND,
+    loading_state,
+    note_present_threads,
+    set_bound,
+    timed,
 )
-from tests.test_mcp_stored_index_load import (
-    _BOUND,
-    _ROOMY_BOUND,
-    _loading,
-    _note_present_threads,
-    _set_bound,
-    _timed,
-    make_state,
-    slow_load,
-)
-from tests.test_tool_call_build_wait import _lands, _loaded, gated
 
 pytestmark = pytest.mark.unit
-
-# Imported fixtures register under the names they are bound to here; listed so linters
-# keep them.
-_FIXTURES = (_note_present_threads, gated, make_state, quic_workspace, slow_load)
 
 _AT_ONCE = 0.2  # a reader that does not wait answers well inside this
 _COOLDOWN = 0.3  # a transient failure's shortened cooldown
@@ -69,7 +59,8 @@ _QUEUED = {"state": "queued", "behind": "semantic_model", "waited_s": 1.2}
 _FAILED = {"state": "failed", "error": "boom", "retry_in_seconds": 12}
 _PERMANENT = {"state": "failed", "error": "Permanent: no ivy", "permanent": True}
 
-# (status, outcome status, reason, the state's sentence, the advice that ends the answer)
+# (status, outcome status, reason, the state's sentence, the advice that ends the
+# answer)
 _NOT_READY = [
     pytest.param(
         _BUILDING,
@@ -83,7 +74,8 @@ _NOT_READY = [
         _QUEUED,
         oc.INCOMPLETE,
         "still_computing",
-        "The requirement graph's build is queued, waiting for the semantic_model build.",
+        "The requirement graph's build is queued, "
+        "waiting for the semantic_model build.",
         "Try again shortly.",
         id="queued",
     ),
@@ -114,6 +106,23 @@ _PHRASES = [
 ]
 
 
+@pytest.fixture
+def quic_workspace(quic_coverage_workspace):
+    """The quic folder of ``tests/helpers/quic_coverage.py``."""
+    return quic_coverage_workspace
+
+
+@pytest.fixture(autouse=True)
+def _note_present_threads():
+    yield from note_present_threads()
+
+
+@pytest.fixture
+def make_state(make_deferring_state):
+    """The state factory of ``tests/helpers/stored_index_load.py``."""
+    return make_deferring_state
+
+
 def _reading(ctx: ToolContext, status: dict) -> list:
     """Give *ctx* the graph status *status*; return the list of graph reads made."""
     reads: list = []
@@ -135,7 +144,7 @@ def _assert_typed(payload: dict, tool: str, status: str, reason: str) -> None:
     oc.validate(payload["outcome"])
 
 
-# --- each reader's answer, typed from the graph's status -------------------------------------
+# --- each reader's answer, typed from the graph's status ------------------------------
 
 
 @pytest.mark.asyncio
@@ -143,12 +152,12 @@ def _assert_typed(payload: dict, tool: str, status: str, reason: str) -> None:
 async def test_ivy_search_answers_from_the_graph_status(
     tmp_path, status, kind, reason, sentence, advice
 ):
-    from tests.test_ivy_search import _register_and_capture
+    from tests.helpers.search_tool import registered_search
 
     ctx = McpServerState(root=str(tmp_path)).build_tool_context()
     reads = _reading(ctx, status)
 
-    result = await _register_and_capture(ctx)(q="hold timer")
+    result = await registered_search(ctx)(q="hold timer")
 
     _assert_typed(result, "ivy_search", kind, reason)
     assert "results" not in result
@@ -164,13 +173,18 @@ async def test_ivy_search_answers_from_the_graph_status(
 async def test_ivy_analysis_answers_from_the_graph_status(
     tmp_path, status, kind, reason, sentence, advice
 ):
-    from tests.test_analysis_scope_reply import _context, _rel, _scope, _workspace
+    from tests.helpers.scope_analysis import (
+        analysed_scope,
+        demo_path,
+        demo_workspace,
+        graph_context,
+    )
 
-    root, _ = _workspace(tmp_path)
-    ctx = _context(root, None)
+    root, _ = demo_workspace(tmp_path)
+    ctx = graph_context(root, None)
     reads = _reading(ctx, status)
 
-    data = await _scope(ctx, _rel("stack_two"))
+    data = await analysed_scope(ctx, demo_path("stack_two"))
 
     _assert_typed(data, "ivy_analysis", kind, reason)
     assert "endpoint_mirrors" not in data
@@ -186,7 +200,7 @@ async def test_ivy_analysis_answers_from_the_graph_status(
 async def test_the_diagnostics_coverage_layer_names_the_graph_state(
     quic_workspace, status, phrase
 ):
-    app, ctx = _app_with_graph(quic_workspace, None)
+    app, ctx = app_with_graph(quic_workspace, None)
     _reading(ctx, status)
 
     result = await app.call_tool(
@@ -225,12 +239,16 @@ async def test_the_diagnostics_coverage_layer_names_the_graph_state(
 async def test_the_model_info_redirect_note_names_the_graph_state(
     tmp_path, status, redirect
 ):
-    from tests.test_model_info_redirect import _call, _register, _show_stub
+    from tests.helpers.model_info_tool import (
+        registered_model_info,
+        show_stub,
+        shown_model,
+    )
 
-    ivy_model_info, ctx = _register(tmp_path, AsyncMock(return_value=None))
+    ivy_model_info, ctx = registered_model_info(tmp_path, AsyncMock(return_value=None))
     ctx.get_req_graph_status = lambda: dict(status)
 
-    data = await _call(ivy_model_info, _show_stub())
+    data = await shown_model(ivy_model_info, show_stub())
 
     assert data["redirect"] == redirect
     assert "redirected_to" not in data
@@ -242,10 +260,10 @@ async def test_the_model_info_redirect_note_names_the_graph_state(
 async def test_a_placed_test_is_answered_from_the_graph_status_not_refused(
     quic_workspace, status, kind, reason, sentence, advice
 ):
-    app, ctx = _app_with_graph(quic_workspace, None)
+    app, ctx = app_with_graph(quic_workspace, None)
     reads = _reading(ctx, status)
 
-    data = await _mode(app, "stats", UNHELD)
+    data = await coverage_mode(app, "stats", UNHELD)
 
     _assert_typed(data, "ivy_coverage", kind, reason)
     assert "scope_reading" not in data
@@ -257,23 +275,23 @@ async def test_a_placed_test_is_answered_from_the_graph_status_not_refused(
 
 @pytest.mark.asyncio
 async def test_a_ready_status_with_no_graph_is_model_not_ready(tmp_path):
-    from tests.test_ivy_search import _register_and_capture
+    from tests.helpers.search_tool import registered_search
 
     ctx = McpServerState(root=str(tmp_path)).build_tool_context()
     reads = _reading(ctx, {"state": "ready"})
 
-    result = await _register_and_capture(ctx)(q="hold timer")
+    result = await registered_search(ctx)(q="hold timer")
 
     _assert_typed(result, "ivy_search", oc.ERROR, "model_not_ready")
     assert result["message"].startswith("The requirement graph is unavailable.")
     assert len(reads) == 2, "a ready status reads the graph through the two-step"
 
 
-# --- the stdio MCP process ---------------------------------------------------------------
+# --- the stdio MCP process ------------------------------------------------------------
 
 
 def test_the_stdio_graph_status_reads_queued_for_the_stored_index_load(make_state):
-    _, ctx = _loading(make_state)
+    _, ctx = loading_state(make_state)
 
     status = ctx.get_req_graph_status()
 
@@ -281,31 +299,31 @@ def test_the_stdio_graph_status_reads_queued_for_the_stored_index_load(make_stat
     assert status["waiting_for"] == server.WAITING_FOR_STORED_INDEX_LOAD
 
 
-def test_a_graph_reader_that_finds_a_graph_build_queued_behind_another_is_told_so_at_once(
+def test_a_graph_reader_whose_build_is_queued_behind_another_is_told_so_at_once(
     make_state, slow_load, gated, monkeypatch
 ):
-    _set_bound(monkeypatch, _BOUND)
-    state, ctx = _loaded(make_state, slow_load)
+    set_bound(monkeypatch, BOUND)
+    state, ctx = loaded_state(make_state, slow_load)
     assert asyncio.run(state.get_model_or_none(timeout=0)) is None
     assert gated.started["model"].wait(5)
     assert asyncio.run(state._graph_builder.get_or_wait(0)) is None
 
-    graph, took = _timed(get_req_graph_within_build_wait(ctx))
+    graph, took = timed(get_req_graph_within_build_wait(ctx))
 
     assert graph is None
     assert took < _AT_ONCE, took
     status = ctx.get_req_graph_status()
     assert status["state"] == "queued"
     assert status["behind"] == "semantic_model"
-    _lands(state, gated, "model")
-    _lands(state, gated, "graph")
+    assert_lands(state, gated, "model")
+    assert_lands(state, gated, "graph")
 
 
-# --- a failure, inside and past its cooldown ---------------------------------------------
+# --- a failure, inside and past its cooldown ------------------------------------------
 
 
 class _FailingOnce:
-    """Model and graph builds whose first run raises and whose later runs succeed at once."""
+    """Model and graph builds whose first run raises and later runs succeed at once."""
 
     def __init__(self, failure: type[Exception]) -> None:
         self.failure = failure
@@ -367,48 +385,48 @@ def _fail_first(state: McpServerState, kind: str) -> None:
 def test_a_model_failure_past_its_cooldown_is_retried_by_get_model_or_error(
     make_state, slow_load, failing_once, monkeypatch
 ):
-    _set_bound(monkeypatch, _ROOMY_BOUND)
-    state, ctx = _loaded(make_state, slow_load)
+    set_bound(monkeypatch, ROOMY_BOUND)
+    state, ctx = loaded_state(make_state, slow_load)
     _fail_first(state, "model")
     time.sleep(_COOLDOWN + _PAST)
     assert ctx.get_model_status()["retry_in_seconds"] == 0
 
-    (model, payload), took = _timed(get_model_or_error(ctx, "ivy_coverage"), 10.0)
+    (model, payload), took = timed(get_model_or_error(ctx, "ivy_coverage"), 10.0)
 
     assert payload is None, payload
     assert model is failing_once.results["model"]
     assert failing_once.calls["model"] == 2
-    assert took < _ROOMY_BOUND, took
+    assert took < ROOMY_BOUND, took
 
 
 def test_a_model_failure_past_its_cooldown_is_retried_by_get_model_if_ready(
     make_state, slow_load, failing_once, monkeypatch
 ):
-    _set_bound(monkeypatch, _ROOMY_BOUND)
-    state, ctx = _loaded(make_state, slow_load)
+    set_bound(monkeypatch, ROOMY_BOUND)
+    state, ctx = loaded_state(make_state, slow_load)
     _fail_first(state, "model")
     time.sleep(_COOLDOWN + _PAST)
 
-    model, took = _timed(get_model_if_ready(ctx), 10.0)
+    model, took = timed(get_model_if_ready(ctx), 10.0)
 
     assert model is failing_once.results["model"]
     assert failing_once.calls["model"] == 2
-    assert took < _ROOMY_BOUND, took
+    assert took < ROOMY_BOUND, took
 
 
 def test_a_graph_failure_past_its_cooldown_is_retried_by_the_next_reader(
     make_state, slow_load, failing_once, monkeypatch
 ):
-    _set_bound(monkeypatch, _ROOMY_BOUND)
-    state, ctx = _loaded(make_state, slow_load)
+    set_bound(monkeypatch, ROOMY_BOUND)
+    state, ctx = loaded_state(make_state, slow_load)
     _fail_first(state, "graph")
     time.sleep(_COOLDOWN + _PAST)
 
-    graph, took = _timed(get_req_graph_within_build_wait(ctx), 10.0)
+    graph, took = timed(get_req_graph_within_build_wait(ctx), 10.0)
 
     assert graph is failing_once.results["graph"]
     assert failing_once.calls["graph"] == 2
-    assert took < _ROOMY_BOUND, took
+    assert took < ROOMY_BOUND, took
 
 
 @pytest.mark.parametrize("kind", ["model", "graph"])
@@ -416,15 +434,15 @@ def test_a_failure_inside_its_cooldown_is_answered_at_once_without_a_retry(
     make_state, slow_load, monkeypatch, kind
 ):
     fake = _failing(monkeypatch, cooldown=None)  # the configured 30 s
-    _set_bound(monkeypatch, _BOUND)
-    state, ctx = _loaded(make_state, slow_load)
+    set_bound(monkeypatch, BOUND)
+    state, ctx = loaded_state(make_state, slow_load)
     _fail_first(state, kind)
 
     if kind == "model":
-        (answer, payload), took = _timed(get_model_or_error(ctx, "ivy_coverage"))
+        (answer, payload), took = timed(get_model_or_error(ctx, "ivy_coverage"))
         assert payload["outcome"]["reason"] == "model_not_ready"
     else:
-        answer, took = _timed(get_req_graph_within_build_wait(ctx))
+        answer, took = timed(get_req_graph_within_build_wait(ctx))
 
     assert answer is None
     assert took < _AT_ONCE, took
@@ -435,12 +453,12 @@ def test_a_permanent_graph_failure_is_answered_at_once_without_a_retry(
     make_state, slow_load, monkeypatch
 ):
     fake = _failing(monkeypatch, ImportError)
-    _set_bound(monkeypatch, _BOUND)
-    state, ctx = _loaded(make_state, slow_load)
+    set_bound(monkeypatch, BOUND)
+    state, ctx = loaded_state(make_state, slow_load)
     _fail_first(state, "graph")
     time.sleep(_COOLDOWN + _PAST)
 
-    graph, took = _timed(get_req_graph_within_build_wait(ctx))
+    graph, took = timed(get_req_graph_within_build_wait(ctx))
 
     assert graph is None
     assert took < _AT_ONCE, took
@@ -451,7 +469,7 @@ def test_the_stdio_graph_status_reads_a_permanent_failure(
     make_state, slow_load, monkeypatch
 ):
     _failing(monkeypatch, ImportError)
-    state, ctx = _loaded(make_state, slow_load)
+    state, ctx = loaded_state(make_state, slow_load)
     _fail_first(state, "graph")
 
     status = ctx.get_req_graph_status()
@@ -460,7 +478,24 @@ def test_the_stdio_graph_status_reads_a_permanent_failure(
     assert status["permanent"] is True
 
 
-# --- the cooldown's remaining seconds ----------------------------------------------------
+# --- the cooldown's remaining seconds -------------------------------------------------
+
+
+class _Clock:
+    """The builder's ``time``, moved by hand."""
+
+    def __init__(self) -> None:
+        self.now = 100.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+
+@pytest.fixture
+def clock(monkeypatch) -> _Clock:
+    moved = _Clock()
+    monkeypatch.setattr("ivy_lsp.infra.utils.lazy_builder.time", moved)
+    return moved
 
 
 def _failed_builder(cooldown: float):
@@ -475,9 +510,9 @@ def _failed_builder(cooldown: float):
     return builder
 
 
-def test_the_cooldown_left_is_reported_rounded_up():
+def test_the_cooldown_left_is_reported_rounded_up(clock):
     builder = _failed_builder(1.0)
-    builder._last_failure = time.monotonic() - 0.7  # 0.3 s of the cooldown left
+    clock.now += 0.7  # 0.3 s of the cooldown left
 
     status = builder.get_status()
 
@@ -485,9 +520,9 @@ def test_the_cooldown_left_is_reported_rounded_up():
     assert status["retry_in_seconds"] == 1
 
 
-def test_a_passed_cooldown_is_reported_as_zero():
+def test_a_passed_cooldown_is_reported_as_zero(clock):
     builder = _failed_builder(1.0)
-    builder._last_failure = time.monotonic() - 1.5
+    clock.now += 1.5
 
     assert builder.get_status()["retry_in_seconds"] == 0
 
@@ -517,21 +552,21 @@ async def test_a_failure_with_cooldown_left_is_refused_without_a_build_request(
     assert reads == []
 
 
-# --- a Language Server's sidecar ---------------------------------------------------------
+# --- a Language Server's sidecar ------------------------------------------------------
 
 
 def _lsp_server(tmp_path, *, initializing: bool, graph=None, indexer: bool = True):
     lsp_server = MagicMock()
-    lsp_server._workspace_context = None
-    lsp_server._semantic_model = object()
-    lsp_server._initializing = initializing
+    lsp_server.workspace_context = None
+    lsp_server.semantic_model = object()
+    lsp_server.initializing = initializing
     if indexer:
-        lsp_server._indexer._workspace_root = str(tmp_path)
-        lsp_server._indexer.requirement_graph = (
+        lsp_server.indexer.workspace_root = str(tmp_path)
+        lsp_server.indexer.requirement_graph = (
             graph if graph is not None else ScopedRequirementModel()
         )
     else:
-        lsp_server._indexer = None
+        lsp_server.indexer = None
     return lsp_server
 
 
@@ -539,6 +574,27 @@ def test_a_sidecar_graph_status_reads_building_while_the_server_initialises(tmp_
     ctx = ToolContext.from_lsp_server(_lsp_server(tmp_path, initializing=True))
 
     assert ctx.get_req_graph_status() == {"state": "building"}
+
+
+@pytest.mark.parametrize(
+    "model, initializing, pipeline, state",
+    [
+        pytest.param(object(), True, None, "ready", id="model"),
+        pytest.param(None, True, None, "building", id="initialising"),
+        pytest.param(None, False, object(), "ready", id="pipeline-without-model"),
+        pytest.param(None, False, None, "not_built", id="neither"),
+    ],
+)
+def test_a_sidecar_model_status_follows_the_servers_initialisation(
+    tmp_path, model, initializing, pipeline, state
+):
+    lsp_server = _lsp_server(tmp_path, initializing=initializing)
+    lsp_server.semantic_model = model
+    lsp_server.analysis_pipeline = pipeline
+
+    ctx = ToolContext.from_lsp_server(lsp_server)
+
+    assert ctx.get_model_status() == {"state": state}
 
 
 def test_a_sidecar_graph_status_reads_ready_once_initialisation_ended(tmp_path):
@@ -567,10 +623,10 @@ def test_a_sidecar_with_no_indexer_once_initialised_reads_a_permanent_failure(tm
 async def test_a_sidecar_search_while_the_server_initialises_is_still_computing_at_once(
     tmp_path,
 ):
-    from tests.test_ivy_search import _register_and_capture
+    from tests.helpers.search_tool import registered_search
 
     ctx = ToolContext.from_lsp_server(_lsp_server(tmp_path, initializing=True))
-    search = _register_and_capture(ctx)
+    search = registered_search(ctx)
 
     started = time.monotonic()
     result = await search(q="hold timer")

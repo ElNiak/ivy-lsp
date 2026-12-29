@@ -1,30 +1,44 @@
 """Workspace management tool: ivy_workspace.
 
-Allows switching the active protocol workspace at runtime, which controls
-scoped symbol resolution, diagnostic filtering, and coverage tools.
+Sets the protocol or test a session works on. Replies name that scope, include-name
+collisions are ranked by it, and it chooses the model ``ivy_rfc`` shows. Calls go to a
+Language Server, which reads its scope alone, only while it started with the same one.
 """
 
 from __future__ import annotations
 
-import logging
 import os
-from typing import Any, Literal
+from dataclasses import replace
+from typing import Annotated, Any, Literal, get_args
 
-from ivy_lsp.mcp.tools import error_response, safe_tool
-from ivy_lsp.mcp.tools._helpers import files_honouring_exclude_paths
+from pydantic import Field
 
-logger = logging.getLogger(__name__)
+from ivy_lsp.infra.observability import get_logger
+from ivy_lsp.mcp import outcome as _outcome
+from ivy_lsp.mcp.tools import (
+    error_response,
+    file_not_found,
+    invalid_argument,
+    safe_tool,
+)
+from ivy_lsp.mcp.tools._helpers import (
+    _typed,
+    files_honouring_exclude_paths,
+    validated_path_or_error,
+)
+
+logger = get_logger(__name__)
 
 
 def protocols_summary(ctx: Any) -> dict[str, dict[str, Any]] | None:
     """Summarise every protocol directory for ``ivy_workspace`` and ``ivy_status``.
 
-    One entry per non-hidden directory under ``protocol-testing/``: ``files``
+    One entry per protocol directory under ``protocol-testing/``: ``files``
     counts the ``find_ivy_files`` results under it with ``exclude_paths``
     honoured (0 when the context has no ``find_ivy_files``), and ``status`` is a live
     ``IndexBuilder.check_status`` -- ``fresh``, ``stale_minor``,
-    ``stale_major`` or ``empty``. A source-less directory is listed, never
-    hidden.
+    ``stale_major`` or ``empty``. A directory in which a build finds no source is
+    listed, never hidden.
 
     Args:
         ctx: A tool context with ``root`` and, optionally, ``find_ivy_files``.
@@ -70,48 +84,103 @@ def protocols_summary(ctx: Any) -> dict[str, dict[str, Any]] | None:
     return summary
 
 
+_TOOL = "ivy_workspace"
+
+_WorkspaceAction = Literal["set", "get", "list", "clear"]
+
+
 def register_workspace_tools(mcp: Any, ctx: Any) -> None:
     """Register workspace management MCP tools."""
 
     @mcp.tool()
     @safe_tool(ctx=ctx)
     async def ivy_workspace(
-        action: Literal["set", "get", "list", "clear"],
-        group: str | None = None,
-        relative_path: str | None = None,
-        roles: str | None = None,
+        action: Annotated[
+            _WorkspaceAction,
+            Field(
+                description='"set" chooses the scope, "get" shows it, "list" shows '
+                'what can be chosen, "clear" removes it. The other '
+                'parameters belong to "set".'
+            ),
+        ],
+        group: Annotated[
+            str | None,
+            Field(
+                description='For action="set": a group\'s name, as action="list" '
+                'gives it (e.g. "quic"). ivy_rfc then shows the model of '
+                "its protocol folder, and none for a group over several "
+                "folders. Mutually exclusive with relative_path; one of "
+                "the two is needed."
+            ),
+        ] = None,
+        relative_path: Annotated[
+            str | None,
+            Field(
+                description='For action="set": one .ivy test file, relative to the '
+                "workspace root or to its protocol-testing/. A file found "
+                "in no layer clears the scope (success true, active_layers "
+                "empty). The scope is every layer of the test's group; "
+                "when no group holds it, its own layer. In both cases "
+                "ivy_rfc shows the model of that test and the files it "
+                "includes, but only while a Language Server with the same "
+                "scope runs; for a group it needs none. Mutually exclusive "
+                "with group."
+            ),
+        ] = None,
+        roles: Annotated[
+            str | None,
+            Field(
+                description='For action="set" with group: comma-separated role '
+                'filter (e.g. "client,server"). The filter is recorded '
+                "but not yet applied: the workspace does not narrow by "
+                "role, and the reply's roles line says so. Refused with "
+                "relative_path."
+            ),
+        ] = None,
     ) -> dict:
-        """Controls which protocol layers are in scope for verification, diagnostics, and coverage tools.
+        """Sets or shows the protocol or test this session works on.
 
-        Responses are trimmed to novel information only (echoed input params
-        are omitted). Success paths return ``{"success": True, ...}``; failures
-        go through ``error_response()``.
+        It can also list the groups to choose from and clear the scope.
 
-        Modes (return shapes):
+        Use it when the work is on one protocol of several, or to see which groups and \
+protocols the workspace has.
+
+        Actions:
+        - set: scope to one group of layers, or to the group that holds one test. \
+Choose it before work on one protocol.
+        - get: the scope in force and who set it. Choose it when a reply names a scope \
+you did not choose.
+        - list: the groups, and each protocol's file count and stored-index status. \
+Choose it to find a group's name.
+        - clear: scope to every layer again. Choose it when the work leaves the \
+protocol.
+
+        Replies (a refusal names the argument at fault, or what the workspace lacks):
         - set: {success, active_layers, files_in_scope, roles?, note?}
-        - get: {success, active_group, active_layers, active_tests, granularity, set_by, source?, note?, roles?}
-        - list: {success, active_group, available_groups, protocols: {dir: {files, status}}}
+        - get: {success, active_group, active_layers, active_tests, granularity, \
+set_by, source?, note?, roles?}
+        - list: {success, active_group, available_groups, protocols: {dir: {files, \
+status}}}
         - clear: {success, note?}
 
-        The selection is this session's own: other sessions never change it, and a resumed session keeps it, a clear included. A session that has chosen none has the starting workspace (set_by "starting_workspace"; source names where it is set).
+        What a scope changes: replies name its group, ivy_diagnostics mode=collisions \
+ranks by it, ivy_rfc shows its model beside a section, and ivy_workflow_state \
+without protocol shows the workflow of the group's protocol folder. A Language Server \
+keeps the scope it started with. While that is the same, calls that read the model go \
+to it, and cover the scope's files and those its tests include; otherwise this server \
+answers, over the whole workspace.
 
-        Set workspace before running ivy_coverage or ivy_diagnostics to scope results to a specific test.
+        The selection is this session's own: other sessions never change it, and a \
+resumed session keeps it, a clear included. A session that has chosen none has the \
+starting workspace (set_by "starting_workspace"; source names where it is set).
 
-        Args:
-            action: One of "set", "get", "list", or "clear".
-            group: For action="set": workspace group name (e.g. "quic").
-                Mutually exclusive with relative_path.
-            relative_path: For action="set": a specific .ivy test file to scope
-                to. Mutually exclusive with group. These were once one
-                ``target`` parameter whose meaning was decided by sniffing for
-                a ".ivy" suffix, which made a group named with that suffix
-                unreachable and gave a misspelled group name a confusing error.
-            roles: For action="set": comma-separated role filter
-                (e.g. "client,server"). The filter is recorded but not yet
-                applied: the workspace does not narrow by role, and the
-                reply's ``roles`` line says so. Rejected alongside
-                relative_path, which is already a single-file scope.
+        To narrow one answer to a protocol or a test, set nothing: pass protocol or \
+relative_path to ivy_coverage or ivy_visualize. For the workflow in progress, use \
+ivy_workflow_state.
         """
+        server = getattr(ctx, "_lsp_server_ref", None)
+        if server is not None and action in ("set", "clear"):
+            return _choice_refused(action)
         if action == "set":
             return await _handle_set(ctx, group, relative_path, roles)
         elif action == "get":
@@ -121,9 +190,38 @@ def register_workspace_tools(mcp: Any, ctx: Any) -> None:
         elif action == "clear":
             return _handle_clear(ctx)
         else:
-            return error_response(
-                f"Unknown action '{action}'. " "Valid actions: set, get, list, clear."
+            return invalid_argument(
+                _TOOL,
+                f"Unknown action '{action}'. "
+                f"Valid actions: {', '.join(get_args(_WorkspaceAction))}.",
             )
+
+
+def _choice_refused(action: str) -> dict:
+    """Refuse a choice of workspace on the port of a Language Server.
+
+    The server has one include resolver for its editor and every client of the port,
+    and one session's choice would narrow it for them all.
+    """
+    return invalid_argument(
+        _TOOL,
+        f"action='{action}' is not taken here: this port belongs to a Language "
+        "Server, which serves each of its clients from the workspace that it started "
+        "with. Nothing was changed. Choose a workspace with ivy_workspace of your "
+        "session's own MCP server; action='get' and 'list' name the one held here.",
+    )
+
+
+def _selection_held_by(server: Any) -> Any:
+    """Read the selection a Language Server holds, as its ``/health`` states it.
+
+    Returns:
+        Its ``ActiveWorkspace``; None before the server has restored one.
+    """
+    context = getattr(server, "workspace_context", None)
+    if not getattr(context, "selection_restored", False):
+        return None
+    return context.active_workspace
 
 
 def _roles_note(roles: list[str]) -> str:
@@ -150,15 +248,17 @@ async def _handle_set(
     role_list: list[str] = []
 
     if group and relative_path:
-        return error_response(
+        return invalid_argument(
+            _TOOL,
             "action='set' takes either 'group' or 'relative_path', not both: "
             f"a group ({group!r}) is a set of layers and a relative_path "
             f"({relative_path!r}) is one test file, so there is no scope that "
-            "satisfies both."
+            "satisfies both.",
         )
     if not group and not relative_path:
-        return error_response(
-            "action='set' requires either a 'group' or a 'relative_path' " "parameter."
+        return invalid_argument(
+            _TOOL,
+            "action='set' requires either a 'group' or a 'relative_path' parameter.",
         )
 
     if relative_path:
@@ -169,34 +269,59 @@ async def _handle_set(
         # dropping `roles` and returning workspace-wide diagnostics — that
         # silent drop misled callers expecting role-pair scoping.
         if roles:
-            return error_response(
+            return invalid_argument(
+                _TOOL,
                 "ivy_workspace(action='set', relative_path=..., roles=...) "
                 "is not supported: 'roles' narrows a workspace group, but a "
                 f"specific test file ({relative_path!r}) is already a "
                 "single-file scope. Either omit 'roles' to scope to the test "
                 "file's owning group, or pass group=<group_name> with 'roles' "
-                "to narrow the group."
+                "to narrow the group.",
             )
+        abs_path, refusal = validated_path_or_error(ctx, relative_path, _TOOL)
+        if refusal is not None:
+            return refusal
+        assert abs_path is not None
+        if not os.path.isfile(abs_path):
+            return file_not_found(_TOOL, f"File not found: {relative_path}")
 
         file_to_layer = {}
         if ctx.include_resolver is not None and hasattr(
-            ctx.include_resolver, "_file_to_layer"
+            ctx.include_resolver, "file_to_layer"
         ):
-            file_to_layer = ctx.include_resolver._file_to_layer
+            file_to_layer = ctx.include_resolver.file_to_layer
 
+        # The layer map holds absolute paths; the selection keeps the caller's
+        # name, which every tool reads from the workspace root.
         ws = ActiveWorkspace.from_test_file(
-            test_file=relative_path,
+            test_file=abs_path,
             file_to_layer=file_to_layer,
             workspace_groups=ctx.workspace_groups,
         )
+        if ws.active_tests:
+            ws = replace(ws, active_tests=[relative_path])
     else:
         # Look up group in workspace_groups
         groups = ctx.workspace_groups
+        if not groups:
+            # No other name would do, so the argument is not at fault.
+            return _typed(
+                error_response(
+                    f"Unknown workspace group '{group}': this workspace has no "
+                    "groups. They are declared under workspace_groups in "
+                    ".ivyworkspace; without them, each protocol's folder under "
+                    "protocol-testing/ is the group of the layers that lie in it. The "
+                    "server reads .ivyworkspace when it starts."
+                ),
+                _TOOL,
+                _outcome.ERROR,
+                "environment_missing",
+            )
         if group not in groups:
-            available = sorted(groups.keys()) if groups else []
-            return error_response(
+            return invalid_argument(
+                _TOOL,
                 f"Unknown workspace group '{group}'. "
-                f"Available groups: {', '.join(available) if available else '(none)'}."
+                f"Available groups: {', '.join(sorted(groups))}.",
             )
 
         layers = set(groups[group])
@@ -208,6 +333,12 @@ async def _handle_set(
             granularity = "role_pair"
             # Filter active_tests by role names (future: use role metadata)
             role_list = [r.strip() for r in roles.split(",") if r.strip()]
+            if not role_list:
+                return invalid_argument(
+                    _TOOL,
+                    f"Invalid 'roles' {roles!r}: it takes comma-separated role "
+                    "names, such as 'client,server'.",
+                )
             # Role filtering of tests would use file naming conventions;
             # for now we store the role filter in active_tests as metadata
             active_tests = [f"role:{r}" for r in role_list]
@@ -239,9 +370,9 @@ async def _handle_set(
     # Compute files_in_scope for the response
     files_in_scope = 0
     if ctx.include_resolver is not None and hasattr(
-        ctx.include_resolver, "_file_to_layer"
+        ctx.include_resolver, "file_to_layer"
     ):
-        file_to_layer = ctx.include_resolver._file_to_layer
+        file_to_layer = ctx.include_resolver.file_to_layer
         files_in_scope = sum(
             1 for layer in file_to_layer.values() if layer in ws.active_layers
         )
@@ -277,13 +408,15 @@ def _keep_for_session(ctx: Any, ws: Any) -> bool:
     """
     from ivy_lsp.core.workspace.active_workspace import selection_file_path
     from ivy_lsp.infra.observability.session import pinned_session_id
+    from ivy_lsp.infra.utils.private_files import close_to_owner, make_private_folder
 
     session_id = pinned_session_id()
     if not session_id:
         return False
     path = selection_file_path(session_id, ctx.root)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    make_private_folder(path.parent)
     ws.save(str(path))
+    close_to_owner(path)
     return True
 
 
@@ -294,7 +427,18 @@ def _handle_get(ctx: Any) -> dict:
         restore_session_selection,
     )
 
-    ws = ctx.active_workspace
+    server = getattr(ctx, "_lsp_server_ref", None)
+    ws = ctx.active_workspace if server is None else _selection_held_by(server)
+    if ws is None and server is not None:
+        return {
+            "success": True,
+            "active_group": None,
+            "active_layers": [],
+            "active_tests": [],
+            "granularity": "none",
+            "set_by": None,
+            "note": "This Language Server has not taken a workspace yet.",
+        }
     if ws is None:
         # The start restores a selection into the context; a context built
         # without that start restores it here, by the same rule.
@@ -332,7 +476,8 @@ def _handle_get(ctx: Any) -> dict:
 
 def _handle_list(ctx: Any) -> dict:
     """Handle action='list' for ivy_workspace."""
-    ws = ctx.active_workspace
+    server = getattr(ctx, "_lsp_server_ref", None)
+    ws = ctx.active_workspace if server is None else _selection_held_by(server)
     active_group = ws.active_group if ws is not None else None
 
     reply = {

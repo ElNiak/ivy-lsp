@@ -2,6 +2,8 @@
 
 from unittest.mock import MagicMock
 
+from tests.helpers.layered_workspace import staged_layers
+
 
 def test_ivy_status_capabilities_includes_staging_health_from_lazy_resolver():
     """When include_resolver is available via lazy lookup, staging_health appears."""
@@ -23,7 +25,7 @@ def test_ivy_status_capabilities_includes_staging_health_from_lazy_resolver():
     mock_indexer = MagicMock()
     mock_indexer.resolver = mock_resolver
     mock_server = MagicMock()
-    mock_server._indexer = mock_indexer
+    mock_server.indexer = mock_indexer
     ctx._lsp_server_ref = mock_server
 
     assert ctx.include_resolver is mock_resolver
@@ -42,31 +44,18 @@ def test_ivy_status_capabilities_no_staging_health_when_no_resolver():
     assert ctx.include_resolver is None
 
 
-def test_staging_health_collision_breakdown():
+def test_staging_health_collision_breakdown(tmp_path):
     """staging_health returns intra/cross-layer collision counts."""
-    from ivy_lsp.core.indexer.include_resolver import IncludeResolver
-
-    resolver = IncludeResolver("/tmp/fake")
-    # Simulate staged state with collisions
-    resolver._staged_files = {"a.ivy": "/tmp/a.ivy", "b.ivy": "/tmp/b.ivy"}
-    resolver._collision_map = {
-        "a.ivy": ["/tmp/layer1/a.ivy", "/tmp/layer2/a.ivy"],  # cross-layer
-        "b.ivy": ["/tmp/layer1/b.ivy", "/tmp/layer1/b2.ivy"],  # intra-layer
-    }
-    resolver._file_to_layer = {
-        "/tmp/layer1/a.ivy": "quic",
-        "/tmp/layer2/a.ivy": "apt",
-        "/tmp/layer1/b.ivy": "quic",
-        "/tmp/layer1/b2.ivy": "quic",
-    }
-    resolver._partition_staging = {
-        "quic": "/tmp/s/layer_quic",
-        "apt": "/tmp/s/layer_apt",
-    }
-    resolver._file_to_partition = dict(resolver._file_to_layer)
-    resolver._staging_dir = "/tmp/fake_staging"
+    _ws, resolver = staged_layers(
+        tmp_path,
+        {
+            "quic": ([], ["a.ivy", "b.ivy", "more/b.ivy"]),
+            "apt": ([], ["a.ivy"]),
+        },
+    )
 
     health = resolver.staging_health()
+    resolver.cleanup_staging()
     assert health["collisions"] == 2  # total (backward compat)
     assert health["intra_layer_collisions"] == 1  # b.ivy only
     assert health["cross_layer_collisions"] == 1  # a.ivy only

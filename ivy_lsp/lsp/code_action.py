@@ -3,7 +3,10 @@
 Provides quick-fix code actions for known diagnostic codes:
 - ``ivy.syntax.missingLangHeader``: Insert ``#lang ivy1.7`` at the top
 - ``ivy.syntax.unmatchedBrace``: Remove offending `}` or append matching `}` at EOF
-- ``ivy.module.unresolvedInclude``: Remove the offending include line
+- ``ivy.include.nearMiss``: Replace the include's name with the one the
+  diagnostic's data suggests
+- ``ivy.module.unresolvedInclude`` and ``ivy.include.nearMiss``: Remove the
+  offending include line
 - ``ivy.action.noMonitor``: Insert a skeleton ``after`` monitor block for the
   action the diagnostic's data names, where the action's declaration ends,
   naming the action as the declaration's own scope writes it
@@ -14,22 +17,18 @@ Provides quick-fix code actions for known diagnostic codes:
 from __future__ import annotations
 
 import asyncio
-import logging
 import re
 from typing import List, NamedTuple, Optional, Sequence, Tuple
 
 from lsprotocol import types as lsp
 
-from ivy_lsp.core.analysis.lexer_requirement_extractor import (
-    Scope,
-    _find_matching_rcb,
-    _read_dotted_name,
-    token_scopes,
-)
-from ivy_lsp.core.parsing.token_stream import tokenize_ivy
+from ivy_lsp.core.analysis.lexer_requirement_extractor import _read_dotted_name
+from ivy_lsp.core.parsing.object_scopes import Scope, token_scopes
+from ivy_lsp.core.parsing.token_stream import closing_bracket, tokenize_ivy
+from ivy_lsp.infra.observability import get_logger
 from ivy_lsp.infra.utils.position_utils import make_range, offset_to_position
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class _Tokens(NamedTuple):
@@ -77,7 +76,25 @@ def compute_code_actions(
                 )
             )
 
-        elif code == "ivy.module.unresolvedInclude":
+        elif code in ("ivy.module.unresolvedInclude", "ivy.include.nearMiss"):
+            # The range of either code is the include's name.
+            data = diag.data if isinstance(diag.data, dict) else {}
+            suggestion = data.get("suggestion")
+            if suggestion:
+                actions.append(
+                    lsp.CodeAction(
+                        title=f"Replace with '{suggestion}'",
+                        kind=lsp.CodeActionKind.QuickFix,
+                        diagnostics=[diag],
+                        edit=lsp.WorkspaceEdit(
+                            changes={
+                                uri: [
+                                    lsp.TextEdit(range=diag.range, new_text=suggestion)
+                                ]
+                            }
+                        ),
+                    )
+                )
             lines = source.split("\n")
             line_no = diag.range.start.line
             if line_no < len(lines):
@@ -221,7 +238,9 @@ def compute_code_actions(
                 snippet = "\n" + "}\n" * unclosed_count
                 actions.append(
                     lsp.CodeAction(
-                        title=f"Append {unclosed_count} closing brace(s) at end of file",
+                        title=(
+                            f"Append {unclosed_count} closing brace(s) at end of file"
+                        ),
                         kind=lsp.CodeActionKind.QuickFix,
                         diagnostics=[diag],
                         edit=lsp.WorkspaceEdit(
@@ -367,7 +386,7 @@ def _declaration_end(tokens: list, after: int) -> int:
     last = after - 1
     following = after
     if following < len(tokens) and tokens[following].type == "LPAREN":
-        close = _matching_paren(tokens, following)
+        close = closing_bracket(tokens, following)
         if close is None:
             return last
         last, following = close, close + 1
@@ -376,7 +395,7 @@ def _declaration_end(tokens: list, after: int) -> int:
         and tokens[following].type == "RETURNS"
         and tokens[following + 1].type == "LPAREN"
     ):
-        close = _matching_paren(tokens, following + 1)
+        close = closing_bracket(tokens, following + 1)
         if close is None:
             return last
         last, following = close, close + 1
@@ -385,22 +404,10 @@ def _declaration_end(tokens: list, after: int) -> int:
         and tokens[following].type == "EQ"
         and tokens[following + 1].type == "LCB"
     ):
-        body_end = _find_matching_rcb(tokens, following + 1)
+        body_end = closing_bracket(tokens, following + 1)
         if body_end is not None:
             return body_end
     return last
-
-
-def _matching_paren(tokens: list, open_index: int) -> Optional[int]:
-    depth = 0
-    for index in range(open_index, len(tokens)):
-        if tokens[index].type == "LPAREN":
-            depth += 1
-        elif tokens[index].type == "RPAREN":
-            depth -= 1
-            if depth == 0:
-                return index
-    return None
 
 
 def _in_scope(action_name: str, scopes: Tuple[Scope, ...]) -> str:

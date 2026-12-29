@@ -7,12 +7,14 @@ from unittest.mock import patch
 
 import pytest
 
+from ivy_lsp.mcp import outcome as oc
 from ivy_lsp.mcp.outcome import parse_reply_header
+from ivy_lsp.mcp.tools import formatters
 from ivy_lsp.mcp.tools.formatters import (
-    _format_generic,
     format_error,
     format_tool_body,
     format_tool_result,
+    has_formatter,
 )
 from tests.helpers.mcp_helpers import get_mcp_app
 from tests.helpers.pattern_fixtures import (
@@ -78,12 +80,12 @@ class TestFormatError:
         md = format_error(
             {
                 "success": False,
-                "message": "Docker setup failed (exit 1)",
-                "error_summary": "quic_packet.ivy:12: syntax error",
+                "message": "File not found: quic_packet.ivy",
+                "error_summary": "quic_frame.ivy:3: module quic_packet not found",
             }
         )
-        assert "Docker setup failed (exit 1)" in md
-        assert "quic_packet.ivy:12: syntax error" in md
+        assert "File not found: quic_packet.ivy" in md
+        assert "quic_frame.ivy:3: module quic_packet not found" in md
 
     def test_summary_is_not_repeated_when_it_is_the_message(self):
         md = format_error({"success": False, "error_summary": "boom"})
@@ -130,6 +132,7 @@ class TestFailureRouting:
                         "message": "invariant conn_established failed",
                     }
                 ],
+                "outcome": oc.make("ivy_verify", oc.FAIL, reason="check_failed"),
             },
         )
         assert "## Verification: FAIL" in out
@@ -140,10 +143,10 @@ class TestFailureRouting:
         """A `message` means there is no per-tool shape to render."""
         out = self._route(
             "ivy_verify",
-            {"success": False, "message": "Docker setup failed (exit 1)"},
+            {"success": False, "message": "File not found: quic_packet.ivy"},
         )
         assert "**Error**" in out
-        assert "Docker setup failed (exit 1)" in out
+        assert "File not found: quic_packet.ivy" in out
         assert "## Verification" not in out
 
     def test_failure_without_a_per_tool_formatter_goes_to_format_error(self):
@@ -151,7 +154,14 @@ class TestFailureRouting:
         assert "**Error**" in out
 
     def test_success_is_unaffected(self):
-        out = self._route("ivy_verify", {"success": True, "duration_seconds": 0.5})
+        out = self._route(
+            "ivy_verify",
+            {
+                "success": True,
+                "duration_seconds": 0.5,
+                "outcome": oc.make("ivy_verify", oc.PASS),
+            },
+        )
         assert "## Verification: PASS" in out
 
 
@@ -165,10 +175,8 @@ class TestTimeoutIsNotAFailure:
 
     Every payload here is routed through `_with_verify_outcome` exactly as the
     handler does, so the assertions exercise `compute_verify_outcome`. Calling
-    `_format_result` directly instead reaches the formatter's legacy branch --
-    which answers FAIL for any non-timeout `success: False` -- and that branch
-    is unreachable in production, so such a test cannot fail for the reason it
-    claims to be testing.
+    `_format_result` directly instead hands the formatter a dict with no
+    outcome, which no production path does and whose heading names no status.
     """
 
     def _route(self, data):
@@ -241,18 +249,16 @@ class TestTimeoutIsNotAFailure:
     def test_a_run_that_failed_to_load_renders_fail(self):
         """A missing module is a defect in the model, so the heading says FAIL.
 
-        The payload is the shape `run_ivy_check` really returns here: `success`
+        The payload is the shape a check really returns here: `success`
         cleared by the error diagnostic, and `check_results` present but empty
         because no isolate header was ever printed. That empty summary is what
-        made `run_aborted` answer True and label the run INCOMPLETE, whose
-        action is retry_with_budget -- and retrying a missing module helps
+        made `run_aborted` answer True and label the run INCOMPLETE, which
+        reads as a run worth retrying -- and retrying a missing module helps
         nobody.
 
         The earlier version of this test omitted `check_results`, a shape
-        `run_ivy_check` cannot produce. Without it the handler attaches no
-        outcome, the formatter falls to its legacy branch, and that branch says
-        FAIL for any non-timeout `success: False`. The test passed before the
-        defect existed and after it was introduced, so it could not fail.
+        a check cannot produce. Without it the handler attaches no
+        outcome, so nothing computes the verdict this test is about.
         """
         out = self._route(
             {
@@ -282,7 +288,19 @@ class TestTimeoutIsNotAFailure:
         assert "conn.ivy:27" in out
 
     def test_pass_is_unaffected(self):
-        out = self._route({"success": True, "duration_seconds": 0.4})
+        out = self._route(
+            {
+                "success": True,
+                "duration_seconds": 0.4,
+                "check_results": {
+                    "total": 2,
+                    "passed": 2,
+                    "failed": 0,
+                    "isolate_summary": [{"name": "conn", "passed": 2, "failed": 0}],
+                    "failed_checks": [],
+                },
+            }
+        )
         assert "## Verification: PASS" in out
 
 
@@ -319,7 +337,12 @@ class TestDispatch:
     def test_known_tool_dispatches(self):
         md = format_tool_result(
             "ivy_verify",
-            {"success": True, "duration_seconds": 1.23, "diagnostics": []},
+            {
+                "success": True,
+                "duration_seconds": 1.23,
+                "diagnostics": [],
+                "outcome": oc.make("ivy_verify", oc.PASS),
+            },
         )
         assert "Verification" in md
         assert "PASS" in md
@@ -334,49 +357,54 @@ class TestDispatch:
 
 
 # ---------------------------------------------------------------------------
-# _format_generic
+# The generic body
 # ---------------------------------------------------------------------------
+
+
+def _generic_body(data: dict) -> str:
+    """The body of a reply whose tool has no formatter of its own."""
+    return format_tool_body("a_tool_without_a_formatter", data)
 
 
 class TestFormatGeneric:
     """The body of a tool with no formatter of its own is markdown, not JSON."""
 
     def test_renders_scalars_as_key_value_lines(self):
-        md = _format_generic({"foo": "bar", "count": 42, "ok": True, "none": None})
+        md = _generic_body({"foo": "bar", "count": 42, "ok": True, "none": None})
         assert md == "**foo**: bar\n**count**: 42\n**ok**: True\n**none**: None"
 
     def test_strips_internal_fields(self):
-        md = _format_generic({"visible": 1, "_internal": 2})
+        md = _generic_body({"visible": 1, "_internal": 2})
         assert "visible" in md
         assert "_internal" not in md
 
     def test_leaves_out_what_the_reply_header_states(self):
-        md = _format_generic(
+        md = _generic_body(
             {"outcome": {"status": "PASS"}, "preserved_output": "x", "kept": 1}
         )
         assert md == "**kept**: 1"
 
     def test_a_list_of_flat_rows_is_a_table(self):
-        md = _format_generic({"rows": [{"a": 1, "b": "x|y"}, {"a": 2, "b": "z"}]})
+        md = _generic_body({"rows": [{"a": 1, "b": "x|y"}, {"a": 2, "b": "z"}]})
         assert md == "### rows\n| a | b |\n| --- | --- |\n| 1 | x\\|y |\n| 2 | z |"
 
     def test_any_other_list_is_a_bullet_list(self):
-        md = _format_generic({"names": ["a", "b"], "mixed": [{"a": 1}, {"b": 2}]})
+        md = _generic_body({"names": ["a", "b"], "mixed": [{"a": 1}, {"b": 2}]})
         assert md == "### names\n- a\n- b\n\n### mixed\n- a=1\n- b=2"
 
     def test_an_empty_list_says_none(self):
-        assert _format_generic({"rows": []}) == "### rows\n*(none)*"
+        assert _generic_body({"rows": []}) == "### rows\n*(none)*"
 
     def test_a_nested_dict_is_a_section_of_its_own(self):
-        md = _format_generic({"top": 1, "inner": {"deep": 2, "deeper": {"x": 3}}})
+        md = _generic_body({"top": 1, "inner": {"deep": 2, "deeper": {"x": 3}}})
         assert md == "**top**: 1\n\n### inner\n**deep**: 2\n\n#### deeper\n**x**: 3"
 
     def test_multi_line_text_is_a_code_block(self):
-        md = _format_generic({"log": "line one\nline two"})
+        md = _generic_body({"log": "line one\nline two"})
         assert md == "### log\n```\nline one\nline two\n```"
 
     def test_empty_dict(self):
-        assert _format_generic({}) == "*(no fields)*"
+        assert _generic_body({}) == "*(no fields)*"
 
 
 # ---------------------------------------------------------------------------
@@ -393,6 +421,7 @@ class TestVerifyFormatter:
                 "duration_seconds": 2.31,
                 "diagnostics": [],
                 "cached": True,
+                "outcome": oc.make("ivy_verify", oc.PASS),
             },
         )
         assert "## Verification: PASS" in md
@@ -415,6 +444,7 @@ class TestVerifyFormatter:
                 ],
                 "error_summary": "1 error found",
                 "counterexample_trace": "step 0: x = 0\nstep 1: x = 1",
+                "outcome": oc.make("ivy_verify", oc.FAIL, reason="check_failed"),
             },
         )
         assert "FAIL" in md
@@ -431,6 +461,7 @@ class TestVerifyFormatter:
                 "duration_seconds": 1.0,
                 "diagnostics": [],
                 "isolate": "quic_connection",
+                "outcome": oc.make("ivy_verify", oc.PASS),
             },
         )
         assert "quic_connection" in md
@@ -445,12 +476,12 @@ class TestVerifyFormatter:
                 "warnings": [
                     "verify_result not journalled: no active workflow for protocol bgp"
                 ],
+                "outcome": oc.make("ivy_verify", oc.PASS),
             },
         )
-        assert "### Warnings" in md
-        assert (
-            "- verify_result not journalled: no active workflow for protocol bgp" in md
-        )
+        said = "verify_result not journalled: no active workflow for protocol bgp"
+        assert md.count(said) == 1
+        assert f"> **Warning**: {said}" in md.splitlines()
 
 
 # ---------------------------------------------------------------------------
@@ -459,18 +490,121 @@ class TestVerifyFormatter:
 
 
 class TestCompileFormatter:
+    @pytest.mark.parametrize("status", ["PASS", "FAIL", "INCOMPLETE", "ERROR"])
+    @pytest.mark.parametrize("success", [True, False])
+    def test_the_heading_is_the_outcomes_status(self, success, status):
+        md = format_tool_result(
+            "ivy_compile", {"success": success, "outcome": {"status": status}}
+        )
+        assert f"## Compilation: {status}" in md.splitlines()
+
     def test_success(self):
         md = format_tool_result(
             "ivy_compile",
             {
                 "success": True,
+                "outcome": {"status": "PASS"},
                 "duration_seconds": 45.3,
                 "diagnostics": [],
                 "target": "test",
             },
         )
-        assert "Compilation: SUCCESS" in md
+        assert "## Compilation: PASS" in md
         assert "test" in md
+
+
+# ---------------------------------------------------------------------------
+# ivy_model_info
+# ---------------------------------------------------------------------------
+
+_SHOWN = {
+    "success": True,
+    "diagnostics": [],
+    "diagnostic_count": 0,
+    "error_summary": None,
+    "raw_output": "type t\nrelation r",
+    "duration_seconds": 0.5,
+}
+_SHOWN_HEADER = (
+    "**Outcome**: PASS\n"
+    "**Evidence**: none, 1 evaluated, 1 discharged, 0 refuted, 0 skipped\n"
+    "**Contract**: 1.0.0\n"
+    "**Success**: true\n"
+    "**Duration**: 0.50s\n"
+    "\n"
+    "## Model Info\n"
+)
+_SHOWN_MODEL = "\n```ivy\ntype t\nrelation r\n```"
+
+
+class TestModelInfoFormatter:
+    """The whole reply, so that what it shows and what it leaves out both count."""
+
+    def test_a_call_with_no_redirect_names_no_other_file(self):
+        md = format_tool_result("ivy_model_info", _SHOWN)
+        assert md == _SHOWN_HEADER + _SHOWN_MODEL
+
+    def test_a_redirect_names_both_files_above_the_model(self):
+        md = format_tool_result(
+            "ivy_model_info",
+            {
+                **_SHOWN,
+                "redirected_from": "minip/ping_time.ivy",
+                "redirected_to": "minip/ping_client_test.ivy",
+            },
+        )
+        assert md == (
+            _SHOWN_HEADER + "**Redirected**: ran on `minip/ping_client_test.ivy`, "
+            "which includes the file asked for, `minip/ping_time.ivy`\n" + _SHOWN_MODEL
+        )
+
+    @pytest.mark.parametrize(
+        "raw_output, shown",
+        [
+            ("b.ivy: line 3: error: unknown type: t", True),
+            ("", False),
+        ],
+        ids=["error text", "no text"],
+    )
+    def test_a_redirected_run_that_failed_claims_no_model(self, raw_output, shown):
+        """The error is the other file's, and no model stands below the line."""
+        md = format_tool_result(
+            "ivy_model_info",
+            {
+                **_SHOWN,
+                "success": False,
+                "raw_output": raw_output,
+                "redirected_from": "a.ivy",
+                "redirected_to": "b.ivy",
+            },
+        )
+        assert md.endswith(
+            "## Model Info\n"
+            "**Redirected**: ran on `b.ivy`, which includes the file asked for, "
+            "`a.ivy`" + (f"\n\n```ivy\n{raw_output}\n```" if shown else "")
+        )
+
+    @pytest.mark.parametrize(
+        "redirected",
+        [{}, {"redirected_from": "a.ivy", "redirected_to": "b.ivy"}],
+        ids=["shown as itself", "redirected"],
+    )
+    def test_a_deep_index_that_ended_early_is_said(self, redirected):
+        """Said with no redirect too: the lookup read what the index had read."""
+        md = format_tool_result(
+            "ivy_model_info",
+            {
+                **_SHOWN,
+                **redirected,
+                "deep_index_ended_early": {"reread": 0, "of": 2},
+            },
+        )
+        line = (
+            "**Deep index ended early**: 0 of 2 test entry points and "
+            "verification harnesses re-read\n"
+        )
+        assert md.endswith(line + _SHOWN_MODEL)
+        assert ("**Redirected**" in md) == bool(redirected)
 
 
 # ---------------------------------------------------------------------------
@@ -813,6 +947,18 @@ class TestCoverageFormatter:
         assert "MUST" in md
         assert "rfc9000:4.1:1" in md
 
+    def test_stats_says_what_the_user_said_of_the_read_backs(self):
+        """On stdio the text is all its reader gets."""
+        stats = {"total": 9, "covered": 6, "coverage_percent": 66.7}
+        counts = {"confirmed": 3, "disputed": 1, "unconfirmed": 2}
+        said = "Of these, by their read-backs: 3 confirmed, 1 disputed, 2 unconfirmed"
+
+        lines = format_tool_body("ivy_coverage", {**stats, **counts}).splitlines()
+
+        assert lines[lines.index("6/9 requirements covered") + 1] == said
+        # A result without the three says nothing of them.
+        assert "read-backs" not in format_tool_body("ivy_coverage", stats)
+
     def test_matrix_mode(self):
         md = format_tool_result(
             "ivy_coverage",
@@ -870,6 +1016,28 @@ class TestCoverageFormatter:
         assert "Coverage Gaps" in md
         assert "conn_state" in md
         assert "rfc9000:4.1" in md
+        assert "instance expansion" not in md
+
+    def test_gaps_marks_an_instance_expansion_and_names_it_in_full(self):
+        md = format_tool_result(
+            "ivy_coverage",
+            {
+                "summary": {"unguardedCount": 2, "unguardedExpansionCount": 1},
+                "unguardedStateVars": [
+                    {
+                        "name": name.rpartition(".")[2],
+                        "qualifiedName": name,
+                        "file": "quic.ivy",
+                        "expansion": expansion,
+                    }
+                    for name, expansion in (("own", False), ("v1.cnt", True))
+                ],
+            },
+        )
+        assert "**Unguarded state vars**: 2" in md
+        assert "**Of these, instance expansions (listed last)**: 1" in md
+        assert "| `own` | `quic.ivy` |" in md
+        assert "| `v1.cnt` (instance expansion) | `quic.ivy` |" in md
 
 
 # ---------------------------------------------------------------------------
@@ -951,8 +1119,8 @@ class TestManifestFormatter:
         )
         assert "Validation" in md
         assert "Issues found" in md
-        assert "[+]" in md
-        assert "[X]" in md
+        assert "| valid | `rfc9000.yaml` | — |" in md
+        assert "| invalid | `rfc9001.yaml` | Missing field |" in md
 
     def test_validate_prints_information_apart_from_warnings(self):
         md = format_tool_result(
@@ -970,12 +1138,26 @@ class TestManifestFormatter:
                 "all_valid": False,
             },
         )
-        lines = md.splitlines()
-        assert "  - t:1: text not found in section 1 of RFC9999" in lines
-        assert "  - (info) Source unrecorded" in lines
-        assert lines.index("  - (info) Source unrecorded") > lines.index(
-            "  - t:1: text not found in section 1 of RFC9999"
-        )
+        # The warning first, then the information, marked apart.
+        assert (
+            "| invalid | `protocol-testing/t/t_requirements.yaml` | "
+            "t:1: text not found in section 1 of RFC9999; (info) Source unrecorded |"
+        ) in md.splitlines()
+
+    @pytest.mark.parametrize("warnings", [["manifest left out, a: x"], []])
+    def test_refresh_prints_its_warnings(self, warnings):
+        reply = {
+            "rfc_source": "RFC9999",
+            "new_requirements_found": 1,
+            "current_manifest_ids": 1,
+            "by_level": {"MUST": 1},
+            "source_hash": "",
+        }
+        md = format_tool_body("ivy_manifest", {**reply, "warnings": warnings})
+        plain = format_tool_body("ivy_manifest", reply)
+        printed = [line for w in warnings for line in ("", f"> **Warning**: {w}", "")]
+        heading, *rest = plain.splitlines()
+        assert md.splitlines() == [heading, *printed, *rest]
 
 
 # ---------------------------------------------------------------------------
@@ -997,6 +1179,19 @@ def _assert_set_apart_from_the_table(md: str, line: str) -> None:
 def _assert_no_fallback(caplog) -> None:
     messages = [record.getMessage() for record in caplog.records]
     assert [m for m in messages if "falling back" in m] == []
+
+
+def _assert_a_formatter_for_each_mode(tool: str, modes: list[str]) -> None:
+    """Each mode's body opens with a heading of its own; another mode has none.
+
+    A reply that names its mode alone is enough: the generic body it would
+    otherwise get opens with no heading.
+    """
+    assert all(has_formatter(tool, {"mode": mode}) for mode in modes)
+    assert not has_formatter(tool, {"mode": "no_such_mode"})
+    openings = [format_tool_body(tool, {"mode": m}).splitlines()[0] for m in modes]
+    assert all(opening.startswith("## ") for opening in openings), openings
+    assert len(set(openings)) == len(modes), openings
 
 
 async def _render_patterns(tmp_path, caplog, args: dict) -> tuple[str, dict]:
@@ -1032,7 +1227,7 @@ def _analyze_reply(rows: int, **cut) -> dict:
         "success": True,
         "protocol": "bigp",
         "mode": "analyze",
-        "summary": {"monitors": cut.get("totalCount", rows)},
+        "summary": {"monitors": cut.get("patterns_total", rows)},
         "patterns": [
             {
                 "kind": "monitors",
@@ -1176,15 +1371,13 @@ class TestPatternsFormatter:
         _assert_set_apart_from_the_table(md, _SHOWING_FIFTY_OF_SIXTY_ROWS)
 
     def test_analyze_cut_by_the_size_cap_counts_every_row(self, caplog):
-        md = _render_reply(caplog, _analyze_reply(10, truncated=True, totalCount=3000))
+        md = _render_reply(caplog, _analyze_reply(10, patterns_total=3000))
 
         assert md.count("| monitors | `row") == 10
         _assert_set_apart_from_the_table(
             md, "*(showing 10 of 3000 rows; `pattern=<kind>` keeps one kind)*"
         )
-        none_kept = _render_reply(
-            caplog, _analyze_reply(0, truncated=True, totalCount=7)
-        )
+        none_kept = _render_reply(caplog, _analyze_reply(0, patterns_total=7))
         _assert_set_apart_from_the_table(
             none_kept, "*(showing 0 of 7 rows; `pattern=<kind>` keeps one kind)*"
         )
@@ -1214,11 +1407,9 @@ class TestPatternsFormatter:
         assert "**Issues**: 5 (1 error, 1 warning, 1 info, 1 notice, 1 hint)" in every
 
     def test_each_mode_resolves_to_a_distinct_formatter(self):
-        from ivy_lsp.mcp.tools.formatters import _FORMATTERS
-
-        entry = _FORMATTERS["ivy_patterns"]
-        assert set(entry) == {"analyze", "validate", "compare", "check", "scaffold"}
-        assert len(set(entry.values())) == 5
+        _assert_a_formatter_for_each_mode(
+            "ivy_patterns", ["analyze", "validate", "compare", "check", "scaffold"]
+        )
 
     def test_check_mode(self):
         md = format_tool_result(
@@ -1492,7 +1683,7 @@ def _build_graph_with_labels_unlike_ids():
         kind="ensure",
         formula_text="conn_state(C) := sending",
         line=15,
-        col=0,
+        start_col=0,
         file="/test/quic.ivy",
         monitor_action="act:send",
         mixin_kind="after",
@@ -1502,7 +1693,7 @@ def _build_graph_with_labels_unlike_ids():
         kind="require",
         formula_text="conn_state(C) = open",
         line=25,
-        col=0,
+        start_col=0,
         file="/test/quic.ivy",
         monitor_action="act:recv",
         mixin_kind="before",
@@ -1533,7 +1724,7 @@ def _build_graph_with_labels_unlike_ids():
             protocol="",
         )
     )
-    graph.add_edge(r_w.id, EdgeType.WRITES, "/conn_state")
+    graph.add_edge("/act:send", EdgeType.WRITES, "/conn_state")
     graph.add_edge(r_r.id, EdgeType.READS, "/conn_state")
     return graph
 
@@ -1549,9 +1740,9 @@ class TestVisualizeFormatter:
         ``reads`` edge joins the kept nodes.
         """
         from ivy_lsp.lsp.viz_graphs import handle_action_dependency_graph
-        from tests.test_visualization import _build_graph_with_shared_state, _FakeServer
+        from tests.helpers.graph_views import GraphServer, shared_state_graph
 
-        server = _FakeServer(_build_graph_with_shared_state())
+        server = GraphServer(shared_state_graph())
         result = handle_action_dependency_graph(
             server, {"includeStateVars": True, "maxItems": 2}
         )
@@ -1559,44 +1750,45 @@ class TestVisualizeFormatter:
         assert "## Action Dependencies" in md
         assert "**Nodes**: 2 of 3" in md
         assert "**Edges**: 1 of 3" in md
-        assert "- `conn_state` (stateVar)" in md
-        assert "- `recv_pkt` (action)" in md
-        assert "- `conn_state` -> `recv_pkt` (reads)" in md
+        assert "| `conn_state` | stateVar |" in md
+        assert "| `recv_pkt` | action |" in md
+        assert "| `conn_state` | `recv_pkt` | reads |" in md
         assert "`send_pkt`" not in md
-        assert "*(truncated)*" in md
+        # Its count row names the cut; no bare marker.
+        assert "*(truncated)*" not in md
 
     def test_dependencies_reads_label_not_id(self):
         from ivy_lsp.lsp.viz_graphs import handle_action_dependency_graph
-        from tests.test_visualization import _FakeServer
+        from tests.helpers.graph_views import GraphServer
 
-        server = _FakeServer(_build_graph_with_labels_unlike_ids())
+        server = GraphServer(_build_graph_with_labels_unlike_ids())
         result = handle_action_dependency_graph(server, {})
         md = _render_visualize("dependencies", result)
-        assert "`send_pkt` (action)" in md
-        assert "`recv_pkt` (action)" in md
-        assert "`send_pkt` -> `recv_pkt` via `conn_state`" in md
+        assert "| `send_pkt` | action |" in md
+        assert "| `recv_pkt` | action |" in md
+        assert "| `send_pkt` | `recv_pkt` | `conn_state` |" in md
         assert "act:send" not in md
 
     def test_state_machine(self):
         from ivy_lsp.lsp.viz_graphs import handle_state_machine_view
-        from tests.test_visualization import _build_graph_for_state_machine, _FakeServer
+        from tests.helpers.graph_views import GraphServer, state_machine_graph
 
-        server = _FakeServer(_build_graph_for_state_machine())
+        server = GraphServer(state_machine_graph())
         result = handle_state_machine_view(server, {})
         md = _render_visualize("state_machine", result)
         assert "## State Machine View" in md
         assert "**Nodes**: 2" in md
         assert "**Transitions**: 2" in md
-        assert "`conn_state` (state)" in md
-        assert "`conn_valid` (invariant)" in md
-        assert "`recv_pkt`: `conn_state` -> `conn_state`" in md
+        assert "| `conn_state` | state |" in md
+        assert "| `conn_valid` | invariant |" in md
+        assert "| `recv_pkt` | `conn_state` | `conn_state` |" in md
         assert "conn_state(C) = open" in md
 
     def test_state_machine_renders_totals(self):
         from ivy_lsp.lsp.viz_graphs import handle_state_machine_view
-        from tests.test_visualization import _build_graph_for_state_machine, _FakeServer
+        from tests.helpers.graph_views import GraphServer, state_machine_graph
 
-        server = _FakeServer(_build_graph_for_state_machine())
+        server = GraphServer(state_machine_graph())
         result = handle_state_machine_view(server, {"maxItems": 1})
         md = _render_visualize("state_machine", result)
         assert "**Nodes**: 1 of 2" in md
@@ -1605,23 +1797,21 @@ class TestVisualizeFormatter:
     def test_layers(self):
         """A layer's actions render sorted by name (engine-landing 60 Q11)."""
         from ivy_lsp.lsp.viz_graphs import handle_layered_overview
-        from tests.test_visualization import _build_graph, _FakeServer
+        from tests.helpers.graph_views import GraphServer, two_action_graph
 
-        server = _FakeServer(_build_graph())
+        server = GraphServer(two_action_graph())
         result = handle_layered_overview(server, {})
         md = _render_visualize("layers", result)
         assert "## Layered Overview" in md
-        assert "- **/test/quic.ivy**: 2 actions, 1 state vars, 2 requirements" in md
-        assert "actions: `recv_pkt`, `send_pkt`" in md
-        assert "state vars: `sent`" in md
+        assert "| `/test/quic.ivy` | 2 | 2: `recv_pkt`, `send_pkt` | 1: `sent` |" in md
 
     def test_layers_by_module_renders_total(self):
         """maxItems=1 keeps the first module key: ``other`` sorts before ``quic``."""
         from ivy_lsp.core.analysis.requirement_graph import ActionNode
         from ivy_lsp.lsp.viz_graphs import handle_layered_overview
-        from tests.test_visualization import _build_graph, _FakeServer
+        from tests.helpers.graph_views import GraphServer, two_action_graph
 
-        graph = _build_graph()
+        graph = two_action_graph()
         graph.add_action(
             ActionNode(
                 id="/close_conn",
@@ -1632,14 +1822,14 @@ class TestVisualizeFormatter:
                 protocol="",
             )
         )
-        server = _FakeServer(graph)
+        server = GraphServer(graph)
         result = handle_layered_overview(server, {"groupBy": "module", "maxItems": 1})
         md = _render_visualize("layers", result)
         assert "**Layers**: 1 of 2" in md
-        assert "- **other**: 1 actions, 0 state vars, 0 requirements" in md
-        assert "  - actions: `close_conn`" in md
+        assert "| `other` | 0 | 1: `close_conn` | 0 |" in md
         assert "**quic**" not in md
-        assert "*(truncated)*" in md
+        # Its count row names the cut; no bare marker.
+        assert "*(truncated)*" not in md
 
 
 # ---------------------------------------------------------------------------
@@ -1652,9 +1842,9 @@ class TestModelSummaryFormatter:
 
     def test_summary_table(self):
         from ivy_lsp.lsp.visualization import handle_model_summary_table
-        from tests.test_visualization import _build_graph, _FakeServer
+        from tests.helpers.graph_views import GraphServer, two_action_graph
 
-        server = _FakeServer(_build_graph())
+        server = GraphServer(two_action_graph())
         result = handle_model_summary_table(server, {})
         md = _render_visualize("summary", result)
         assert "## Model Summary" in md
@@ -1662,11 +1852,20 @@ class TestModelSummaryFormatter:
         assert "| `recv_pkt` | 0 | 0 | 0 |" in md
         assert "**Totals**: 2 actions, 2 requirements, 1 state vars, 0/0 RFC tags" in md
 
+    def test_summary_table_says_what_was_not_read(self):
+        from ivy_lsp.lsp.visualization import handle_model_summary_table
+        from tests.helpers.graph_views import GraphServer, two_action_graph
+
+        result = handle_model_summary_table(GraphServer(two_action_graph()), {})
+        result["warnings"] = ["Folder not searched for manifests: a cannot be read."]
+        md = _render_visualize("summary", result)
+        assert md.count("> **Warning**: Folder not searched for manifests: a") == 1
+
     def test_summary_table_renders_total_and_has_more(self):
         from ivy_lsp.lsp.visualization import handle_model_summary_table
-        from tests.test_visualization import _build_graph, _FakeServer
+        from tests.helpers.graph_views import GraphServer, two_action_graph
 
-        server = _FakeServer(_build_graph())
+        server = GraphServer(two_action_graph())
         result = handle_model_summary_table(server, {})
         # What the MCP layer's limit=1 adds on top of the handler's result.
         result["rows"] = result["rows"][:1]
@@ -1677,32 +1876,144 @@ class TestModelSummaryFormatter:
 
     def test_requirements(self):
         from ivy_lsp.lsp.visualization import handle_action_requirements
-        from tests.test_visualization import _build_graph, _FakeServer
+        from tests.helpers.graph_views import GraphServer, two_action_graph
 
-        server = _FakeServer(_build_graph())
+        server = GraphServer(two_action_graph())
         result = handle_action_requirements(server, {})
         md = _render_visualize("requirements", result)
         assert "## Action Requirements" in md
         assert "**`send_pkt`** (2 requirements)" in md
-        assert "- before: `require` conn_state(C) = open" in md
-        assert "- after: `ensure` sent(C, P)" in md
+        assert "| before | `require` | conn_state(C) = open |" in md
+        assert "| after | `ensure` | sent(C, P) |" in md
         assert "**`recv_pkt`** (0 requirements)" in md
+
+
+_A_WARNING = "protocol-testing/p/ is not searched: the project excludes it"
+
+
+@pytest.mark.parametrize(
+    ("tool", "reply"),
+    [
+        *(
+            ("ivy_visualize", {"mode": mode})
+            for mode in (
+                "dependencies",
+                "state_machine",
+                "layers",
+                "summary",
+                "requirements",
+            )
+        ),
+        ("ivy_visualize", {"mode": "requirements", "actions": [{"actionName": "a"}]}),
+        ("ivy_patterns", {"mode": "check"}),
+        ("ivy_patterns", {"mode": "analyze"}),
+        ("ivy_patterns", _analyze_reply(60)),
+        ("ivy_patterns", {"mode": "validate"}),
+        ("ivy_patterns", _validate_reply(60)),
+        ("ivy_patterns", {"mode": "compare"}),
+        ("ivy_patterns", {"mode": "scaffold"}),
+        ("ivy_quality", {"checks": [{"check": "a", "passed": True}]}),
+        ("ivy_quality", {"suggestions": []}),
+        ("ivy_quality", {"suggestions": [{"type": "uncovered_action", "name": "a"}]}),
+        ("ivy_analysis", {"mode": "includes", "file": "a.ivy", "includes": []}),
+        ("ivy_analysis", {"mode": "includes", "file": "a.ivy", "included_by": ["b"]}),
+        ("ivy_analysis", {"mode": "includes", "entry_points": ["a.ivy"]}),
+        ("ivy_analysis", {"mode": "includes", "files": {"a.ivy": {}}}),
+        ("ivy_analysis", {"mode": "scope", "file": "a.ivy"}),
+        ("ivy_status", {"mode": "capabilities", "cli_tools": {"ivyc": True}}),
+        ("ivy_status", {"mode": "health", "server": {"workspace": "/w"}}),
+        ("ivy_compile", {"error_summary": "no"}),
+        ("ivy_model_info", {"content": "object a = {}"}),
+        ("ivy_diagnostics", {"mode": "structural"}),
+        ("ivy_diagnostics", {"mode": "full", "layer_errors": [{"layer": "a"}]}),
+        ("ivy_diagnostics", {"mode": "collisions"}),
+        ("ivy_diagnostics", {"mode": "dashboard"}),
+        ("ivy_extract_requirements", {"requirements": [{"id": "rfc1:1"}]}),
+        ("ivy_extract_requirements", {"yaml": "requirements: {}"}),
+        ("ivy_iut_test", {"test_stdout": "no"}),
+        ("ivy_verify", {"cached": True, "counterexample_trace": "x = 0"}),
+        ("ivy_coverage", {"total": 2, "covered": 1, "uncovered_ids": ["r1"]}),
+        ("ivy_coverage", {"matrix": [{"id": "r1", "level": "MUST"}]}),
+        ("ivy_coverage", {"unguardedStateVars": [{"name": "a", "file": "a.ivy"}]}),
+        ("ivy_coverage", {"delta_direction": "improved", "recovered": ["r1"]}),
+        ("ivy_manifest", {"new_requirements_found": 1}),
+        ("ivy_workflow_state", {"entries": [{"event_id": "e1", "ts": "t"}]}),
+    ],
+)
+def test_a_warning_stands_under_the_heading(tool, reply):
+    """There a reply cut at its end still shows it; a blank line ends the quote."""
+    md = format_tool_body(tool, {**reply, "warnings": [_A_WARNING]})
+    plain = format_tool_body(tool, reply)
+
+    heading, rest = plain.split("\n", 1)
+    assert md == f"{heading}\n\n> **Warning**: {_A_WARNING}\n\n{rest}"
+
+
+@pytest.mark.parametrize(
+    "tool",
+    [
+        "ivy_index",
+        "ivy_search",
+        "ivy_propagation",
+        "ivy_rfc",
+        "ivy_readback",
+        "ivy_assumptions",
+        "ivy_workspace",
+    ],
+)
+def test_a_warning_opens_a_body_with_no_heading(tool):
+    """Wherever the result holds it: also the one that a server adds at the end."""
+    reply = {"text": "one\ntwo", "pairs": [{"a": 1}]}
+
+    md = format_tool_body(tool, {**reply, "warnings": [_A_WARNING, "b"]})
+
+    said = f"> **Warning**: {_A_WARNING}\n> **Warning**: b\n\n"
+    assert md == said + format_tool_body(tool, reply)
+
+
+def test_a_warning_stands_above_the_model_information_of_a_section():
+    block = {"requirements": [], "unlisted_total": 0}
+    reply = {"rfc": "4271", "model_information": block, "text": "one\ntwo"}
+
+    md = format_tool_body("ivy_rfc", {**reply, "warnings": [_A_WARNING]})
+
+    said = f"> **Warning**: {_A_WARNING}\n\n"
+    assert md == said + format_tool_body("ivy_rfc", reply)
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [{"total": 2, "covered": 1, "uncovered_ids": ["r1"]}, {"matrix": [{"id": "r1"}]}],
+    ids=["stats", "matrix"],
+)
+@pytest.mark.parametrize(
+    "tags, said",
+    [
+        (["rfc1:9"], "1 RFC tag has a warning"),
+        (["rfc1:9", "rfc1:8"], "2 RFC tags have a warning"),
+    ],
+)
+def test_the_table_of_tag_warnings_is_announced_under_the_heading(reply, tags, said):
+    """It stays last, for it can be long, and a cut takes the end of a body."""
+    row = {"kind": "coarse", "count": 1, "sites": [], "text": "is not exact."}
+    rows = [{"tag": tag, **row} for tag in tags]
+
+    md = format_tool_body("ivy_coverage", {**reply, "tag_warnings": rows})
+
+    where = "in the table Tag Warnings, the last of this reply (`tag_warnings`)"
+    line = f"> **Warning**: {said}, {where}."
+    assert md.splitlines()[1:4] == ["", line, ""]
+    assert md.index("r1") < md.index("### Tag Warnings")
+    assert md.count(line) == 1
 
 
 class TestVisualizeFormatterRegistry:
     def test_each_mode_resolves_to_a_distinct_formatter(self):
         """57 Q11: one formatter per mode, no shape-sniffing dispatcher."""
-        from ivy_lsp.mcp.tools.formatters import _FORMATTERS
-
-        entry = _FORMATTERS["ivy_visualize"]
-        assert set(entry) == {
-            "dependencies",
-            "state_machine",
-            "layers",
-            "summary",
-            "requirements",
-        }
-        assert len(set(entry.values())) == 5
+        _assert_a_formatter_for_each_mode(
+            "ivy_visualize",
+            ["dependencies", "state_machine", "layers", "summary", "requirements"],
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1779,3 +2090,115 @@ class TestPatternScaffoldFormatter:
                 "**Unfilled placeholders**: none\n"
                 "```ivy\n"
             ) in md
+
+
+# ---------------------------------------------------------------------------
+# A deep index that ended early, on each reply that carries it
+# ---------------------------------------------------------------------------
+
+_LONG = [f"rfc9000:{i}.{'x' * 80}" for i in range(200)]
+#: A tool and a reply of it whose body is long, as its handler returns it.
+_READINGS = {
+    "coverage stats": (
+        "ivy_coverage",
+        {"total": 200, "covered": 0, "uncovered_ids": _LONG},
+    ),
+    "coverage matrix": (
+        "ivy_coverage",
+        {"matrix": [{"id": rid, "level": "MUST"} for rid in _LONG]},
+    ),
+    "coverage gaps": (
+        "ivy_coverage",
+        {
+            "summary": {"totalRfcReqs": 1, "uncoveredRfcCount": 1},
+            "unguardedStateVars": [{"name": rid, "file": rid} for rid in _LONG],
+        },
+    ),
+    "coverage diff": (
+        "ivy_coverage",
+        {"delta_direction": "decreased", "delta_percent": -1.0, "new_gaps": _LONG},
+    ),
+    "coverage diff not compared": (
+        "ivy_coverage",
+        {
+            "current_scope_reading": {"read_as": "test_scope"},
+            "analysed": {"files": 1, "of": 2},
+            "warnings": _LONG,
+        },
+    ),
+    "analysis scope": (
+        "ivy_analysis",
+        {
+            "mode": "scope",
+            "file": "a.ivy",
+            "test_scope": None,
+            "endpoint_mirrors": _LONG,
+        },
+    ),
+    "analysis scope of a test": (
+        "ivy_analysis",
+        {
+            "mode": "scope",
+            "file": "a_test.ivy",
+            "test_scope": {"path": "a_test.ivy", "kind": "entry_point"},
+            "endpoint_mirrors": _LONG,
+        },
+    ),
+    "diagnostics": (
+        "ivy_diagnostics",
+        {"mode": "full", "diagnostics": [], "by_source": dict.fromkeys(_LONG, 1)},
+    ),
+    "diagnostics with an issue": (
+        "ivy_diagnostics",
+        {
+            "mode": "full",
+            "diagnostics": [
+                {
+                    "file": "a.ivy",
+                    "line": 3,
+                    "severity": "error",
+                    "code": "unused",
+                    "message": "bad",
+                    "source": "structural",
+                }
+            ],
+            "error_count": 1,
+            "by_source": dict.fromkeys(_LONG, 1),
+        },
+    ),
+    "search": (
+        "ivy_search",
+        {"query": "hold", "results": [{"id": rid} for rid in _LONG]},
+    ),
+    "search with a note": (
+        "ivy_search",
+        {
+            "query": "hold",
+            "results": [{"id": rid} for rid in _LONG],
+            "note": "None of the records in this scope carries an RFC description.",
+        },
+    ),
+}
+
+
+@pytest.mark.parametrize(("tool", "reply"), _READINGS.values(), ids=_READINGS)
+def test_a_reply_from_a_deep_index_that_ended_early_says_so(tool, reply):
+    """Once, in the words of the model listing, and before a long body is cut."""
+    line = (
+        "**Deep index ended early**: 1 of 2 test entry points and "
+        "verification harnesses re-read"
+    )
+    note = {"deep_index_ended_early": {"reread": 1, "of": 2}}
+    listing = format_tool_body("ivy_model_info", note)
+    said = format_tool_body(tool, {**reply, **note})
+    unsaid = format_tool_body(tool, reply)
+
+    assert line in listing.splitlines()
+    assert len(said) > 2000
+    assert said[:500].splitlines().count(line) == 1
+    # Nothing else of the reply changes.
+    assert said.replace(line + "\n", "", 1) == unsaid
+
+
+def test_the_package_offers_no_private_name():
+    assert [name for name in formatters.__all__ if name.startswith("_")] == []

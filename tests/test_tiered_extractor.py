@@ -5,15 +5,12 @@ from __future__ import annotations
 import os
 from unittest.mock import patch
 
+import ivy  # noqa: F401
 import pytest
 from lsprotocol.types import SymbolKind
 
 from ivy_lsp.core.parsing.symbols import IvySymbol
-from ivy_lsp.core.parsing.tiered_extractor import (
-    ExtractionResult,
-    TieredExtractor,
-    TierError,
-)
+from ivy_lsp.core.parsing.tiered_extractor import ExtractionResult, TieredExtractor
 
 FIXTURES_DIR = os.path.join(os.path.dirname(__file__), "helpers", "fixtures")
 
@@ -254,6 +251,133 @@ class TestCascade:
 
 
 # ---------------------------------------------------------------------------
+# TieredExtractor — the forced tier
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def forced_tier_setting(monkeypatch, tmp_path):
+    """Return a function that sets the ``force_tier`` setting for one test."""
+    from ivy_lsp.infra.config import reset_config
+
+    monkeypatch.setenv("IVY_WORKSPACE_ROOT", str(tmp_path))
+    monkeypatch.delenv("IVY_LSP_FORCE_TIER", raising=False)
+
+    def set_tier(tier: int) -> None:
+        monkeypatch.setenv("IVY_LSP_FORCE_TIER", str(tier))
+        reset_config()
+
+    return set_tier
+
+
+class TestForcedTier:
+    """Which tier serves when the setting, the caller or the build names one."""
+
+    _VALID = "#lang ivy1.7\n\ntype cid\n"
+    _REFUSED = "#lang ivy1.7\n\ntype cid\naction broken( = {\n"
+
+    @pytest.mark.parametrize("setting,tier", [(0, 1), (1, 1), (2, 2), (3, 3)])
+    def test_the_setting_decides_when_the_caller_names_no_tier(
+        self, forced_tier_setting, setting, tier
+    ):
+        forced_tier_setting(setting)
+        assert TieredExtractor().extract(self._VALID, "/a.ivy").tier_used == tier
+
+    @pytest.mark.parametrize("named,tier", [(0, 1), (1, 1), (2, 2)])
+    def test_the_callers_tier_beats_the_setting(self, forced_tier_setting, named, tier):
+        """An explicit 0 is the automatic cascade, not "no tier named"."""
+        forced_tier_setting(3)
+        result = TieredExtractor().extract(self._VALID, "/a.ivy", force_tier=named)
+        assert result.tier_used == tier
+
+    @pytest.mark.parametrize("setting", [1, 2, 3])
+    def test_an_extractor_built_without_the_parser_ignores_the_setting(
+        self, forced_tier_setting, setting
+    ):
+        """The reading is the one the automatic cascade gives without a parser.
+
+        A forced 2 or 3 would clear ``parser_unavailable``, and a 3 would also
+        serve text patterns. A 1 can only show that the parser stays out: with
+        no parser it reads as the automatic cascade does.
+        """
+        forced_tier_setting(setting)
+        result = TieredExtractor(skip_tier1=True).extract(self._VALID, "/a.ivy")
+        assert (result.tier_used, result.parser_unavailable) == (2, True)
+
+    @pytest.mark.parametrize("setting", [2, 3])
+    def test_the_setting_still_decides_once_the_parser_proved_missing(
+        self, forced_tier_setting, monkeypatch, setting
+    ):
+        """A parser found missing is not an extractor built without one.
+
+        A reading forced below the parser does not blame the missing parser.
+        """
+
+        def missing(*_args):
+            raise ImportError("no parser")
+
+        ext = TieredExtractor()
+        monkeypatch.setattr(ext, "_try_parser", missing)
+        automatic = ext.extract(self._VALID, "/a.ivy")
+        assert (automatic.tier_used, automatic.parser_unavailable) == (2, True)
+        forced_tier_setting(setting)
+        forced = ext.extract(self._VALID, "/a.ivy")
+        assert (forced.tier_used, forced.parser_unavailable) == (setting, False)
+
+    @pytest.mark.parametrize("by_setting", [True, False])
+    def test_a_file_the_forced_parser_refuses_goes_to_the_scanner(
+        self, forced_tier_setting, by_setting
+    ):
+        forced_tier_setting(1)
+        named = {} if by_setting else {"force_tier": 1}
+        result = TieredExtractor().extract(self._REFUSED, "/a.ivy", **named)
+        assert result.tier_used == 2
+        assert [e.tier for e in result.errors] == [1]
+
+    def test_a_forced_parser_that_times_out_goes_to_the_scanner(self, monkeypatch):
+        def held(*_args):
+            raise TimeoutError("the parser is held")
+
+        ext = TieredExtractor()
+        monkeypatch.setattr(ext, "_try_parser", held)
+        result = ext.extract(self._VALID, "/a.ivy", force_tier=1)
+        assert result.tier_used == 2
+        assert [e.error_type for e in result.errors] == ["TimeoutError"]
+
+    @pytest.mark.parametrize("setting,tier", [(0, 1), (2, 2), (3, 3)])
+    def test_a_model_build_obeys_the_setting(
+        self, forced_tier_setting, tmp_path, setting, tier
+    ):
+        from ivy_lsp.core.semantic.model_builder import build_semantic_model
+
+        (tmp_path / "a.ivy").write_text(self._VALID)
+        forced_tier_setting(setting)
+        records: list = []
+        build_semantic_model(
+            str(tmp_path),
+            lambda _root: ["a.ivy"],
+            include_resolver=lambda _name, _from: None,
+            file_records=records,
+        )
+        assert [r.tier for r in records] == [tier]
+
+    @pytest.mark.parametrize("setting,tier", [(0, "ast"), (2, "lexer"), (3, "regex")])
+    def test_an_index_build_obeys_the_setting(
+        self, forced_tier_setting, tmp_path, setting, tier
+    ):
+        from ivy_lsp.core.workspace.detection import WorkspaceConfig
+        from ivy_lsp.lsp.index_builder import IndexBuilder
+
+        protocol = tmp_path / "protocol-testing" / "demo"
+        protocol.mkdir(parents=True)
+        (protocol / "a.ivy").write_text(self._VALID)
+        forced_tier_setting(setting)
+        config = WorkspaceConfig(workspace_root=str(tmp_path), detected_by="test")
+        summary = IndexBuilder(str(tmp_path), config).build_protocol(str(protocol))
+        assert summary["parse_tiers"] == {tier: 1}
+
+
+# ---------------------------------------------------------------------------
 # populate_model_from_symbols
 # ---------------------------------------------------------------------------
 
@@ -384,7 +508,7 @@ class TestPopulateModelFromSymbols:
     def test_nested_children(self):
         from ivy_lsp.core.parsing.symbol_to_model import populate_model_from_symbols
         from ivy_lsp.core.semantic.model import SemanticModel
-        from ivy_lsp.core.semantic.nodes import SymbolNode, TypeNode
+        from ivy_lsp.core.semantic.nodes import TypeNode
 
         model = SemanticModel()
         child = IvySymbol(
@@ -427,8 +551,6 @@ class TestTier1Ast:
     )
 
     def test_ast_present_when_tier1_succeeds(self):
-        pytest.importorskip("ivy")
-
         ext = TieredExtractor()
         result = ext.extract(self._VALID_SOURCE, "ast_present.ivy")
 
@@ -452,7 +574,6 @@ class TestTier1Available:
     """``tier1_available()`` reports whether ``ivy.ivy_parser`` is importable."""
 
     def test_true_when_ivy_parser_importable(self):
-        pytest.importorskip("ivy")
         from ivy_lsp.core.parsing.tiered_extractor import tier1_available
 
         assert tier1_available() is True

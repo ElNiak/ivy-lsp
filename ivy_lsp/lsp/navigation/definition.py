@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, List, Optional, Union
@@ -11,6 +10,7 @@ from lsprotocol import types as lsp
 
 from ivy_lsp.core.patterns import INCLUDE_RE as _INCLUDE_RE
 from ivy_lsp.core.patterns import NAVIGABLE_DECL_KW
+from ivy_lsp.infra.observability import get_logger
 from ivy_lsp.infra.utils import uri_to_path
 from ivy_lsp.infra.utils.name_utils import get_last_component
 from ivy_lsp.infra.utils.position_utils import make_range, word_at_position
@@ -20,11 +20,12 @@ from ivy_lsp.infra.utils.symbol_resolver import (
     is_reserved,
     lookup_in_file_scope,
 )
+from ivy_lsp.lsp.navigation.method_call_rows import method_call_rows
 
 if TYPE_CHECKING:
     from ivy_lsp.lsp.navigation.library_lookup import LibraryLookup
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 # Keywords from the canonical grammar; anchoring and capture shape are local.
 # The `\w+` capture is deliberate and must not become `[\w.]+`: the consumer
 # below compares it against `word.split(".")[-1]`.
@@ -41,15 +42,26 @@ def goto_definition(
 ) -> Optional[Union[lsp.Location, List[lsp.Location]]]:
     """Find definition(s) of the symbol at the given position.
 
-    Extracts the word under the cursor from *source_lines* at *position*,
-    then queries the *indexer* for matching symbol definitions across the
-    workspace.
+    A method call through a value (``v.m``, the cursor on ``m`` or on ``v``) lists
+    the row of the member of ``v``'s sort, as the ``CALLS`` edges resolve it: the
+    sort's own member on a sort with variants (``method_call_rows``). When ``v`` is
+    a state variable written with its object path (``st.p.m``, no receiver), the
+    cursor on its last written part (``p``) lists the variable's own row instead,
+    on its first written part (``st``) the member's, and on a part in between
+    (``b`` of ``a.b.p.m``) what :func:`goto_definition_by_word` lists; written
+    unqualified (``p.m`` inside ``st``), its one part lists the member's. Through a
+    struct field chain (``p.payload.value``) the cursor on a field lists that
+    field's row, and a member of a sort Ivy instantiates from the library
+    (``vector[t].append``) the protocol's own row of it, else the library's. Not in
+    a module's body (a stated limitation, D33): the edges resolve such a call once
+    per copy, and there it answers as :func:`goto_definition_by_word` does. Any
+    other word answers as :func:`goto_definition_by_word` does.
 
-    The locations come from the first step of ``jump_rows`` that answers:
-    the word's rows in the file scope; the semantic model's nodes in the file
-    scope; the library declarations the word names; the word's rows outside
-    the file scope in a related layer. A dotted name (``frame.ack``) falls
-    back to its shorter suffixes only while they find a row in the file scope.
+    Where a method call's walk knows the sort it has reached and no row holds the
+    next name, the files that declare the sort are parsed first, one after another
+    until a member row holds it; those parses are for the walk alone, and the
+    index keeps the files' rows as it had them. When no row of any kind holds the
+    name even then, the sort's own rows are listed.
 
     Args:
         indexer: A :class:`WorkspaceIndexer` instance to query.
@@ -59,6 +71,67 @@ def goto_definition(
         semantic_model: Optional SemanticModel, a later step's source.
         library: The library declarations to resolve into when the
             protocol's own do not answer; None reads none.
+
+    Returns:
+        A single :class:`lsp.Location` when exactly one definition is found,
+        a list of locations when multiple definitions match,
+        or ``None`` when no definition can be located.
+    """
+    # Demand-driven deep parse for shared modules
+    ensure_deep_parsed(indexer, filepath)
+    scope = FileScope.of(indexer, filepath)
+    # A method call through a value lists the member of its receiver's sort; here,
+    # not in ``jump_rows`` or the word's lookup, which go-to-implementation shares.
+    members = method_call_rows(
+        indexer, filepath, position, source_lines, scope, library
+    )
+    if members.rows:
+        return _locations(members.rows)
+    return goto_definition_by_word(
+        indexer,
+        filepath,
+        position,
+        source_lines,
+        semantic_model=semantic_model,
+        library=library,
+        scope=scope,
+    )
+
+
+def goto_definition_by_word(
+    indexer,
+    filepath: str,
+    position: lsp.Position,
+    source_lines: List[str],
+    semantic_model: Any = None,
+    library: Optional["LibraryLookup"] = None,
+    scope: Optional[FileScope] = None,
+) -> Optional[Union[lsp.Location, List[lsp.Location]]]:
+    """Find definition(s) of the word at the given position, by the word alone.
+
+    This is go-to-definition without its method-call step, and
+    go-to-implementation's fallback. It extracts the word under the cursor from
+    *source_lines* at *position*, then queries the *indexer* for matching symbol
+    definitions across the workspace. On an ``include`` line's file name it
+    answers that file.
+
+    The locations come from the first step of ``jump_rows`` that answers: the
+    word's rows in the file scope; the semantic model's nodes in the file scope;
+    the library declarations the word names; the word's rows outside the file
+    scope in a related layer. A dotted name (``frame.ack``) falls back to its
+    shorter suffixes only while they find a row in the file scope. With none, a
+    cursor on a declaration's name answers that declaration's own line.
+
+    Args:
+        indexer: A :class:`WorkspaceIndexer` instance to query.
+        filepath: Absolute path to the file being edited.
+        position: The cursor position (0-based line and character).
+        source_lines: The source file split into lines.
+        semantic_model: Optional SemanticModel, a later step's source.
+        library: The library declarations to resolve into when the
+            protocol's own do not answer; None reads none.
+        scope: The request's file scope when the caller has it; None reads it
+            from *indexer*.
 
     Returns:
         A single :class:`lsp.Location` when exactly one definition is found,
@@ -91,7 +164,8 @@ def goto_definition(
     if not word:
         return None
 
-    scope = FileScope.of(indexer, filepath)
+    if scope is None:
+        scope = FileScope.of(indexer, filepath)
     results = jump_rows(
         indexer,
         word,
@@ -119,8 +193,16 @@ def goto_definition(
                 return lsp.Location(uri=uri, range=r)
         return None
 
+    return _locations(results)
+
+
+def _locations(rows: list) -> Union[lsp.Location, List[lsp.Location]]:
+    """Write *rows* (each with ``filepath`` and ``range``) as definition locations.
+
+    One row gives its location, more give the list of them in order.
+    """
     locations = []
-    for sl in results:
+    for sl in rows:
         uri = Path(sl.filepath).as_uri() if sl.filepath else ""
         r = make_range(*sl.range)
         locations.append(lsp.Location(uri=uri, range=r))

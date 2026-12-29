@@ -1,4 +1,4 @@
-"""A session's workspace selection: its file, the starting workspace, and a start's restore.
+"""A session's selection: its file, the starting workspace, a start's restore.
 
 Each session keeps its own selection in ``workspace.json`` at the top level of
 its Session folder. A start reads that file; a session with no file never

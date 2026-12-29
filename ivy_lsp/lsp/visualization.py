@@ -8,15 +8,12 @@ All handlers follow the pure-function pattern from monitoring.py.
 from __future__ import annotations
 
 import asyncio
-import json
-import logging
 import os
 import time
 from collections import defaultdict
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from ivy_lsp.core.analysis.requirement_graph import (
-    EdgeType,
     GraphSnapshot,
     RequirementGraph,
     RequirementNode,
@@ -24,37 +21,17 @@ from ivy_lsp.core.analysis.requirement_graph import (
     _covered_exact_ids,
 )
 from ivy_lsp.core.protocols import IvyServerProtocol
-from ivy_lsp.infra.observability import LogCategory, LogEvent, StructuredLogAdapter
+from ivy_lsp.core.semantic.rfc_annotations import ManifestLoadResult, load_manifests
+from ivy_lsp.infra.observability import (
+    LogCategory,
+    LogEvent,
+    StructuredLogAdapter,
+    get_logger,
+)
+from ivy_lsp.infra.utils.response_cap import cap_response
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 slog = StructuredLogAdapter(logger, {})
-
-
-# ---------------------------------------------------------------------------
-# Response size cap
-# ---------------------------------------------------------------------------
-
-MAX_RESPONSE_BYTES = 2 * 1024 * 1024  # 2 MB
-
-
-def _cap_response(response: dict, list_key: str) -> dict:
-    """Truncate the main list in a response if serialized size exceeds MAX_RESPONSE_BYTES."""
-    encoded = json.dumps(response)
-    if len(encoded) <= MAX_RESPONSE_BYTES:
-        return response
-    items = response.get(list_key, [])
-    lo, hi = 0, len(items)
-    while lo < hi:
-        mid = (lo + hi + 1) // 2
-        response[list_key] = items[:mid]
-        if len(json.dumps(response)) <= MAX_RESPONSE_BYTES:
-            lo = mid
-        else:
-            hi = mid - 1
-    response[list_key] = items[:lo]
-    response["truncated"] = True
-    response["totalCount"] = len(items)
-    return response
 
 
 # ---------------------------------------------------------------------------
@@ -171,17 +148,6 @@ def _filter_by_protocol(items: dict, protocol_filter: Optional[str]) -> dict:
     return {k: v for k, v in items.items() if protocol_filter in v.file}
 
 
-def _rel(path: str, server: Any) -> str:
-    """Relativize a path against server's workspace root."""
-    ws_root = getattr(server, "workspace_root", "")
-    if not path or not ws_root:
-        return path
-    if path.startswith(ws_root):
-        rel = path[len(ws_root) :]
-        return rel.lstrip(os.sep)
-    return path
-
-
 def _classify_direction(action_id: str, scope_info: dict) -> Optional[str]:
     """Classify an action's direction (send/receive) within a test scope."""
     scope = scope_info.get("_scope")
@@ -260,7 +226,8 @@ def handle_action_requirements(server: IvyServerProtocol, params: dict) -> dict:
             "handle_action_requirements: graph is None, returning modelReady=False"
         )
         _not_ready["_debug"] = (
-            f"graph=None, indexer={type(indexer).__name__ if indexer != 'MISSING' else 'MISSING'}"
+            "graph=None, "
+            f"indexer={type(indexer).__name__ if indexer != 'MISSING' else 'MISSING'}"
         )
         return _not_ready
 
@@ -412,7 +379,7 @@ def handle_action_requirements(server: IvyServerProtocol, params: dict) -> dict:
             (time.monotonic() - t0) * 1000,
             (t_snap - t0) * 1000,
         )
-        return _cap_response(result, "actions")
+        return cap_response(result, "actions")
     except Exception as exc:
         logger.exception("handle_action_requirements failed")
         _not_ready["error"] = f"{type(exc).__name__}: {exc}"
@@ -427,7 +394,8 @@ def handle_action_requirements(server: IvyServerProtocol, params: dict) -> dict:
 def _summary_protocol(params: dict) -> Optional[str]:
     """Return the protocol a summary call is scoped to, or None.
 
-    ``protocolFilter`` first -- the MCP layer sends it as
+    ``protocol`` first, which the MCP layer sends when the protocol's folder is a
+    link, then ``protocolFilter`` -- the MCP layer sends it as
     ``protocol-testing/<p>/`` -- else the ``protocol-testing/<p>/`` segment of
     ``testFile``. An APT-layout path infers ``apt`` (the helper's documented
     limitation).
@@ -435,6 +403,9 @@ def _summary_protocol(params: dict) -> Optional[str]:
     # Lazy: lsp/ takes no module-level ivy_lsp.mcp import.
     from ivy_lsp.mcp.tools._helpers import infer_protocol_from_path
 
+    named: Optional[str] = params.get("protocol")
+    if named:
+        return named
     for key in ("protocolFilter", "testFile"):
         value = params.get(key)
         if value:
@@ -444,45 +415,45 @@ def _summary_protocol(params: dict) -> Optional[str]:
     return None
 
 
-def _protocol_manifest_ids(
-    server: IvyServerProtocol, snap: GraphSnapshot, protocol: Optional[str]
+def _listed_requirement_ids(
+    server: IvyServerProtocol,
+    snap: GraphSnapshot,
+    protocol: Optional[str],
+    unread: Optional[List[OSError]] = None,
+    loaded: Optional[List[ManifestLoadResult]] = None,
 ) -> Set[str]:
     """Return the manifest requirement ids the summary's RFC pair counts against.
 
-    With no protocol, or no workspace root to find the protocol's manifests
-    under, this is every manifest requirement the graph has loaded.
+    They are read from the disk: the protocol's manifests, or every manifest of the
+    workspace with no protocol. With no workspace root to find manifests under, they
+    are the ids the graph has loaded.
 
     Args:
         server: The LSP server or MCP proxy; its workspace root locates the
-            protocol's manifests.
+            manifests.
         snap: The graph snapshot, whose loaded manifest ids are the fallback.
         protocol: The protocol the call is scoped to, or None.
+        unread: Given to ``load_manifests``.
+        loaded: When given, gains what the read of each manifest gave.
 
     Returns:
-        The union of the protocol's manifest ids, or the loaded ids.
+        The union of the manifests' ids, or the loaded ids.
     """
-    if not protocol:
-        return set(snap.rfc_requirements)
-    root = getattr(server, "workspace_root", "") or getattr(
-        server.indexer, "_workspace_root", ""
-    )
+    root = server.workspace_root
     if not root:
         logger.warning(
-            "handle_model_summary_table: no workspace root on the server or its "
-            "indexer, so protocol %r's manifests cannot be loaded; rfcTagsTotal "
-            "counts every loaded manifest requirement instead",
-            protocol,
+            "handle_model_summary_table: no workspace root on the server, so the "
+            "requirement manifests of %s cannot be read; rfcTagsTotal counts "
+            "every loaded manifest requirement instead",
+            f"protocol {protocol!r}" if protocol else "the workspace",
         )
         return set(snap.rfc_requirements)
-    from ivy_lsp.core.semantic.rfc_annotations import (
-        find_manifests,
-        load_requirement_manifest,
+    found = load_manifests(
+        root, protocol, exclude_paths=server.exclude_paths, unread=unread
     )
-
-    ids: Set[str] = set()
-    for path in find_manifests(root, protocol):
-        ids.update(load_requirement_manifest(path).keys())
-    return ids
+    if loaded is not None:
+        loaded.extend(found)
+    return {req_id for manifest in found for req_id in manifest.requirements}
 
 
 def _scoped_rfc_pair(
@@ -506,7 +477,13 @@ def _scoped_rfc_pair(
     return len(_covered_exact_ids(scoped_reqs, protocol_ids)), len(protocol_ids)
 
 
-def handle_model_summary_table(server: IvyServerProtocol, params: dict) -> dict:
+def handle_model_summary_table(
+    server: IvyServerProtocol,
+    params: dict,
+    *,
+    unread: Optional[List[OSError]] = None,
+    loaded: Optional[List[ManifestLoadResult]] = None,
+) -> dict:
     """Handle ivy/modelSummaryTable request.
 
     Returns a flat summary table with one row per action and aggregated
@@ -514,11 +491,21 @@ def handle_model_summary_table(server: IvyServerProtocol, params: dict) -> dict:
     counts the scoped set: the actions left after the scope and protocol
     filters, before ``limit`` and the response-size cap.
 
-    Each row credits its own action's requirements by the totals' rule: a
-    manifest id of the protocol that one of those requirements tags exactly,
-    ``require true`` demoted. Over the scoped set, before ``limit`` and the
-    size cap, the union of the rows' ``rfcTagsCovered`` is the totals' covered
-    set; rows never sum (an id two actions check counts once).
+    Each row credits its own action's requirements by the totals' rule: an id that
+    the manifests on disk list, the protocol's or with no protocol all of them, and
+    that one of those requirements tags exactly, ``require true`` demoted. Over the
+    scoped set, before ``limit`` and the size cap, the union of the rows'
+    ``rfcTagsCovered`` is the totals' covered set; rows never sum (an id two actions
+    check counts once).
+
+    Args:
+        server: The server whose requirement graph is read.
+        params: The request's scope, protocol filter and limit.
+        unread: Given to ``load_manifests`` when manifests are read: it gains the
+            error of each folder that could not be searched.
+        loaded: When given, gains what the read of each manifest gave: the
+            protocol's, or every one when the call is scoped to no protocol. None
+            is read when no action is in scope.
     """
     _not_ready = {
         "rows": [],
@@ -555,7 +542,9 @@ def handle_model_summary_table(server: IvyServerProtocol, params: dict) -> dict:
         # Checked before any manifest read: find_manifests falls back to every
         # manifest when protocol-testing/<p>/ does not exist.
         protocol_ids: Set[str] = (
-            _protocol_manifest_ids(server, snap, _summary_protocol(params))
+            _listed_requirement_ids(
+                server, snap, _summary_protocol(params), unread, loaded
+            )
             if actions_to_iter
             else set()
         )
@@ -629,7 +618,8 @@ def handle_model_summary_table(server: IvyServerProtocol, params: dict) -> dict:
             (time.monotonic() - t0) * 1000,
             (t_snap - t0) * 1000,
         )
-        return _cap_response(result, "rows")
+        # Under the key the MCP layer's limit cut uses, so one list has one total.
+        return cap_response(result, "rows", total_key="total")
     except Exception as exc:
         logger.exception("handle_model_summary_table failed")
         _not_ready["error"] = f"{type(exc).__name__}: {exc}"

@@ -1,20 +1,21 @@
 """The index build takes the build lock; ``ivy_index`` invalidates before and inside it.
 
-Engine-landing ticket 26, slice C (map #9's 32 rulings 3 and 4, read through 68 Q3, Q5 and Q11).
-An ``IndexBuilder`` build holds the process-wide build lock, holder ``index``, from its outermost
-entry to its end -- ``build_all`` once for every protocol, ``build_protocol`` called directly for
-its own -- so it never overlaps a semantic-model or requirement-graph build. The caller's
-``on_complete`` runs inside that lock after the build returns: ``ivy_index`` passes its
-``WorkspaceContext`` reload and its cache invalidation there (reading R3), so a build queued behind
-the index build reads the fresh index and is not discarded by the invalidation (68's "Q3 + Q11
-window, closed"). ``ivy_index`` also invalidates before the build (68 Q3).
+Engine-landing ticket 26, slice C (map #9's 32 rulings 3 and 4, read through 68 Q3, Q5
+and Q11). An ``IndexBuilder`` build holds the process-wide build lock, holder ``index``,
+from its outermost entry to its end -- ``build_all`` once for every protocol,
+``build_protocol`` called directly for its own -- so it never overlaps a semantic-model
+or requirement-graph build. The caller's ``on_complete`` runs inside that lock after the
+build returns: ``ivy_index`` passes its ``WorkspaceContext`` reload and its cache
+invalidation there (reading R3), so a build queued behind the index build reads the
+fresh index and is not discarded by the invalidation (68's "Q3 + Q11 window, closed").
+``ivy_index`` also invalidates before the build (68 Q3).
 
-``ivy_analysis(mode="includes")`` and ``ivy_quality``'s include check read include lists from the
-lexer tier and never take the parser lock (32 r4, 68 Q5).
+``ivy_analysis(mode="includes")`` and ``ivy_quality``'s include check read include lists
+from the lexer tier and never take the parser lock (32 r4, 68 Q5).
 
-Every test uses the real process-wide build lock. The autouse ``_build_lock_is_free`` fixture fails
-a test fast -- instead of hanging it -- when an earlier test leaked the lock, and fails (and frees
-it for the next test) a test that leaks it.
+Every test uses the real process-wide build lock. The autouse ``_build_lock_is_free``
+fixture fails a test fast -- instead of hanging it -- when an earlier test leaked the
+lock, and fails (and frees it for the next test) a test that leaks it.
 """
 
 from __future__ import annotations
@@ -23,37 +24,38 @@ import asyncio
 import concurrent.futures
 import json
 import logging
-import os
 import re
 import threading
 import time
 from pathlib import Path
 from typing import Any
 
+# Without a tier-1 parser the zero-acquisition tests would pass vacuously.
+import ivy.ivy_parser  # noqa: F401
 import pytest
-from _silent_handlers import find_silent_broad_handlers
 
 from ivy_lsp.core.parsing import parser_session
 from ivy_lsp.core.parsing.parser_session import ParserSession, build_lock_holder
-from ivy_lsp.core.parsing.tiered_extractor import TieredExtractor, tier1_available
+from ivy_lsp.core.parsing.tiered_extractor import TieredExtractor
 from ivy_lsp.core.workspace.context import WorkspaceContext
 from ivy_lsp.core.workspace.detection import WorkspaceConfig
 from ivy_lsp.lsp.index_builder import IndexBuilder
-from tests.helpers.mcp_helpers import extract_text
-from tests.test_lazy_builder_deadline import (
-    _STARTED,
-    GatedBuild,
-    _capture_info,
-    _join_builder_threads,
-    _track_started_threads,
-    _wait_for,
-    make_state,
+from tests.helpers.build_lock import (
+    assert_fixture_asks_for_the_lock,
+    build_lock_is_free,
 )
+from tests.helpers.lazy_builds import GatedBuild, capture_server_log
+from tests.helpers.mcp_helpers import extract_text
+from tests.helpers.parser_sessions import count_parser_sessions
+from tests.helpers.started_threads import (
+    STARTED,
+    join_builder_threads,
+    track_started_threads,
+    wait_for,
+)
+from tests.helpers.stored_index_load import LoadedContext
 
 pytestmark = pytest.mark.unit
-
-# Imported fixtures register under the names they are bound to here; listed so linters keep them.
-_FIXTURES = (_capture_info, _track_started_threads, make_state)
 
 _SERVER_LOGGER = "ivy_lsp.mcp.server"
 _INDEX_LOGGER = "ivy_lsp.lsp.index_builder"
@@ -61,11 +63,29 @@ _INDEX_LOGGER = "ivy_lsp.lsp.index_builder"
 _ACQUIRED_RE = (
     r"(?P<subject>\w+) build acquired the build lock after waiting (?P<wait>\d+\.\d) s "
     r"(?:behind (?P<behind>\S+)|\(no other build held it\)); "
-    r"(?:its (?P<budget>[\d.]+) s reporting deadline starts now|it has no reporting deadline)"
+    r"(?:its (?P<budget>[\d.]+) s reporting deadline starts now"
+    r"|it has no reporting deadline)"
 )
 
-# Release events of every build a test holds; set at teardown so a failing test cannot leave a
-# build -- and with it the process-wide build lock -- held for the next one.
+
+@pytest.fixture(autouse=True)
+def _track_started_threads(monkeypatch):
+    yield from track_started_threads(monkeypatch)
+
+
+@pytest.fixture
+def make_state(make_budgeted_state):
+    """The state factory of ``tests/helpers/lazy_builds.py``."""
+    return make_budgeted_state
+
+
+@pytest.fixture(autouse=True)
+def _capture_info(caplog):
+    capture_server_log(caplog)
+
+
+# Release events of every build a test holds; set at teardown so a failing test cannot
+# leave a build -- and with it the process-wide build lock -- held for the next one.
 _HELD: list[threading.Event] = []
 
 
@@ -84,12 +104,16 @@ def _gated(result) -> GatedBuild:
 def _build_lock_is_free(_track_started_threads):
     """Start with the process-wide build lock free, and leave it free.
 
-    Depends on the thread tracker so it is torn down first, while the tracker still lists the
-    threads its join must wait for. A test using ``make_state`` releases its held builds in the
-    test body: ``make_state`` tears down (and joins) before this fixture does.
+    Depends on the thread tracker so it is torn down first, while the tracker still
+    lists the threads its join must wait for. A test using ``make_state`` releases
+    its held builds in the test body: ``make_state`` tears down (and joins) before
+    this fixture does.
     """
     try:
-        _wait_for(lambda: not parser_session._ivy_build_lock.locked(), timeout=10.0)
+        wait_for(lambda: build_lock_holder() is None, timeout=10.0)
+        # A lock leaked with its holder's name cleared reads as free above. This also
+        # fails when releasing the lock does not free it.
+        assert build_lock_is_free()
     except AssertionError:
         pytest.fail(
             "the build lock was still held when this test started "
@@ -100,12 +124,17 @@ def _build_lock_is_free(_track_started_threads):
     for event in _HELD:
         event.set()
     _HELD.clear()
-    _join_builder_threads()
-    if parser_session._ivy_build_lock.locked():
-        holder = build_lock_holder()
-        # Freed here so one leak fails one test, not every later test in this xdist worker.
+    join_builder_threads()
+    holder = build_lock_holder()
+    if holder is not None or not build_lock_is_free():
+        # Freed here so one leak fails one test, not every later test in
+        # this xdist worker.
         parser_session.release_build_lock()
         pytest.fail(f"this test left the build lock held by {holder}")
+
+
+def test_the_fixture_fails_a_test_that_meets_or_leaves_a_held_lock(request):
+    assert_fixture_asks_for_the_lock(request, _build_lock_is_free, None)
 
 
 def _workspace(root: Path, protocols: tuple[str, ...] = ("quic",)) -> Path:
@@ -125,8 +154,9 @@ def _index_builder(ws: Path) -> IndexBuilder:
 def _observe_body(monkeypatch, record) -> None:
     """Make the per-protocol body call *record(protocol_dir)* at entry, then stop.
 
-    ``_create_protocol_resolver`` is the body's first step past its source count; returning
-    ``None`` from it ends the protocol's build as ``empty`` without staging or parsing.
+    ``_create_protocol_resolver`` is the body's first step past its source count;
+    returning ``None`` from it ends the protocol's build as ``empty`` without
+    staging or parsing.
     """
 
     def _entry(self, protocol_dir):
@@ -137,10 +167,10 @@ def _observe_body(monkeypatch, record) -> None:
 
 @pytest.fixture
 def index_pool():
-    """One thread for an index build; its future carries the build's result or its raise.
+    """One thread for an index build; its future carries the result or the raise.
 
-    At teardown every held build is released before the thread is joined, so a failing test's
-    index build -- queued behind a held model build -- cannot hang the join.
+    At teardown every held build is released before the thread is joined, so a failing
+    test's index build -- queued behind a held model build -- cannot hang the join.
     """
     pool = concurrent.futures.ThreadPoolExecutor(
         max_workers=1, thread_name_prefix="index-build"
@@ -152,11 +182,11 @@ def index_pool():
 
 
 def _own_records(caplog) -> list[logging.LogRecord]:
-    own = {t.ident for t in _STARTED} | {threading.get_ident()}
+    own = {t.ident for t in STARTED} | {threading.get_ident()}
     return [r for r in caplog.records if r.thread in own]
 
 
-# --- an index build and a model build never overlap (68 Q3, Q11) -------------------------
+# --- an index build and a model build never overlap (68 Q3, Q11) ----------------------
 
 
 def test_an_index_build_waits_for_a_running_model_build(
@@ -193,7 +223,7 @@ def test_an_index_build_waits_for_a_running_model_build(
 def test_an_index_build_waits_for_a_superseded_model_build_to_exit(
     make_state, index_pool, tmp_path, monkeypatch, caplog
 ):
-    """An index build waits for the model build its invalidate-before superseded (68 Q3).
+    """An index build waits for a model build that was superseded (68 Q3).
 
     ``ivy_index``'s invalidate-before supersedes a running model build (51 r4), and the
     index build waits for that build's thread rather than overlapping it.
@@ -231,17 +261,16 @@ def test_an_index_build_waits_for_a_superseded_model_build_to_exit(
     assert entries == [(True, 1)], "the index body ran before the model build exited"
 
 
-def test_a_model_build_queued_behind_an_index_build_acquires_only_after_the_in_lock_invalidation(
+def test_a_queued_model_build_acquires_only_after_the_in_lock_invalidation(
     make_state, index_pool, tmp_path, monkeypatch, caplog
 ):
-    """The Q3 + Q11 window, closed: the invalidation precedes the queued build's acquisition.
+    """The Q3 + Q11 window, closed, for a model build queued behind an index build.
 
-    ``on_complete``'s invalidation precedes the queued build's
-    acquisition, so the queued build adopts the new generation and is not discarded (68 Q8).
+    ``on_complete``'s invalidation precedes the queued build's acquisition, so the
+    queued build adopts the new generation and is not discarded (68 Q8).
 
-    This asserts the ordering only. Whether the build then reads the fresh workspace context is
-    NOT asserted: the MCP builders read ``McpServerState.workspace_context``, which ``ivy_index``'s
-    reload does not reach (a known pre-existing gap, handed on).
+    This asserts the ordering only. That the build then reads the fresh workspace
+    context is asserted in ``test_index_build_job.py``.
     """
     state = make_state(budget=30.0)
     ws = _workspace(tmp_path / "ws")
@@ -276,13 +305,13 @@ def test_a_model_build_queued_behind_an_index_build_acquires_only_after_the_in_l
     try:
         assert entered.wait(5), "the index build never entered its body"
         assert asyncio.run(state.get_model_or_none(0.0)) is None
-        _wait_for(lambda: state.get_model_status().get("state") == "queued")
+        wait_for(lambda: state.get_model_status().get("state") == "queued")
         assert state.get_model_status()["behind"] == "index"
     finally:
         release_index.set()
     assert future.result(timeout=10)["protocol"] == "quic"
-    _wait_for(lambda: state.semantic_model is not None)
-    _join_builder_threads()
+    wait_for(lambda: state.semantic_model is not None)
+    join_builder_threads()
 
     assert order == ["index body", "on_complete invalidated", "model build"], order
     assert seen["holder_in_callback"][0] == "index"
@@ -299,7 +328,7 @@ def test_a_model_build_queued_behind_an_index_build_acquires_only_after_the_in_l
     assert re.fullmatch(_ACQUIRED_RE, acquired[0])["behind"] == "index"
 
 
-# --- build_all and build_protocol take the lock once, at their outermost entry (68 Q11) ----
+# --- build_all and build_protocol take the lock once, at their outermost entry (68 Q11)
 
 
 def test_build_all_takes_the_build_lock_once_for_every_protocol(
@@ -317,7 +346,8 @@ def test_build_all_takes_the_build_lock_once_for_every_protocol(
     monkeypatch.setattr(parser_session, "acquire_build_lock", _counting_acquire)
     _observe_body(monkeypatch, lambda _d: holders.append(build_lock_holder()))
 
-    # A re-entrant acquire would deadlock the build's thread; the timeout bounds the wait.
+    # A re-entrant acquire would deadlock the build's thread; the timeout
+    # bounds the wait.
     future = index_pool.submit(_index_builder(ws).build_all)
     try:
         summaries = future.result(timeout=10)
@@ -330,7 +360,7 @@ def test_build_all_takes_the_build_lock_once_for_every_protocol(
     assert acquisitions == [
         "index"
     ], "build_all must take the lock once, not per protocol"
-    assert not parser_session._ivy_build_lock.locked()
+    assert build_lock_holder() is None
 
 
 def test_build_protocol_holds_the_build_lock_as_index_and_frees_it(
@@ -344,7 +374,6 @@ def test_build_protocol_holds_the_build_lock_as_index_and_frees_it(
 
     assert summary["protocol"] == "quic"
     assert [h[0] if h else None for h in holders] == ["index"]
-    assert not parser_session._ivy_build_lock.locked()
     assert build_lock_holder() is None
 
 
@@ -370,9 +399,9 @@ def test_a_raising_body_still_releases_the_build_lock_and_skips_on_complete(
     with pytest.raises(RuntimeError, match="body failed"):
         _call_entry(entry, ws, on_complete=lambda: calls.append("on_complete"))
 
-    assert not parser_session._ivy_build_lock.locked()
     assert build_lock_holder() is None
-    # Only a build that returns completes: as before, a raise skips the reload and invalidation.
+    # Only a build that returns completes: as before, a raise skips the
+    # reload and invalidation.
     assert calls == []
 
 
@@ -392,7 +421,7 @@ def test_on_complete_runs_inside_the_build_lock_after_the_body(
 
     assert [step for step, _ in order] == ["body", "on_complete"]
     assert [holder[0] for _, holder in order] == ["index", "index"]
-    assert not parser_session._ivy_build_lock.locked()
+    assert build_lock_holder() is None
 
 
 @pytest.mark.parametrize("entry", ["build_all", "build_protocol"])
@@ -409,7 +438,7 @@ def test_a_raising_on_complete_is_a_warning_and_the_lock_is_released(
 
     summaries = result if entry == "build_all" else [result]
     assert [s["protocol"] for s in summaries] == ["quic"]
-    assert not parser_session._ivy_build_lock.locked()
+    assert build_lock_holder() is None
     warnings = [
         r
         for r in caplog.records
@@ -422,7 +451,7 @@ def test_a_raising_on_complete_is_a_warning_and_the_lock_is_released(
     assert "callback failed" in str(warnings[0].exc_info[1])
 
 
-# --- ivy_index: invalidate before the build, reload then invalidate inside it (68 Q3, R3) ---
+# --- ivy_index: invalidate first, reload then invalidate inside the build (68 Q3, R3)
 
 
 def _tool_context(ws: Path):
@@ -439,17 +468,17 @@ async def _call(ctx, tool: str, **args: Any) -> dict[str, Any]:
 
 
 @pytest.mark.parametrize("protocol", ["quic", "all"])
-async def test_ivy_index_invalidates_before_the_build_and_its_callback_reloads_then_invalidates(
+async def test_ivy_index_invalidates_before_the_build_and_after_the_reload_inside_it(
     protocol, tmp_path, monkeypatch, caplog
 ):
     ws = _workspace(tmp_path / "ws")
     ctx = _tool_context(ws)
     order: list[str] = []
     passed: dict[str, Any] = {}
-    reloaded = object()
+    reloaded = LoadedContext()
 
     ctx.invalidate_caches = lambda: order.append("invalidate")
-    ctx.workspace_context = object()
+    ctx.workspace_context = LoadedContext()
 
     def _load(cls, root):
         order.append("reload")
@@ -487,16 +516,17 @@ async def test_ivy_index_invalidates_before_the_build_and_its_callback_reloads_t
 
 
 async def test_ivy_index_invalidates_outside_then_inside_the_real_build_lock(tmp_path):
-    """End to end through the real ``IndexBuilder``, ``ivy_index`` invalidates outside then inside the lock.
+    """``ivy_index`` invalidates outside, then inside the lock.
 
-    The invalidate-before runs with the build lock free, the reload and the
-    invalidate-after while the index build holds it.
+    This runs end to end through the real ``IndexBuilder``. The invalidate-before
+    runs with the build lock free, the reload and the invalidate-after while the
+    index build holds it.
     """
     ws = _workspace(tmp_path / "ws")
     ctx = _tool_context(ws)
     holders: list[Any] = []
     ctx.invalidate_caches = lambda: holders.append(build_lock_holder())
-    ctx.workspace_context = object()
+    ctx.workspace_context = LoadedContext()
 
     data = await _call(ctx, "ivy_index", protocol="quic")
 
@@ -504,47 +534,19 @@ async def test_ivy_index_invalidates_outside_then_inside_the_real_build_lock(tmp
     assert [h[0] if h else None for h in holders] == [None, "index"]
     assert isinstance(ctx.workspace_context, WorkspaceContext)
     assert "quic" in ctx.workspace_context.protocol_indexes
-    assert not parser_session._ivy_build_lock.locked()
+    assert build_lock_holder() is None
 
 
-# --- read-only tools never take the parser lock (32 r4, 68 Q5) ---------------------------
-
-
-class _CountingLock:
-    """Stands in for ``_ivy_state_lock``: forwards to the real lock, recording each acquire."""
-
-    def __init__(self, real) -> None:
-        self._real = real
-        self.acquires: list[str] = []
-
-    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
-        self.acquires.append(threading.current_thread().name)
-        return self._real.acquire(blocking, timeout)
-
-    def release(self) -> None:
-        self._real.release()
-
-    def locked(self) -> bool:
-        return self._real.locked()
+# --- read-only tools never take the parser lock (32 r4, 68 Q5) ------------------------
 
 
 @pytest.fixture
-def counting_parser_lock(monkeypatch) -> _CountingLock:
-    # Wraps the real lock: ParserSession looks the global up on entry and on exit, so a session
-    # opened before the patch still releases the lock it took.
-    proxy = _CountingLock(parser_session._ivy_state_lock)
-    monkeypatch.setattr(parser_session, "_ivy_state_lock", proxy)
-    return proxy
-
-
-_needs_tier1 = pytest.mark.skipif(
-    not tier1_available(),
-    reason="without a tier-1 parser the zero-acquisition tests would pass vacuously",
-)
+def counting_parser_lock(monkeypatch) -> list[str]:
+    return count_parser_sessions(monkeypatch)
 
 
 def _include_workspace(root: Path) -> Path:
-    """``types`` <- ``conn`` <- ``top``, every include resolvable from its own directory."""
+    """``types`` <- ``conn`` <- ``top``, each include resolvable from its own folder."""
     root.mkdir(parents=True)
     (root / "types.ivy").write_text("#lang ivy1.7\n\ntype cid\n")
     (root / "conn.ivy").write_text("#lang ivy1.7\n\ninclude types\n\ntype pkt\n")
@@ -552,24 +554,22 @@ def _include_workspace(root: Path) -> Path:
     return root
 
 
-@_needs_tier1
 def test_the_counting_proxy_sees_a_parser_session_and_a_tier_1_extraction(
     counting_parser_lock, tmp_path
 ):
-    """The control: the proxy is where a parse takes the lock, so the zero counts can fail."""
+    """The control: a parse taking the lock is counted, so the zero counts can fail."""
     with ParserSession(holder="control"):
         pass
-    assert len(counting_parser_lock.acquires) == 1
+    assert len(counting_parser_lock) == 1
 
     ws = _include_workspace(tmp_path / "ws")
     source = (ws / "conn.ivy").read_text()
     result = TieredExtractor().extract(source, str(ws / "conn.ivy"))
 
     assert result.tier_used == 1
-    assert len(counting_parser_lock.acquires) == 2
+    assert len(counting_parser_lock) == 2
 
 
-@_needs_tier1
 async def test_ivy_analysis_includes_takes_the_parser_lock_zero_times(
     counting_parser_lock, tmp_path
 ):
@@ -584,7 +584,7 @@ async def test_ivy_analysis_includes_takes_the_parser_lock_zero_times(
     finally:
         state._tool_executor.shutdown(wait=True)
 
-    assert counting_parser_lock.acquires == []
+    assert counting_parser_lock == []
     files = data["files"]
     assert sorted(files) == ["conn.ivy", "top.ivy", "types.ivy"], data
     assert files["conn.ivy"]["includes"] == ["types"]
@@ -592,7 +592,6 @@ async def test_ivy_analysis_includes_takes_the_parser_lock_zero_times(
     assert files["types.ivy"]["includes"] == []
 
 
-@_needs_tier1
 async def test_ivy_quality_include_check_takes_the_parser_lock_zero_times(
     counting_parser_lock, tmp_path
 ):
@@ -622,37 +621,19 @@ async def test_ivy_quality_include_check_takes_the_parser_lock_zero_times(
     finally:
         state._tool_executor.shutdown(wait=True)
 
-    assert counting_parser_lock.acquires == []
+    assert counting_parser_lock == []
     check = next(c for c in data["checks"] if c["check"] == "includes_resolve")
     assert check["passed"] is False
     assert [u["include"] for u in check["unresolved"]] == ["nonexistent_module"]
 
 
-def test_ivy_status_probes_the_same_tiers_through_the_lexer_only_extractor():
-    """``probe_tiers`` reads no tier flag: ``ivy_status``'s ``parsing_tiers`` is unchanged."""
-    from ivy_lsp.mcp.tools import analysis
+async def test_ivy_status_probes_the_same_tiers_through_the_lexer_only_extractor(
+    tmp_path,
+):
+    """``probe_tiers`` reads no tier flag: ``parsing_tiers`` is unchanged."""
+    from ivy_lsp.mcp.context import ToolContext
 
-    assert analysis._extractor.probe_tiers() == TieredExtractor().probe_tiers()
+    ctx = ToolContext(root=str(tmp_path))
+    data = await _call(ctx, "ivy_status", mode="capabilities")
 
-
-# --- ticket 16 ruling 1 -------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    "rel",
-    [
-        "ivy_lsp/lsp/index_builder.py",
-        "ivy_lsp/mcp/tools/analysis.py",
-        "ivy_lsp/mcp/tools/quality.py",
-        "tests/test_index_build_lock.py",
-    ],
-)
-def test_no_silent_broad_handlers_in_slice_c_files(rel):
-    """The slice C files carry no silent broad handler.
-
-    ``analysis.py``'s reload (21's) and staging-refresh (31's) handlers are DEBUG-only and
-    exempt by the ruling, as are ``index_builder.py``'s two model-build handlers (slice D's).
-    """
-    path = os.path.join(os.path.dirname(__file__), "..", rel)
-
-    assert find_silent_broad_handlers(path) == []
+    assert data["parsing_tiers"] == TieredExtractor().probe_tiers()

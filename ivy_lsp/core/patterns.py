@@ -1,15 +1,16 @@
 r"""Canonical compiled regexes for Ivy **source declarations**.
 
 Every regex in this package that matches a declaration in `.ivy` source belongs
-here, and consumers import rather than re-compile. `tests/test_ivy_pattern_canonicalisation.py`
-guards against re-duplication.
+here, and consumers import rather than re-compile.
+`tests/test_ivy_pattern_canonicalisation.py` guards against re-duplication.
 
 Charter -- what belongs here and what does not
 ----------------------------------------------
 
 **In scope: Ivy source declarations.** `object`, `module`, `isolate`, `action`,
 `export`, `import`, `before`/`after`/`around`, `implement`, `include`,
-`relation`, `function`, `type`, `individual`, `instance`, `variant`.
+`relation`, `function`, `type`, `individual`, `instance`, `instantiate`,
+`variant`.
 
 **Out of scope: tool output.** Regexes that parse `ivy_check` stdout, a
 `PASS`/`FAIL` result line, or a parser error string stay with their consumer.
@@ -256,6 +257,12 @@ DEFINITION_RE = re.compile(
 
 INSTANCE_RE = re.compile(
     r"^[^\S\n]*instance\s+([\w.]+)\s*:\s*([\w.]+)\s*(?:\(([^)]*)\))?", re.MULTILINE
+)
+
+# A module's body copied into the declaring scope itself, with no name of its own:
+# `instantiate plain`, `instantiate ep(true)`. Groups: the module, its arguments.
+INSTANTIATE_RE = re.compile(
+    r"^[^\S\n]*instantiate\s+([\w.]+)\s*(?:\(([^)]*)\))?", re.MULTILINE
 )
 
 # General declaration form. The `variant this of X = struct {...}` spelling is a

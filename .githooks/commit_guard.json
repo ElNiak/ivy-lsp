@@ -1,0 +1,96 @@
+{
+  "checkout": "ivy-lsp",
+  "environments": {
+    "tools": {
+      "folder": ".venv-guard",
+      "pins": ["group:guard"],
+      "create": "test ! -e .venv-guard && uv venv --python 3.11 --no-python-downloads .venv-guard",
+      "install": "uv pip install --python .venv-guard/bin/python --group guard"
+    },
+    "tests": {
+      "folder": ".venv-3.11",
+      "pins": ["project", "extra:mcp", "group:suite"],
+      "create": "test ! -e .venv-3.11 && uv venv --python 3.11 --no-python-downloads .venv-3.11",
+      "install": "uv pip install --python .venv-3.11/bin/python --group suite -e '.[mcp]' -e ../.."
+    }
+  },
+  "format": [
+    {
+      "name": "black",
+      "files": ["ivy_lsp", "tests"],
+      "command": ["{tools}", "-m", "black", "--check"]
+    },
+    {
+      "name": "isort",
+      "files": ["ivy_lsp", "tests"],
+      "command": ["{tools}", "-m", "isort", "--check-only", "--profile", "black"]
+    },
+    {
+      "name": "ruff",
+      "files": ["ivy_lsp", "tests"],
+      "command": ["{tools}", "-m", "ruff", "check", "--no-cache", "--select=D"]
+    },
+    {
+      "name": "flake8",
+      "files": ["ivy_lsp", "tests"],
+      "command": [
+        "{tools}",
+        "-m",
+        "flake8",
+        "--max-line-length=88",
+        "--extend-ignore=E203,W503"
+      ]
+    },
+    {
+      "name": "bandit",
+      "files": ["ivy_lsp"],
+      "command": ["{tools}", "-m", "bandit", "-q", "-ll"]
+    },
+    {
+      "name": "py_compile",
+      "files": ["ivy_lsp", "tests"],
+      "command": ["{tests}", "-m", "py_compile"]
+    }
+  ],
+  "pytest": {
+    "folder": ".",
+    "python": "{tests}",
+    "arguments": ["-q", "--no-cov", "-p", "no:cacheprovider", "-n", "4"]
+  },
+  "suite": ["tests"],
+  "rule_tests": [
+    "tests/test_assumptions_through_the_manager.py::test_no_code_names_compiler_session",
+    "tests/test_canonical_ivy_entry.py",
+    "tests/test_commit_guard_settings.py",
+    "tests/test_config_file.py::test_no_joined_env_read_remains_outside_config",
+    "tests/test_diagnostic_channel.py::test_no_module_but_the_server_names_the_push_method",
+    "tests/test_diagnostic_registry_completeness.py",
+    "tests/test_engine_imports_resolve.py",
+    "tests/test_graph_readers_read_only_their_copy.py::TestEveryReaderHasItsCase",
+    "tests/test_ivy_pattern_canonicalisation.py",
+    "tests/test_ivy_regex_indentation.py",
+    "tests/test_legacy_checks.py",
+    "tests/test_no_raw_dict_diagnostics.py",
+    "tests/test_outcome_contract_parity.py",
+    "tests/test_parity_guard.py",
+    "tests/test_private_name_reach.py",
+    "tests/test_server_private_reach.py",
+    "tests/test_shared_helper_discipline.py",
+    "tests/test_silent_handlers.py",
+    "tests/test_skip_discipline.py",
+    "tests/test_stored_index_classes.py::test_every_class_an_index_can_store_is_accepted",
+    "tests/test_stored_index_classes.py::test_no_other_class_and_no_function_of_the_engine_is_accepted",
+    "tests/test_structural_surface_parity.py",
+    "tests/test_subsystem_log_levels.py::test_every_module_takes_its_logger_from_get_logger",
+    "tests/test_test_name_discipline.py",
+    "tests/test_tool_description_budget.py",
+    "tests/test_vulture_findings_are_whitelisted.py"
+  ],
+  "pass": ["PATH", "HOME", "LANG", "LC_ALL"],
+  "variables": {
+    "IVY_CORPUS_ABSENT": "1",
+    "IVY_PLUGIN_ABSENT": "1",
+    "IVY_LSP_DEV_ROOT": "{engine}",
+    "PYTHONPATH": "{engine}"
+  }
+}

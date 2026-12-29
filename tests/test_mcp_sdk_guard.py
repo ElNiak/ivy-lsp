@@ -28,6 +28,7 @@ import pytest
 
 from ivy_lsp.mcp import sdk_requirement
 from ivy_lsp.mcp.sdk_requirement import UnusableMcpError, require_mcp_sdk
+from tests.helpers.mcp_child import ivy_lsp_root
 
 pytestmark = pytest.mark.unit
 
@@ -190,13 +191,6 @@ entry.main()
 """
 
 
-def _ivy_lsp_root() -> str:
-    """The checkout the test process imports ``ivy_lsp`` from."""
-    import ivy_lsp
-
-    return os.path.dirname(os.path.dirname(os.path.abspath(ivy_lsp.__file__)))
-
-
 def _run_mcp_mode(tmp_path, *, mcp_absent=False, blocked=()):
     """Run ``python -m ivy_lsp --mcp`` in a child with mcp absent or modules blocked.
 
@@ -227,7 +221,7 @@ def _run_mcp_mode(tmp_path, *, mcp_absent=False, blocked=()):
             "IVY_SESSION_ID": f"mcp-sdk-test-{uuid.uuid4().hex}",
             "TMPDIR": str(tmp_path),
             "PYTHONPATH": os.pathsep.join(
-                p for p in (_ivy_lsp_root(), env.get("PYTHONPATH")) if p
+                p for p in (ivy_lsp_root(), env.get("PYTHONPATH")) if p
             ),
         }
     )

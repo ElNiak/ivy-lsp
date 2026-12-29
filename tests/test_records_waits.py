@@ -1,9 +1,9 @@
 """A call's waits are split from its compute, whichever thread its work runs in.
 
-ivy-lsp-performance 14 (its ticket 04's R6 and R13): a context-copying executor runs each
-job in its submitter's context and adds the job's queue wait to the submitter's waits; the
-parser lock's wait adds to the running scope and every scope around it; a phase's end row
-carries its parser-lock wait.
+A context-copying executor runs
+each job in its submitter's context and adds the job's queue wait to the submitter's
+waits; the parser lock's wait adds to the running scope and every scope around it; a
+phase's end row carries its parser-lock wait.
 """
 
 from __future__ import annotations
@@ -38,7 +38,7 @@ def _fresh_session_logger():
 
 
 def _hold_parser_lock_for(seconds: float) -> threading.Thread:
-    """Hold the parser lock on another thread for ``seconds``; return once it is held."""
+    """Hold the parser lock on another thread for ``seconds``; return once held."""
     held = threading.Event()
 
     def hold() -> None:

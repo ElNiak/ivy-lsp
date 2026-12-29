@@ -10,9 +10,37 @@ from __future__ import annotations
 import threading
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
-from typing import Dict, Iterable, List, Literal, Optional, Set, Tuple
+from typing import (
+    TYPE_CHECKING,
+    Dict,
+    Iterable,
+    Iterator,
+    List,
+    Literal,
+    Optional,
+    Set,
+    Tuple,
+)
 
 from lsprotocol.types import SymbolKind
+
+if TYPE_CHECKING:
+    from ivy_lsp.core.semantic.method_calls import Receiver
+
+# The ``decl_keyword`` words of a state variable's declaration: a ``relation``,
+# ``function`` or ``individual`` with no ``=`` body (one with a body holds
+# ``derived``), a ``var`` at declaration level, or a ``parameter``, whose ``=`` is
+# only its default.
+STATE_VARIABLE_KEYWORDS = frozenset(
+    {"relation", "function", "individual", "var", "parameter"}
+)
+
+# The ``decl_keyword`` words of an action's declaring row, as written.
+ACTION_KEYWORDS = frozenset({"action", "import action", "export action"})
+
+# The word of a ``var`` inside an action or monitor body, which declares nothing in
+# the model. No reading makes a row for one today.
+LOCAL_VAR_KEYWORD = "local var"
 
 # Every word a row's ``decl_keyword`` may hold: the keyword its declaration is
 # written with. One closed set, so that no reading invents a word. An action's
@@ -20,19 +48,14 @@ from lsprotocol.types import SymbolKind
 # an ``export`` or ``import`` statement's own row holds ``export`` or ``import``; a
 # ``relation`` or ``function`` written with an ``=`` body holds ``derived``; the
 # action Ivy's parser generates for a monitor's body holds its monitor's word.
-# ``local var`` names a ``var`` inside an action or monitor body, a row no reading
-# makes today.
-DECL_KEYWORDS = frozenset(
-    {
-        "relation",
-        "function",
-        "individual",
-        "var",
-        "parameter",
-        "action",
-        "import action",
-        "export action",
-        "local var",
+# A struct's field holds ``field``, since its line holds no keyword
+# (Ivy 1.7, which the engine parses, has no ``field`` declaration); the type row of
+# a ``variant V of B`` holds ``variant``.
+DECL_KEYWORDS = (
+    STATE_VARIABLE_KEYWORDS
+    | ACTION_KEYWORDS
+    | {
+        LOCAL_VAR_KEYWORD,
         "derived",
         "definition",
         "export",
@@ -59,6 +82,8 @@ DECL_KEYWORDS = frozenset(
         "destructor",
         "constructor",
         "native",
+        "field",
+        "variant",
     }
 )
 
@@ -70,6 +95,11 @@ DECL_KEYWORDS = frozenset(
 STATEMENT_KEYWORDS = frozenset(
     {"import", "export", "implement", "before", "after", "around"}
 )
+
+# The ``decl_keyword`` words of a monitor's or an ``implement``'s rows: the block's
+# own row, named by the action it attaches to, and the synthetic row Ivy's parser
+# makes of its body.
+MONITOR_KEYWORDS = frozenset({"before", "after", "around", "implement"})
 
 
 @dataclass
@@ -87,8 +117,15 @@ class IvySymbol:
             name: a monitor's or an ``implement``'s body, an unlabelled formula,
             definition, interpretation or native block).
         decl_keyword: The keyword the declaration is written with, a word of
-            ``DECL_KEYWORDS``. Every reading sets it on the rows it makes; it is
-            None only on a row built by hand.
+            ``DECL_KEYWORDS`` (a struct field's row, written with none, holds
+            ``field``). Every reading sets it on the rows it makes; it is None
+            only on a row built by hand.
+        expansion: Whether an ``instance`` or ``instantiate`` statement copied this
+            declaration from a module (``v1.set``). Only Ivy's parser gives such
+            rows, and it marks one of every kind, an object in the module and what
+            a copied module copies included. A name with brackets is not marked: a
+            member of ``vector[t]``, which no such statement asks for, and the
+            action made of a monitor's body (``v1.set[after2]``).
     """
 
     name: str
@@ -99,6 +136,20 @@ class IvySymbol:
     file_path: Optional[str] = None
     synthetic: bool = False
     decl_keyword: Optional[str] = None
+    expansion: bool = False
+
+    def set_file(self, path: str) -> None:
+        """Name *path* as the file of this row and of every row under it.
+
+        Args:
+            path: The file, in the form the rows' next reader takes: relative
+                to the protocol directory in a stored index, absolute in memory.
+        """
+        stack = [self]
+        while stack:
+            row = stack.pop()
+            row.file_path = path
+            stack.extend(row.children)
 
     def to_dict(self) -> dict:
         """Serialize to a plain dictionary for cross-process transfer."""
@@ -111,6 +162,7 @@ class IvySymbol:
             "file_path": self.file_path,
             "synthetic": self.synthetic,
             "decl_keyword": self.decl_keyword,
+            "expansion": self.expansion,
         }
 
     @classmethod
@@ -118,9 +170,9 @@ class IvySymbol:
         """Deserialize from a plain dictionary.
 
         Raises:
-            KeyError: When the dictionary, or a child's, lacks ``synthetic`` or
-                ``decl_keyword``: a row written before either field existed is
-                refused, never defaulted.
+            KeyError: When the dictionary, or a child's, lacks ``synthetic``,
+                ``decl_keyword`` or ``expansion``: a row written before one of the
+                fields existed is refused, never defaulted.
         """
         return cls(
             name=d["name"],
@@ -131,19 +183,78 @@ class IvySymbol:
             file_path=d.get("file_path"),
             synthetic=d["synthetic"],
             decl_keyword=d["decl_keyword"],
+            expansion=d["expansion"],
         )
+
+
+def is_state_variable(row: IvySymbol) -> bool:
+    """Whether *row* declares a state variable.
+
+    Args:
+        row: Any tier's row.
+
+    Returns:
+        True when its keyword is one of ``STATE_VARIABLE_KEYWORDS``; a row with no
+        keyword declares none.
+    """
+    return row.decl_keyword in STATE_VARIABLE_KEYWORDS
+
+
+def is_action(row: IvySymbol) -> bool:
+    """Whether *row* declares an action.
+
+    Args:
+        row: Any tier's row.
+
+    Returns:
+        True when its keyword is one of ``ACTION_KEYWORDS``. A monitor's or an
+        ``implement`` block's rows, and an ``export`` or ``import`` statement's own
+        row, declare none.
+    """
+    return row.decl_keyword in ACTION_KEYWORDS
+
+
+def iter_qualified_rows(rows: List[IvySymbol]) -> Iterator[Tuple[str, IvySymbol]]:
+    """Walk *rows* and their children, each with its qualified name.
+
+    A child's qualified name is its parent's qualified name, a dot and its own
+    name; a top-level row's is its name. Rows come parent first, in list order.
+
+    Args:
+        rows: The rows of one file, as an extraction tier gives them.
+
+    Returns:
+        An iterator of ``(qualified name, row)`` for every row.
+    """
+
+    def walk(syms: List[IvySymbol], prefix: str) -> Iterator[Tuple[str, IvySymbol]]:
+        for sym in syms:
+            qname = f"{prefix}.{sym.name}" if prefix else sym.name
+            yield qname, sym
+            yield from walk(sym.children, qname)
+
+    return walk(rows, "")
 
 
 @dataclass
 class SymbolReference:
-    """A reference from one symbol's scope to another symbol."""
+    """A call from one symbol's body to another symbol."""
 
     source_name: str  # Qualified name of the containing symbol
-    target_name: str  # Name of the referenced symbol (may be unqualified)
-    kind: Literal["call", "instance", "monitor"]
+    # The referenced symbol's name as Ivy resolves it; with ``receiver`` set, the
+    # name as written (``s.append``), its first part a formal or a local.
+    target_name: str
+    kind: Literal["call"]
     line: int  # 0-based line number
     col: int = 0
     file_path: Optional[str] = None
+    # The 0-based line of the calling action's row; None for a call in a monitor
+    # or an ``implement``, which is a call by the action it attaches to.
+    source_line: Optional[int] = None
+    # How the receiver's sort is known when the call is a method call through a
+    # formal or a local (``s.append(c)``), whose ``target_name`` is then the name
+    # as written; None for every other call.
+    receiver: Optional[Receiver] = None
 
 
 class SymbolTable:

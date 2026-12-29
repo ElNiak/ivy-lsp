@@ -1,11 +1,8 @@
 """Tests for the sidecar client — connection, validation, delegation."""
 
-import asyncio
-import json
-import os
-from unittest.mock import AsyncMock, patch
-
 import pytest
+
+from tests.helpers.sidecar_health import serve_health
 
 
 def test_read_port_file_returns_port(tmp_path):
@@ -45,47 +42,28 @@ def test_workspace_hash_differs_for_different_paths():
     assert workspace_hash("/path/a") != workspace_hash("/path/b")
 
 
-async def test_validate_workspace_rejects_mismatch():
+async def test_validate_workspace_rejects_mismatch(monkeypatch):
     from ivy_lsp.mcp.client import validate_sidecar_workspace
 
-    with patch("ivy_lsp.mcp.client._fetch_health") as mock_fetch:
-        mock_fetch.return_value = {"workspace_root": "/other/workspace"}
-        result = await validate_sidecar_workspace(19847, "/my/workspace")
-        assert result is False
+    serve_health(monkeypatch, lambda _port: {"workspace_root": "/other/workspace"})
+    result = await validate_sidecar_workspace(19847, "/my/workspace")
+    assert result is False
 
 
-async def test_validate_workspace_accepts_match():
+async def test_validate_workspace_accepts_match(monkeypatch):
     from ivy_lsp.mcp.client import validate_sidecar_workspace
 
-    with patch("ivy_lsp.mcp.client._fetch_health") as mock_fetch:
-        mock_fetch.return_value = {"workspace_root": "/my/workspace"}
-        result = await validate_sidecar_workspace(19847, "/my/workspace")
-        assert result is True
+    serve_health(monkeypatch, lambda _port: {"workspace_root": "/my/workspace"})
+    result = await validate_sidecar_workspace(19847, "/my/workspace")
+    assert result is True
 
 
-async def test_validate_workspace_handles_unreachable():
+async def test_validate_workspace_handles_unreachable(monkeypatch):
     from ivy_lsp.mcp.client import validate_sidecar_workspace
 
-    with patch("ivy_lsp.mcp.client._fetch_health") as mock_fetch:
-        mock_fetch.return_value = None
-        result = await validate_sidecar_workspace(19847, "/my/workspace")
-        assert result is False
-
-
-def test_get_set_sidecar_client():
-    from ivy_lsp.mcp.client import get_sidecar_client, set_sidecar_client
-
-    # Initially None
-    set_sidecar_client(None)
-    assert get_sidecar_client() is None
-
-    # Set to a sentinel object
-    sentinel = object()
-    set_sidecar_client(sentinel)
-    assert get_sidecar_client() is sentinel
-
-    # Clean up
-    set_sidecar_client(None)
+    serve_health(monkeypatch, lambda _port: None)
+    result = await validate_sidecar_workspace(19847, "/my/workspace")
+    assert result is False
 
 
 def test_workspace_hash_matches_sidecar_algorithm():
@@ -99,13 +77,14 @@ def test_workspace_hash_matches_sidecar_algorithm():
     assert workspace_hash(path) == expected
 
 
-async def test_validate_workspace_handles_missing_workspace_root():
+async def test_validate_workspace_handles_missing_workspace_root(tmp_path, monkeypatch):
     from ivy_lsp.mcp.client import validate_sidecar_workspace
 
-    with patch("ivy_lsp.mcp.client._fetch_health") as mock_fetch:
-        mock_fetch.return_value = {"status": "ok"}  # no workspace_root key
-        result = await validate_sidecar_workspace(19847, "/my/workspace")
-        assert result is False
+    serve_health(monkeypatch, lambda _port: {"status": "ok"})  # no workspace_root key
+    # An empty path resolves to the current folder, so it must not be compared.
+    monkeypatch.chdir(tmp_path)
+    result = await validate_sidecar_workspace(19847, str(tmp_path))
+    assert result is False
 
 
 def test_read_port_file_returns_none_when_ws_hash_is_none():
@@ -119,15 +98,12 @@ def test_read_port_file_returns_none_when_ws_hash_is_none():
 # ---------------------------------------------------------------------------
 
 
-async def test_validate_with_an_owner_accepts_the_sidecar_that_serves_it():
+async def test_validate_with_an_owner_accepts_the_sidecar_that_serves_it(monkeypatch):
     from ivy_lsp.mcp.client import validate_sidecar_workspace
 
-    with patch("ivy_lsp.mcp.client._fetch_health") as mock_fetch:
-        mock_fetch.return_value = {
-            "workspace_root": "/my/workspace",
-            "claude_code_pid": 4242,
-        }
-        assert await validate_sidecar_workspace(19847, "/my/workspace", 4242) is True
+    body = {"workspace_root": "/my/workspace", "claude_code_pid": 4242}
+    serve_health(monkeypatch, lambda _port: body)
+    assert await validate_sidecar_workspace(19847, "/my/workspace", 4242) is True
 
 
 @pytest.mark.parametrize(
@@ -139,18 +115,19 @@ async def test_validate_with_an_owner_accepts_the_sidecar_that_serves_it():
     ],
     ids=["another-owner", "no-owner", "a-body-without-the-field"],
 )
-async def test_validate_with_an_owner_rejects_any_other_sidecar(body):
+async def test_validate_with_an_owner_rejects_any_other_sidecar(body, monkeypatch):
     """The root alone would accept a peer's host as the session's own."""
     from ivy_lsp.mcp.client import validate_sidecar_workspace
 
-    with patch("ivy_lsp.mcp.client._fetch_health") as mock_fetch:
-        mock_fetch.return_value = body
-        assert await validate_sidecar_workspace(19847, "/my/workspace", 4242) is False
-        # Without an owner the same sidecar still qualifies by its root.
-        assert await validate_sidecar_workspace(19847, "/my/workspace") is True
+    serve_health(monkeypatch, lambda _port: body)
+    assert await validate_sidecar_workspace(19847, "/my/workspace", 4242) is False
+    # Without an owner the same sidecar still qualifies by its root.
+    assert await validate_sidecar_workspace(19847, "/my/workspace") is True
 
 
-async def test_a_quiet_validation_decides_the_same_and_warns_of_nothing(caplog):
+async def test_a_quiet_validation_decides_the_same_and_warns_of_nothing(
+    caplog, monkeypatch
+):
     import logging
 
     from ivy_lsp.mcp.client import validate_sidecar_workspace
@@ -162,12 +139,11 @@ async def test_a_quiet_validation_decides_the_same_and_warns_of_nothing(caplog):
         "budgets": {"tool_timeout_scale": 99.0},
     }
     caplog.set_level(logging.DEBUG, logger="ivy_lsp.mcp.client")
-    with patch("ivy_lsp.mcp.client._fetch_health") as mock_fetch:
-        mock_fetch.return_value = body
-        assert await validate_sidecar_workspace(1, "/my/workspace", quiet=True) is True
-        quiet_warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
-        assert await validate_sidecar_workspace(1, "/my/workspace") is True
-        loud_warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    serve_health(monkeypatch, lambda _port: body)
+    assert await validate_sidecar_workspace(1, "/my/workspace", quiet=True) is True
+    quiet_warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert await validate_sidecar_workspace(1, "/my/workspace") is True
+    loud_warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
 
     assert quiet_warnings == []
     assert len(loud_warnings) == 2  # the model error and the budget skew

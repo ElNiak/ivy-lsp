@@ -1,5 +1,9 @@
 """Tests for tool metadata completeness."""
 
+import pytest
+
+from ivy_lsp.mcp.context import ToolContext
+from ivy_lsp.mcp.server import create_mcp_app
 from ivy_lsp.mcp.tools import get_tool_metadata
 
 VALID_TIERS = {"instant", "fast", "slow", "blocking"}
@@ -10,6 +14,9 @@ HOOK_RENDERED_TOOLS = {
     "ivy_diagnostics",
     "ivy_coverage",
     "ivy_quality",
+    "ivy_assumptions",
+    "ivy_manifest",
+    "ivy_iut_test",
 }
 
 
@@ -36,3 +43,28 @@ class TestToolMetadataFields:
             name for name, meta in all_meta.items() if meta.get("rendering") == "hook"
         }
         assert actual_hook == HOOK_RENDERED_TOOLS
+
+
+@pytest.mark.parametrize(
+    "tool, arguments, looks",
+    [
+        ("ivy_status", {"mode": "progress"}, False),
+        ("ivy_index", {"action": "stop"}, False),
+        # These two take no slot either, and answer from the loaded copy.
+        ("ivy_status", {}, True),
+        ("ivy_status", {"mode": "health"}, True),
+        ("ivy_index", {"action": "status"}, True),
+        ("ivy_workspace", {"action": "get"}, True),
+    ],
+)
+async def test_a_call_that_answers_while_all_else_is_busy_waits_for_no_look(
+    tmp_path, tool, arguments, looks
+):
+    """A look can wait for a load of every stored index, and such a call must not."""
+    looked: list[str] = []
+    ctx = ToolContext(root=str(tmp_path))
+    ctx.follow_workspace_files = lambda: looked.append(tool)
+
+    await create_mcp_app(ctx).call_tool(tool, arguments)
+
+    assert looked == [tool] * looks

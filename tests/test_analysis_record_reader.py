@@ -23,17 +23,12 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from ivy_lsp.core.adapters.null_adapter import (
-    NullAstEnrichmentAdapter,
-    NullCompilerAdapter,
-)
 from ivy_lsp.core.indexer.include_resolver import IncludeResolver
 from ivy_lsp.core.indexer.workspace_indexer import DeepIndexWindow, WorkspaceIndexer
 from ivy_lsp.core.semantic.analysis_pipeline import AnalysisPipeline
-from ivy_lsp.core.semantic.model import SemanticModel
 from ivy_lsp.infra.config import reset_config
 from ivy_lsp.mcp.context import ToolContext
-from tests.helpers.null_parser import NullParserAdapter
+from tests.helpers.null_pipeline import null_pipeline
 
 pytestmark = pytest.mark.unit
 
@@ -44,7 +39,7 @@ _CONTEXT_LOGGER = "ivy_lsp.mcp.context"
 # run open or ended.
 NOT_STARTED = None
 RUNNING = {"open": True, "reread": 1, "of": 3}
-# A run that ended with files unread: an exception, a refused pool, a stop.
+# A run that ended with files unread: an exception or a stop.
 ENDED_EARLY = {"open": False, "reread": 1, "of": 3}
 FINISHED = {"open": False, "reread": 3, "of": 3}
 
@@ -67,15 +62,6 @@ def _indexer(state: dict | None) -> SimpleNamespace:
     return SimpleNamespace(resolver=None, deep_index_window=lambda: _window(state))
 
 
-def _pipeline() -> AnalysisPipeline:
-    return AnalysisPipeline(
-        model=SemanticModel(),
-        parser_adapter=NullParserAdapter(),
-        enrichment_adapter=NullAstEnrichmentAdapter(),
-        compiler_adapter=NullCompilerAdapter(),
-    )
-
-
 def _sidecar(server) -> ToolContext:
     return ToolContext.from_lsp_server(server)
 
@@ -83,7 +69,7 @@ def _sidecar(server) -> ToolContext:
 def _server(indexer=None, pipeline=None) -> MagicMock:
     """A stand-in Language Server with *indexer* and *pipeline*, either None."""
     server = MagicMock()
-    server._indexer = indexer
+    server.indexer = indexer
     server.analysis_pipeline = pipeline
     return server
 
@@ -137,7 +123,7 @@ class TestTheSidecarReadsTheRecord:
         assert _context_warnings(caplog) == []
 
     def test_only_the_files_not_analysed_are_named(self, files, caplog):
-        pipeline = _pipeline()
+        pipeline = null_pipeline()
         pipeline.run_tier1("#lang ivy1.7\n", files[1])
         ctx = _sidecar(_server(_indexer(FINISHED), pipeline))
 
@@ -153,14 +139,14 @@ class TestTheSidecarReadsTheRecord:
     def test_a_pipeline_that_appears_later_is_read(self, files):
         server = _server(_indexer(FINISHED), None)
         ctx = _sidecar(server)
-        pipeline = _pipeline()
+        pipeline = null_pipeline()
         pipeline.mark_files_analyzed(set(files))
         server.analysis_pipeline = pipeline
 
         assert ctx.read_analysis_record(files, 2)["unanalysed"] == []
 
     def test_a_running_bulk_pass_is_named_with_its_counts(self, files, caplog):
-        pipeline = _pipeline()
+        pipeline = null_pipeline()
         state = {
             **pipeline.get_pipeline_state(),
             "bulkAnalysisRunning": True,
@@ -192,7 +178,7 @@ class TestTheSidecarReadsThePhase:
     def test_the_deep_index_decides_between_indexing_and_idle(
         self, files, caplog, state, phase
     ):
-        ctx = _sidecar(_server(_indexer(state), _pipeline()))
+        ctx = _sidecar(_server(_indexer(state), null_pipeline()))
 
         record = ctx.read_analysis_record(files, 1)
 
@@ -231,7 +217,7 @@ class TestTheSidecarReadsThePhase:
             progress_callback=hold_the_first_report,
             done_callback=done.set,
         )
-        ctx = _sidecar(_server(indexer, _pipeline()))
+        ctx = _sidecar(_server(indexer, null_pipeline()))
         files = [str(path)]
 
         before = ctx.read_analysis_record(files, 1)["phase"]
@@ -277,7 +263,7 @@ class TestAReadThatRaises:
             raise RuntimeError("window unreadable")
 
         indexer = SimpleNamespace(resolver=None, deep_index_window=refuse)
-        ctx = _sidecar(_server(indexer, _pipeline()))
+        ctx = _sidecar(_server(indexer, null_pipeline()))
 
         with caplog.at_level(logging.WARNING, logger=_CONTEXT_LOGGER):
             record = ctx.read_analysis_record(files, 1)
@@ -312,7 +298,7 @@ def _workspace_indexer(state: dict | None, covered) -> SimpleNamespace:
 
 def _with_workspace(server: MagicMock, group) -> ToolContext:
     """The sidecar of *server*, its server started with workspace *group* active."""
-    server._workspace_context = SimpleNamespace(
+    server.workspace_context = SimpleNamespace(
         active_workspace=SimpleNamespace(active_group=group)
     )
     ctx = _sidecar(server)
@@ -331,7 +317,7 @@ class TestTheRecordNamesWhyNoPassReachesAFile:
     @pytest.mark.usefixtures("pass_off")
     def test_a_pass_turned_off_is_named(self, files, caplog):
         ctx = _with_workspace(
-            _server(_workspace_indexer(FINISHED, []), _pipeline()), "quic"
+            _server(_workspace_indexer(FINISHED, []), null_pipeline()), "quic"
         )
 
         record = ctx.read_analysis_record(files, 1)
@@ -354,12 +340,12 @@ class TestTheRecordNamesWhyNoPassReachesAFile:
     def test_files_outside_the_covered_set_are_named_once_the_deep_index_ends(
         self, files, caplog, state, running, named
     ):
-        """While it runs the test scopes are not built again, so no read tells them apart.
+        """While it runs, the test scopes are not rebuilt, so no read tells them apart.
 
         A server with no deep index has the scan's test scopes; one whose run
         ended early has the scopes that run left.
         """
-        pipeline = _pipeline()
+        pipeline = null_pipeline()
         ctx = _with_workspace(
             _server(_workspace_indexer(state, files[:1]), pipeline), "quic"
         )
@@ -393,7 +379,7 @@ class TestTheRecordNamesWhyNoPassReachesAFile:
             deep_index_window=lambda: _window(FINISHED),
             covered_files=refuse,
         )
-        ctx = _sidecar(_server(indexer, _pipeline()))
+        ctx = _sidecar(_server(indexer, null_pipeline()))
 
         record = ctx.read_analysis_record(files, 1)
 
@@ -402,7 +388,7 @@ class TestTheRecordNamesWhyNoPassReachesAFile:
 
     def test_a_workspace_scoped_to_one_test_has_no_group_name(self, files):
         ctx = _with_workspace(
-            _server(_workspace_indexer(FINISHED, []), _pipeline()), None
+            _server(_workspace_indexer(FINISHED, []), null_pipeline()), None
         )
 
         record = ctx.read_analysis_record(files, 1)
@@ -411,7 +397,7 @@ class TestTheRecordNamesWhyNoPassReachesAFile:
         assert record["workspace"] is None
 
     def test_a_file_the_latest_pass_failed_is_named_with_its_cause(self, files, caplog):
-        pipeline = _pipeline()
+        pipeline = null_pipeline()
         _failing_pass(pipeline, files, files[2])
         ctx = _sidecar(_server(_indexer(FINISHED), pipeline))
 
@@ -423,7 +409,7 @@ class TestTheRecordNamesWhyNoPassReachesAFile:
 
     def test_a_failed_file_outside_the_covered_set_is_named_outside_only(self, files):
         """No next start would even try it, so its failure says nothing of the next."""
-        pipeline = _pipeline()
+        pipeline = null_pipeline()
         _failing_pass(pipeline, files, files[2])
         ctx = _with_workspace(
             _server(_workspace_indexer(FINISHED, files[:2]), pipeline), "bgp"

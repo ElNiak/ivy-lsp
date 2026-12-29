@@ -1,10 +1,10 @@
 """Sidecar client for the lazy bridge upgrade mechanism.
 
 Handles:
-- Global sidecar client state (get/set)
+- The held sidecar port, and what its host's /health said (get/set)
 - Port file reading and workspace hash computation
 - Sidecar health check and workspace validation
-- MCP client connection via streamablehttp_client
+- One delegated call, over a client of its own (call_sidecar_once)
 
 This module is imported by both mcp_server.py (monitor) and
 tools/__init__.py (safe_tool delegation). It must NOT import
@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import logging
 import os
 import re
 import time
@@ -25,7 +24,9 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, NamedTuple
 
-logger = logging.getLogger(__name__)
+from ivy_lsp.infra.observability import get_logger
+
+logger = get_logger(__name__)
 
 
 @dataclass(frozen=True)
@@ -34,19 +35,25 @@ class LostInFlight:
 
     Returned by :func:`call_sidecar_once` instead of ``None``, which means "the
     call was never sent; run it locally". A lost-in-flight call may still be
-    running on the sidecar, so the caller never re-runs it (Engine Landing 61,
-    R2).
+    running on the sidecar, unless ``host_ended`` says that the sidecar is gone,
+    so the caller never re-runs it (Engine Landing 61, R2).
 
     Attributes:
         tool: The delegated tool's name.
         elapsed_s: Seconds from the send to the observed loss.
         cause: What ended the wait: the delegation deadline, or the exception
             (an exception group's leaves named).
+        timed_out: True when the delegation deadline ended the wait: the host
+            did not answer in time, as against a reply lost on the way.
+        host_ended: True when nothing served the host's port right after the loss:
+            the host has ended, as against a connection lost to one that lives.
     """
 
     tool: str
     elapsed_s: float
     cause: str
+    timed_out: bool = False
+    host_ended: bool = False
 
 
 class HostEngine(NamedTuple):
@@ -69,8 +76,7 @@ class HostEngine(NamedTuple):
 ROUTE_OWN = "own"
 ROUTE_SLOT = "slot"
 
-# --- Global sidecar client state ---
-_sidecar_client: Any | None = None
+# --- Global sidecar state ---
 # The held port and the rule that chose it, as one value: the monitor thread
 # replaces it in a single assignment, so a reader never pairs a port with
 # another port's rule.
@@ -91,17 +97,6 @@ _held_busy_since: tuple[int, float] | None = None
 # while it does), or None when no session slot port was read; the monitor
 # writes it alone, at every poll.
 _own_host_status: tuple[int, str | None] | None = None
-
-
-def get_sidecar_client() -> Any | None:
-    """Read the current sidecar client. Used by safe_tool."""
-    return _sidecar_client
-
-
-def set_sidecar_client(client: Any | None) -> None:
-    """Swap the sidecar client reference (atomic under CPython GIL)."""
-    global _sidecar_client
-    _sidecar_client = client
 
 
 def get_sidecar_port() -> int | None:
@@ -281,8 +276,9 @@ def _readable_engine(engine: Any) -> dict | None:
 def set_sidecar_host_engine(port: int | None, health: Mapping) -> None:
     """Record the engine code the host on *port* reported in its ``/health``.
 
-    ``ivy_status`` compares it with this server's own; it never chooses a
-    route. ``port=None`` forgets the record.
+    ``ivy_status`` compares it with this server's own. It never chooses a host; it
+    keeps from the held one an ``ivy_index`` call that another engine would answer
+    with a build. ``port=None`` forgets the record.
 
     Args:
         port: The host's port; ``None`` forgets the record.
@@ -458,7 +454,10 @@ def _fetch_health_sync(port: int) -> dict | None:
     url = f"http://127.0.0.1:{port}/health"
     try:
         req = urllib.request.Request(url, method="GET")
-        with urllib.request.urlopen(req, timeout=3) as resp:
+        # The URL above is http to this machine itself; only its port varies. A proxy
+        # is for reaching other machines, so the opener is given none.
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=3) as resp:
             if resp.status == 200:
                 return json.loads(resp.read().decode())
     except TimeoutError:
@@ -644,64 +643,6 @@ def _compare_budgets(port: int, theirs: Any) -> None:
         )
 
 
-async def connect_to_sidecar(port: int) -> Any:
-    """Establish an MCP client session to the sidecar.
-
-    Returns a ``ClientSession`` that can call tools, or ``None`` on failure.
-    Stores the transport context manager on the session as ``_transport_ctx``
-    for cleanup by :func:`disconnect_sidecar`.
-    """
-    try:
-        from mcp import ClientSession  # type: ignore[import-not-found]
-        from mcp.client.streamable_http import (
-            streamablehttp_client,  # type: ignore[import-not-found]
-        )
-
-        url = f"http://127.0.0.1:{port}/mcp"
-        transport_ctx = streamablehttp_client(url)
-        read_stream, write_stream, _ = await transport_ctx.__aenter__()
-
-        session = ClientSession(read_stream, write_stream)
-        await session.__aenter__()
-        await session.initialize()
-
-        # Pre-populate tool output schema cache to prevent deadlock.
-        # Without this, the first call_tool() triggers _validate_tool_result()
-        # which calls list_tools() on the SAME SSE connection that's still
-        # streaming the tool response — causing a transport deadlock.
-        try:
-            await session.list_tools()
-            logger.debug(
-                "[SIDECAR-CLIENT] Pre-cached %d tool schemas",
-                len(session._tool_output_schemas),
-            )
-        except Exception:
-            logger.debug("[SIDECAR-CLIENT] list_tools pre-cache failed", exc_info=True)
-
-        session._transport_ctx = transport_ctx  # type: ignore[attr-defined]
-        logger.info("[SIDECAR-CLIENT] Connected to sidecar on port %d", port)
-        return session
-    except Exception:
-        logger.warning(
-            "[SIDECAR-CLIENT] Failed to connect to port %d", port, exc_info=True
-        )
-        return None
-
-
-async def disconnect_sidecar(session: Any) -> None:
-    """Clean up an MCP client session and its transport."""
-    try:
-        await session.__aexit__(None, None, None)
-    except Exception:
-        logger.debug("Session cleanup failed", exc_info=True)
-    try:
-        ctx = getattr(session, "_transport_ctx", None)
-        if ctx is not None:
-            await ctx.__aexit__(None, None, None)
-    except Exception:
-        logger.debug("Transport cleanup failed", exc_info=True)
-
-
 async def _cancel_safe_wait_for(coro, timeout):
     """Like ``asyncio.wait_for`` but prevents ``CancelledError`` from leaking.
 
@@ -710,6 +651,13 @@ async def _cancel_safe_wait_for(coro, timeout):
     task.  This prevents ``CancelledError`` from disrupting the HTTP/SSE
     connection that delivers the timeout response to the client.
 
+    Past the timeout (``None`` sets none), and when the calling task is itself
+    cancelled, by ``task.cancel()`` or by a cancelled scope around it, the child
+    task is cancelled and waited for, so what it started is stopped before this
+    raises: ``TimeoutError`` for the timeout, the caller's own cancel for the
+    cancel. A second cancel of the caller cancels the child again, which cuts a
+    process's grace short, and is raised at once.
+
     A done-callback is registered before cancellation to consume orphaned
     results from ``run_in_executor`` tasks that complete after the timeout.
     Without this, the completed task's result can flow back into the MCP SDK's
@@ -717,9 +665,32 @@ async def _cancel_safe_wait_for(coro, timeout):
     the server with ``AssertionError: Request already responded to``.
     """
     task = asyncio.ensure_future(coro)
-    done, _ = await asyncio.wait({task}, timeout=timeout)
+    try:
+        done, _ = await asyncio.wait({task}, timeout=timeout)
+    except asyncio.CancelledError:
+        await _stop_task(task, "of the cancelled call")
+        raise
     if task in done:
         return task.result()
+    await _stop_task(task, f"timed out after {timeout:g} s")
+    raise asyncio.TimeoutError()
+
+
+async def _stop_task(task: asyncio.Future, which: str) -> None:
+    """Cancel *task* and wait until it has ended; its outcome is only logged.
+
+    The wait is shielded from the cancelled scope the MCP library runs a
+    cancelled call in, where every later wait is cancelled again.
+
+    Args:
+        task: The task.
+        which: Which task it is, for the log line.
+
+    Raises:
+        asyncio.CancelledError: The calling task was cancelled while this
+            waited. *task* was cancelled a second time.
+    """
+    import anyio
 
     def _discard_result(t):
         # Inspect the task, never ``t.result()``: on a cancelled task that
@@ -727,40 +698,29 @@ async def _cancel_safe_wait_for(coro, timeout):
         # and made asyncio log ``Exception in callback`` at ERROR on every
         # timeout (Engine Landing 14).
         if t.cancelled():
-            logger.debug(
-                "[WAIT-TIMEOUT] the task timed out after %g s ended cancelled",
-                timeout,
-            )
+            logger.debug("[WAIT-STOPPED] the task %s ended cancelled", which)
         elif t.exception() is not None:
             logger.debug(
-                "[WAIT-TIMEOUT] discarded %r from the task timed out after %g s",
-                t.exception(),
-                timeout,
+                "[WAIT-STOPPED] discarded %r from the task %s", t.exception(), which
             )
         else:
             logger.debug(
-                "[WAIT-TIMEOUT] discarded the late result of the task timed out "
-                "after %g s",
-                timeout,
+                "[WAIT-STOPPED] discarded the late result of the task %s", which
             )
 
     task.add_done_callback(_discard_result)
     task.cancel()
-    try:
-        await asyncio.shield(task)
-    except (asyncio.CancelledError, Exception) as exc:
-        # The drain ends with the child's own outcome -- its CancelledError, or
-        # a late exception that _discard_result also logs -- or with a cancel
-        # of this task, which becomes the TimeoutError below. That cancel path
-        # is Engine Landing task 36's, not this function's to change.
-        logger.debug(
-            "[WAIT-TIMEOUT] the drain after the %g s timeout ended with %r; "
-            "raising TimeoutError",
-            timeout,
-            exc,
-        )
-    raise asyncio.TimeoutError()
+    with anyio.CancelScope(shield=True):
+        try:
+            await asyncio.wait({task})
+        except asyncio.CancelledError:
+            task.cancel()
+            raise
 
+
+#: The bound on asking whether a host still listens. One that does, or a system
+#: that refuses, answers at once.
+_LISTENS_WITHIN_S = 2.0
 
 # ``call_sidecar_once``'s marker for "no reply received".
 _NO_REPLY = object()
@@ -793,6 +753,83 @@ def _describe_failure(exc: BaseException | None) -> str:
     return f"{type(exc).__name__} of [{', '.join(name(leaf) for leaf in leaves)}]"
 
 
+async def _has_ended(port: int) -> bool:
+    """Whether the host on *port* is gone, told from a host that only fell silent.
+
+    The system refuses a connection to a port of this machine that nobody listens
+    on, and a process stops listening when it ends, however it ended. A host that
+    is busy or stands still still listens. A port that another program has taken
+    since reads as a host that lives.
+
+    Args:
+        port: The host's port on 127.0.0.1.
+
+    Returns:
+        True when the connection was refused.
+    """
+    try:
+        _reader, writer = await asyncio.wait_for(
+            asyncio.open_connection("127.0.0.1", port), _LISTENS_WITHIN_S
+        )
+    except ConnectionRefusedError:
+        return True
+    except OSError as exc:  # The wait's TimeoutError is one too.
+        logger.debug("[SIDECAR-CLIENT] port %d did not answer: %s", port, exc)
+        return False
+    writer.close()
+    return False
+
+
+async def _forward_cancel(
+    session: Any, request_id: Any, tool_name: str, within: float
+) -> None:
+    """Tell the sidecar that the caller cancelled a call it was sent.
+
+    The SDK sends nothing when the wait for a reply is cancelled, so the sidecar
+    would run the call to its own deadline. The notification leaves once the sidecar
+    has begun its reply to the call (:mod:`ivy_lsp.mcp.reply_connection`): one that
+    arrived before its call would stop nothing. The ping is answered only once the
+    sidecar has read the notification; closing the connection before that could
+    stop the notification on its way out.
+
+    A failure is logged, never raised. In a cancelled scope nothing is sent and
+    nothing logged: the connection was closed with the scope.
+
+    Args:
+        session: The call's client session.
+        request_id: The id the call was sent under.
+        tool_name: The tool, for the log line.
+        within: Seconds the sidecar has to answer.
+    """
+    if not isinstance(request_id, int):
+        logger.debug("[SIDECAR-CANCEL] %s: the call has no known id", tool_name)
+        return
+    import anyio
+    from mcp import types  # type: ignore[import-not-found]
+
+    lost = (
+        "[SIDECAR-CANCEL] %s: the cancel may not have reached the sidecar (%s), "
+        "which may still run the call"
+    )
+    try:
+        with anyio.move_on_after(within):
+            await session.send_notification(
+                types.ClientNotification(
+                    types.CancelledNotification(
+                        params=types.CancelledNotificationParams(
+                            requestId=request_id, reason="the caller cancelled the call"
+                        )
+                    )
+                )
+            )
+            await session.send_ping()
+            logger.debug("[SIDECAR-CANCEL] %s: the cancel was forwarded", tool_name)
+            return
+        logger.warning(lost, tool_name, f"no answer within {within:g} s")
+    except Exception as exc:
+        logger.warning(lost, tool_name, _describe_failure(exc))
+
+
 async def call_sidecar_once(
     port: int,
     tool_name: str,
@@ -816,6 +853,12 @@ async def call_sidecar_once(
       other exception returns :class:`LostInFlight`: the sidecar may still be
       running the call, so it must never be re-run.
 
+    A sidecar whose process ends closes its connections, and the wait ends then,
+    not at *deadline* (:mod:`ivy_lsp.mcp.reply_connection`). One that is slow, or
+    stands still, keeps them open and is waited for. A connection that ended is
+    followed by one look at the sidecar's port, which tells a sidecar that has
+    ended from a reply that was cut off (``host_ended``).
+
     Once the outcome is known (a reply received, a :class:`LostInFlight`, or a
     pre-send failure), the transport's teardown gets ``sidecar_handshake_timeout``
     as a grace (ruling P5). A teardown that outlasts it, like a frozen
@@ -824,14 +867,22 @@ async def call_sidecar_once(
     returned: when the teardown then raises, with one WARNING, and when it is
     cut, with the cut's WARNING (ruling P4).
 
-    A cancel of the calling task is a ``BaseException``, never caught here, so
-    it propagates from either phase. Its teardown gets no grace, so the cut can
-    never swallow it. One residual is known: a *native* ``task.cancel()`` that
-    lands after the P5 grace is armed can be absorbed by the grace's own scope
-    cancellation, on Python 3.10. Production cancels are anyio-scope cancels and
-    are never swallowed; the residual is task 36's. The bounds are anyio scopes around awaits in this task,
-    and the SDK's ``send_request`` drops its response stream on the way out, so
-    a reply arriving after *deadline* is never delivered into the caller.
+    A cancel of the calling task propagates from either phase. One that lands
+    while the reply is awaited is first forwarded to the sidecar
+    (:func:`_forward_cancel`), which then stops the call. The forward and the
+    teardown share one ``sidecar_handshake_timeout``, so a frozen sidecar holds a
+    cancelled caller no longer than that. A cancel that comes from a cancelled
+    scope around this call is not forwarded: the scope closes the connection,
+    which was opened inside it, at once. A caller whose scope may be cancelled
+    while the sidecar works runs this in a task of its own, with
+    :func:`_cancel_safe_wait_for`. The *deadline* forwards nothing: the sidecar's
+    run goes on, and a repeat of the same call may be answered from it.
+
+    The bounds are anyio scopes around awaits in this task, and a scope that cuts
+    can absorb a ``task.cancel()`` that lands beside the cut; such a cancel is
+    raised once the connection is closed. The SDK's ``send_request`` drops its
+    response stream on the way out, so a reply arriving after *deadline* is never
+    delivered into the caller.
 
     Args:
         port: The sidecar's MCP port on 127.0.0.1.
@@ -846,7 +897,13 @@ async def call_sidecar_once(
     Returns:
         The sidecar's ``CallToolResult``; ``None`` when the call was never
         sent; or a :class:`LostInFlight` when it was sent and no reply came.
+
+    Raises:
+        asyncio.CancelledError: The calling task was cancelled.
     """
+    caller = asyncio.current_task()
+    cancels_before = caller.cancelling() if caller is not None else 0
+    cancelled = False
     handshake: float | None = None
     handshake_expired = False
     sent_at: float | None = None
@@ -867,16 +924,17 @@ async def call_sidecar_once(
         )
 
         from ivy_lsp.infra.config import get_config
+        from ivy_lsp.mcp.reply_connection import reply_reporting_client
 
         handshake = get_config().sidecar_handshake_timeout
         url = f"http://127.0.0.1:{port}/mcp"
         # No deadline until the outcome is known; then the exits get the grace.
         with anyio.CancelScope() as teardown_scope:
-            async with streamablehttp_client(url, sse_read_timeout=deadline) as (
-                read,
-                write,
-                _,
-            ):
+            async with streamablehttp_client(
+                url,
+                sse_read_timeout=deadline,
+                httpx_client_factory=reply_reporting_client,
+            ) as (read, write, _):
                 async with ClientSession(read, write) as session:
                     try:
                         # The transport opens no connection before initialize
@@ -887,6 +945,9 @@ async def call_sidecar_once(
                         handshake_expired = handshake_scope.cancelled_caught
                         if not handshake_expired:
                             sent_at = time.monotonic()
+                            # The SDK's counter: the id of the next request. It
+                            # offers no public way to learn a request's id.
+                            request_id = getattr(session, "_request_id", None)
                             with anyio.move_on_after(deadline) as wait_scope:
                                 if meta is None:
                                     reply = await session.call_tool(tool_name, kwargs)
@@ -903,7 +964,20 @@ async def call_sidecar_once(
                             lost_after = time.monotonic() - sent_at
                         teardown_scope.deadline = anyio.current_time() + handshake
                         raise
-                    # Not in a ``finally``: a cancel of the caller gets no grace.
+                    except asyncio.CancelledError:
+                        # A scope that cuts this wait has no time left; else the
+                        # caller itself was cancelled.
+                        cancelled = anyio.current_effective_deadline() > float("-inf")
+                        # The teardown gets what the forward leaves of the bound.
+                        close_by = anyio.current_time() + handshake
+                        try:
+                            if sent_at is not None:
+                                await _forward_cancel(
+                                    session, request_id, tool_name, handshake
+                                )
+                        finally:
+                            teardown_scope.deadline = close_by
+                        raise
                     teardown_scope.deadline = anyio.current_time() + handshake
         teardown_cut = teardown_scope.cancelled_caught
     except Exception as exc:
@@ -918,6 +992,13 @@ async def call_sidecar_once(
         )
         if sent_at is not None and lost_after is None:
             lost_after = time.monotonic() - sent_at
+
+    if cancelled or (caller is not None and caller.cancelling() > cancels_before):
+        # A cut above, or the end of the connection while the cancel was forwarded,
+        # absorbed a cancel of the caller. One of a scope around the caller is raised
+        # by the next wait, under that scope's own mark.
+        await asyncio.sleep(0)
+        raise asyncio.CancelledError()
 
     if failure is None:
         failure = body_failure
@@ -952,6 +1033,7 @@ async def call_sidecar_once(
             )
         return reply
     elapsed = lost_after if lost_after is not None else time.monotonic() - sent_at
+    host_ended = False
     if timed_out:
         cause = f"no reply within the {deadline:g} s delegation deadline"
         logger.warning(
@@ -963,11 +1045,18 @@ async def call_sidecar_once(
         )
     else:
         cause = _describe_failure(failure)
+        host_ended = await _has_ended(port)
         logger.warning(
             "[SIDECAR-LOST] %s: the reply was lost %.1f s after the send (%s); "
             "the call is not re-run locally",
             tool_name,
             elapsed,
-            cause,
+            f"{cause}; nothing serves port {port} any more" if host_ended else cause,
         )
-    return LostInFlight(tool=tool_name, elapsed_s=elapsed, cause=cause)
+    return LostInFlight(
+        tool=tool_name,
+        elapsed_s=elapsed,
+        cause=cause,
+        timed_out=timed_out,
+        host_ended=host_ended,
+    )

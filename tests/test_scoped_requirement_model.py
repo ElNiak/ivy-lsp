@@ -6,8 +6,11 @@ from ivy_lsp.core.analysis.requirement_graph import (
     EdgeType,
     RequirementGraph,
     RequirementNode,
+    StateVarNode,
+    StateWrite,
 )
 from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel, TestScope
+from tests.helpers.save_targets import scope as _scope
 
 
 def _make_req(
@@ -18,7 +21,7 @@ def _make_req(
         kind=kind,
         formula_text=formula,
         line=line,
-        col=0,
+        start_col=0,
         file=file,
         monitor_action=action,
         mixin_kind=mixin_kind,
@@ -457,17 +460,6 @@ _HARNESS = "/p/stack/verify.ivy"
 _SHARED = "/p/stack/shared.ivy"
 
 
-def _scope(test_file, closure, kind):
-    return TestScope(
-        test_file=test_file,
-        include_closure=frozenset({test_file, *closure}),
-        exported_actions=frozenset({"quic.send"}),
-        imported_actions=frozenset(),
-        tester_role="unknown",
-        kind=kind,
-    )
-
-
 @pytest.fixture
 def kinded_model():
     """Two test entry points and one verification harness.
@@ -624,3 +616,30 @@ class TestRemapPathsKeepsKind:
         (remapped,) = model.list_test_files()
         assert remapped != relative
         assert model.get_test_scope(remapped).kind == kind
+
+
+class TestAGraphMovesFromOnePlaceToAnother:
+    @pytest.mark.parametrize("place", ["checkout", "check:out"])
+    def test_what_names_a_file_follows_and_nothing_else_does(self, tmp_path, place):
+        """The ids, edges and write sites; a requirement of an RFC names no file."""
+        built, read = (tmp_path.resolve() / name / place for name in ("from", "to"))
+        file = str(built / "p/a.ivy")
+        model = ScopedRequirementModel()
+        model.add_state_var(StateVarNode("/n", "n", "n", file, 0, protocol=""))
+        init = StateWrite(var="n", file=file, line=8, action="")
+        model.add_file_requirements(file, [_make_req(file, 4)], [init])
+        model.add_edge(f"{file}:4", EdgeType.COVERS, "rfc9000:4.1")
+
+        def files_open_with(folder: str) -> None:
+            moved = f"{folder}a.ivy"
+            assert model.requirements[f"{moved}:4"].id == f"{moved}:4"
+            assert set(model.edges) == {
+                (f"{moved}:4", EdgeType.COVERS, "rfc9000:4.1"),
+                (f"{moved}:8:write:n", EdgeType.WRITES, "/n"),
+            }
+            assert model.write_sites == {(f"{moved}:8:write:n", "/n"): [(moved, 8)]}
+
+        model.make_relative(str(built / "p"))
+        files_open_with("")
+        model.remap_paths(str(read / "p"))
+        files_open_with(f"{read}/p/")

@@ -7,21 +7,13 @@ hover.py, call_hierarchy.py, implementation.py, and document_symbols.py.
 
 from __future__ import annotations
 
-import functools
 import os
-from typing import TYPE_CHECKING, Any, FrozenSet, Iterator, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Iterator, List, Optional, Tuple
+
+from ivy_lsp.core.parsing.token_stream import reserved_words
 
 if TYPE_CHECKING:
     from ivy_lsp.infra.utils.scope_ranking import FileScope
-
-
-@functools.lru_cache(maxsize=None)
-def _reserved_words() -> FrozenSet[str]:
-    """Return Ivy's reserved words (``IVY_KEYWORDS``), read once."""
-    # Deferred: completion imports the ranking this module's callers use.
-    from ivy_lsp.lsp.completion import IVY_KEYWORDS
-
-    return frozenset(IVY_KEYWORDS)
 
 
 def _candidates(word: str) -> Iterator[str]:
@@ -32,8 +24,12 @@ def _candidates(word: str) -> Iterator[str]:
 
 
 def is_reserved(word: str) -> bool:
-    """Whether *word* is one of Ivy's reserved words, which name no declaration."""
-    return word in _reserved_words()
+    """Whether *word* is a reserved word, which names no declaration.
+
+    A reserved word is one Ivy's lexer reserves at the language version the
+    engine reads a file at (``reserved_words``).
+    """
+    return word in reserved_words()
 
 
 def _row_key(row: Any) -> Tuple[str, Tuple[int, ...], str]:
@@ -101,7 +97,7 @@ def lookup_in_file_scope(
     leading part, takes its rows: the indexer's lookup, plus for a plain name
     the rows of that name below the top level of the file scope's files, which
     the lookup leaves out whenever a top-level namesake exists anywhere. A
-    reserved word (``IVY_KEYWORDS``) takes no rows. The first candidate with a
+    reserved word (``is_reserved``) takes no rows. The first candidate with a
     row in the file scope answers with its rows; when none has one, *word*'s
     own rows answer, never a stripped suffix's. The declaration rows of
     *filepath* named *word* that start on *line* are always added, a reserved
@@ -118,7 +114,7 @@ def lookup_in_file_scope(
     Returns:
         The rows, each once by file, range and name.
     """
-    reserved = _reserved_words()
+    reserved = reserved_words()
     file_rows = hasattr(indexer, "get_symbols")
     own: List[Any] = []
     answer: Optional[List[Any]] = None

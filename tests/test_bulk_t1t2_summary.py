@@ -10,7 +10,6 @@ import threading
 from unittest.mock import patch
 
 import pytest
-from _silent_handlers import find_silent_broad_handlers
 
 from ivy_lsp.core.adapters.null_adapter import (
     NullAstEnrichmentAdapter,
@@ -410,16 +409,3 @@ def test_orchestrator_still_emits_disabled_diagnostic():
     event = call.kwargs["extra"]["event"]
     assert "disabled" in call.args[0]
     assert (event.category, event.phase) == (LogCategory.DIAGNOSTIC, "bulk_t1t2")
-
-
-@pytest.mark.parametrize(
-    "modpath",
-    [
-        "ivy_lsp/core/semantic/analysis_pipeline.py",
-        "ivy_lsp/lsp/bulk_orchestrator.py",
-        "ivy_lsp/core/semantic/summaries.py",
-    ],
-)
-def test_touched_files_have_no_silent_broad_handlers(modpath):
-    root = os.path.join(os.path.dirname(__file__), "..")
-    assert find_silent_broad_handlers(os.path.join(root, modpath)) == []

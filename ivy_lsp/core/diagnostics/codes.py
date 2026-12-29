@@ -44,7 +44,9 @@ _reg(
     DiagnosticDescriptor(
         code="ivy.syntax.missingLangHeader",
         title="Missing #lang header",
-        explanation="Ivy files should start with a #lang directive (e.g. #lang ivy1.7).",
+        explanation=(
+            "Ivy files should start with a #lang directive (e.g. #lang ivy1.7)."
+        ),
         default_severity=lsp.DiagnosticSeverity.Warning,
         source="ivy-lint",
         has_quick_fix=True,
@@ -103,7 +105,9 @@ _reg(
     DiagnosticDescriptor(
         code="ivy.naming.symbolConflict",
         title="Symbol conflict: '{symbol}'",
-        explanation="A symbol conflicts with another definition at the indicated location.",
+        explanation=(
+            "A symbol conflicts with another definition at the indicated location."
+        ),
         default_severity=lsp.DiagnosticSeverity.Error,
         source="ivy",
         has_related_info=True,
@@ -337,7 +341,10 @@ _reg(
     DiagnosticDescriptor(
         code="ivy.verify.counterexample",
         title="Counterexample found",
-        explanation="A counterexample was found during verification, indicating a potential violation.",
+        explanation=(
+            "A counterexample was found during verification, indicating a "
+            "potential violation."
+        ),
         default_severity=lsp.DiagnosticSeverity.Error,
         source="ivy_check",
         has_related_info=True,
@@ -353,9 +360,11 @@ _reg(
     DiagnosticDescriptor(
         code="ivy.include.nearMiss",
         title="Unresolved include — did you mean '{suggestion}'?",
-        explanation="An include directive could not be resolved but a similarly named file was found nearby.",
-        default_severity=lsp.DiagnosticSeverity.Warning,
+        explanation="An include directive could not be resolved, but a workspace file "
+        "or a module of Ivy's library has a similar name.",
+        default_severity=lsp.DiagnosticSeverity.Error,
         source="ivy-lint",
+        has_quick_fix=True,
     )
 )
 
@@ -366,8 +375,9 @@ _reg(
         code="ivy.state.missingInit",
         title="State variable '{name}' never initialized",
         explanation=(
-            "A relation or function is declared but never assigned in an 'after init' block. "
-            "Ivy state starts with arbitrary values; add an initializer to make behavior deterministic."
+            "A relation or function is declared but never assigned in an 'after init' "
+            "block. Ivy state starts with arbitrary values; add an initializer to "
+            "make behavior deterministic."
         ),
         default_severity=lsp.DiagnosticSeverity.Warning,
         source="ivy-lint",
@@ -394,8 +404,8 @@ _reg(
         code="ivy.naming.duplicateDecl",
         title="Duplicate declaration of '{name}'",
         explanation=(
-            "A relation, function, type, or individual is declared more than once in the same file. "
-            "Remove or rename one of the declarations."
+            "A relation, function, type, or individual is declared more than once in "
+            "the same file. Remove or rename one of the declarations."
         ),
         default_severity=lsp.DiagnosticSeverity.Error,
         source="ivy-lint",
@@ -407,7 +417,10 @@ _reg(
     DiagnosticDescriptor(
         code="ivy.type.placeholderTag",
         title="Non-numeric tag value — placeholder?",
-        explanation="A # tag= comment contains a non-numeric value, which is likely a placeholder that has not been assigned a real RFC tag number.",
+        explanation=(
+            "A # tag= comment contains a non-numeric value, which is likely a "
+            "placeholder that has not been assigned a real RFC tag number."
+        ),
         default_severity=lsp.DiagnosticSeverity.Information,
         source="ivy-lint",
     )
@@ -417,7 +430,10 @@ _reg(
     DiagnosticDescriptor(
         code="ivy.type.duplicateTag",
         title="Duplicate RFC tag value",
-        explanation="The same numeric tag value appears more than once in the file; each requirement should have a unique tag.",
+        explanation=(
+            "The same numeric tag value appears more than once in the file; each "
+            "requirement should have a unique tag."
+        ),
         default_severity=lsp.DiagnosticSeverity.Warning,
         source="ivy-lint",
     )
@@ -445,7 +461,10 @@ _reg(
     DiagnosticDescriptor(
         code="ivy.require.commentedOut",
         title="Commented-out require/ensure/assume/assert statement",
-        explanation="A requirement keyword appears inside a comment; consider re-enabling or removing it to keep the model accurate.",
+        explanation=(
+            "A requirement keyword appears inside a comment; consider re-enabling or "
+            "removing it to keep the model accurate."
+        ),
         default_severity=lsp.DiagnosticSeverity.Hint,
         source="ivy-lint",
     )
@@ -455,7 +474,10 @@ _reg(
     DiagnosticDescriptor(
         code="ivy.require.deadGuard",
         title="Dead guard: 'require false'",
-        explanation="A 'require false' statement marks this path as unreachable; it is only reachable through variant specializations.",
+        explanation=(
+            "A 'require false' statement marks this path as unreachable; it is only "
+            "reachable through variant specializations."
+        ),
         default_severity=lsp.DiagnosticSeverity.Information,
         source="ivy-lsp-coverage",
     )
@@ -465,7 +487,10 @@ _reg(
     DiagnosticDescriptor(
         code="ivy.monitor.orphanedHook",
         title="Monitor targets action with no definition in include closure",
-        explanation="A before/after monitor references an action that has no declaration in the transitive include closure.",
+        explanation=(
+            "A before/after monitor references an action that has no declaration in "
+            "the transitive include closure."
+        ),
         default_severity=lsp.DiagnosticSeverity.Warning,
         source="ivy-lsp-coverage",
     )
@@ -475,7 +500,10 @@ _reg(
     DiagnosticDescriptor(
         code="ivy.state.unusedStateVar",
         title="Unused state variable",
-        explanation="A state variable has no reads or writes recorded in the requirement graph.",
+        explanation=(
+            "A state variable has no reads or writes recorded in the "
+            "requirement graph."
+        ),
         default_severity=lsp.DiagnosticSeverity.Hint,
         source="ivy-lsp-coverage",
     )
@@ -490,7 +518,10 @@ _reg(
     DiagnosticDescriptor(
         code="ivy.include.shadowDeclaration",
         title="Symbol shadows declaration in another file",
-        explanation="A symbol with the same name is also declared in a different file in the same protocol; the local declaration shadows the other.",
+        explanation=(
+            "A symbol with the same name is also declared in a different file in the "
+            "same protocol; the local declaration shadows the other."
+        ),
         default_severity=lsp.DiagnosticSeverity.Hint,
         source="ivy-lsp-semantic",
         has_related_info=True,

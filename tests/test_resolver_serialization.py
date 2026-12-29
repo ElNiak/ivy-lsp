@@ -21,4 +21,4 @@ class TestResolverSerialization:
         d = original.to_config_dict()
         restored = IncludeResolver.from_config(d)
         assert restored._workspace_root == original._workspace_root
-        assert restored._exclude_paths == original._exclude_paths
+        assert restored.exclude_paths == original.exclude_paths == ("build",)

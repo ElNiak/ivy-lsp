@@ -6,17 +6,30 @@ requirement manifests to enable RFC traceability and coverage analysis.
 
 from __future__ import annotations
 
-import logging
 import os
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+from itertools import chain
 from typing import Any, Dict, List, Optional, cast
 
+import yaml
+
 from ivy_lsp.core.semantic.nodes import ManifestMetadata, RfcAnnotation, RfcRequirement
+from ivy_lsp.infra.observability import get_logger
+from ivy_lsp.infra.utils.folder_exclusion import (
+    DEFAULT_EXCLUDE_DIRS,
+    is_excluded_path,
+    searched_folders,
+)
+from ivy_lsp.infra.utils.linked_folders import linked_protocol_folders
+from ivy_lsp.infra.utils.serialization import (
+    UNREADABLE_YAML_ERRORS,
+    unreadable_yaml_reason,
+)
 from ivy_lsp.infra.utils.source_masking import mask_non_code
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 # An RFC tag: a document id (lowercase letters then digits), ':', and a section
 # that is an RFC section's number. That is either a numbered section, a digit
@@ -214,24 +227,38 @@ def is_trivial_formula(kind: str, formula_text: str) -> bool:
     return formula_text.strip().rstrip(";").strip() == "true"
 
 
-def _annotated_code(raw: List[str], masked: List[str], i: int) -> str:
-    """The code an annotation on line *i* attaches to, comments masked out.
+def annotated_code_index(raw: List[str], masked: List[str], i: int) -> Optional[int]:
+    """The 0-based line of the code an annotation on line *i* attaches to.
 
     A tag either sits on the code line or opens a comment on the line above
     the code it describes; in the second shape the tagged line holds no code,
     so this looks ahead to the first line that does. A blank line ends that
     search -- past it the comment is a section header, not an annotation.
+
+    Args:
+        raw: The file's lines as written.
+        masked: The same lines with comments and native blocks blanked.
+        i: The tag's 0-based line.
+
+    Returns:
+        The code's line, or ``None`` when nothing can be attributed.
     """
     if i < 0 or i >= len(masked):
-        return ""
+        return None
     if masked[i].strip():
-        return masked[i]
+        return i
     j = i + 1
     while j < len(masked) and not masked[j].strip():
         if not raw[j].strip():
-            return ""
+            return None
         j += 1
-    return masked[j] if j < len(masked) else ""
+    return j if j < len(masked) else None
+
+
+def _annotated_code(raw: List[str], masked: List[str], i: int) -> str:
+    """The code an annotation on line *i* attaches to, comments masked; "" if none."""
+    j = annotated_code_index(raw, masked, i)
+    return "" if j is None else masked[j]
 
 
 def parse_file_rfc_annotations(source: str, filepath: str) -> List[RfcAnnotation]:
@@ -291,7 +318,7 @@ def parse_file_rfc_annotations(source: str, filepath: str) -> List[RfcAnnotation
             continue
         annotations.append(
             RfcAnnotation(
-                id=f"{filepath}:{i}:0",
+                id=f"{filepath}:{i}:tags",
                 file=filepath,
                 line=i,
                 tags=tags,
@@ -304,6 +331,49 @@ def parse_file_rfc_annotations(source: str, filepath: str) -> List[RfcAnnotation
 # ---------------------------------------------------------------------------
 # Manifest loading
 # ---------------------------------------------------------------------------
+
+
+#: The one warning of a manifest that can be read and holds no mapping.
+ROOT_IS_NO_MAPPING = "Manifest root is not a mapping"
+_REQUIREMENTS_IS_NO_MAPPING = "'requirements' field is not a mapping"
+
+
+class ManifestShapeError(yaml.YAMLError):
+    """A manifest that is YAML and does not hold what a manifest holds.
+
+    Its text says the whole fault, as that of a YAML error does.
+    """
+
+
+@dataclass
+class ManifestLoadResult:
+    """What one read of a manifest gave.
+
+    Attributes:
+        requirements: The requirements the manifest lists, by their ids.
+        metadata: Its ``metadata`` section, or None when it has none.
+        warnings: What the load has to say of the manifest: why it could not be
+            read, else what ``validate_manifest`` names.
+        path: The manifest's path.
+        cause: What kept the manifest from being read: the error of the read or of
+            the parse, or a :class:`ManifestShapeError`. None when it was read.
+        left_out: The id of each entry of ``requirements`` that is no mapping, so
+            that it is in none of the requirements; written on one line.
+        rfc: Its ``rfc`` field, "" when it has none.
+    """
+
+    requirements: Dict[str, RfcRequirement] = field(default_factory=dict)
+    metadata: Optional[ManifestMetadata] = None
+    warnings: List[str] = field(default_factory=list)
+    path: str = ""
+    cause: Optional[Exception] = None
+    left_out: List[str] = field(default_factory=list)
+    rfc: str = ""
+
+    @property
+    def unread(self) -> bool:
+        """Whether what the manifest lists is not known."""
+        return self.cause is not None
 
 
 def load_requirement_manifest(path: str) -> Dict[str, RfcRequirement]:
@@ -324,93 +394,48 @@ def load_requirement_manifest(path: str) -> Dict[str, RfcRequirement]:
 
     ``note`` and ``witness`` are read as written, ``""`` when an entry has none
     or writes the key with no value.
+
+    Args:
+        path: The manifest's path.
+
+    Returns:
+        The requirements by their ids; none when the manifest cannot be read, which
+        the log says.
     """
-    try:
-        import yaml
-    except ImportError:
-        logger.warning("PyYAML not installed; cannot load manifest %s", path)
-        return {}
-
-    try:
-        with open(path, encoding="utf-8") as f:
-            data = yaml.safe_load(f)
-    except (yaml.YAMLError, OSError):
-        logger.warning("Failed to load manifest %s", path, exc_info=True)
-        return {}
-
-    if not isinstance(data, dict):
-        return {}
-
-    # Validate manifest and log warnings
-    manifest_warnings = validate_manifest(data)
-    for warning in manifest_warnings:
-        logger.warning("Manifest %s: %s", path, warning)
-
-    rfc_name = data.get("rfc", "")
-    reqs_data = data.get("requirements", {})
-    if not isinstance(reqs_data, dict):
-        return {}
-
-    result: Dict[str, RfcRequirement] = {}
-    for tag_id, req_data in reqs_data.items():
-        if not isinstance(req_data, dict):
-            continue
-        result[str(tag_id)] = RfcRequirement(
-            id=str(tag_id),
-            rfc=str(rfc_name),
-            section=str(req_data.get("section", "")),
-            text=str(req_data.get("text", "")),
-            level=cast(Any, canonical_level(req_data.get("level"))),
-            layer=str(req_data.get("layer", "")),
-            testable=bool(req_data.get("testable", True)),
-            note=str(req_data.get("note") or ""),
-            witness=str(req_data.get("witness") or ""),
-        )
-
-    return result
-
-
-# ---------------------------------------------------------------------------
-# Manifest with metadata
-# ---------------------------------------------------------------------------
-
-
-@dataclass
-class ManifestLoadResult:
-    """Result of loading a manifest with metadata."""
-
-    requirements: Dict[str, RfcRequirement] = field(default_factory=dict)
-    metadata: Optional[ManifestMetadata] = None
-    warnings: List[str] = field(default_factory=list)
-    path: str = ""
+    return load_manifest_with_metadata(path).requirements
 
 
 def load_manifest_with_metadata(path: str) -> ManifestLoadResult:
-    """Load a manifest with optional metadata section.
+    """Load a manifest, its optional ``metadata`` section included.
 
-    Parses the ``metadata:`` key from the YAML if present. Runs
-    ``validate_manifest()`` and collects warnings. The signature of
-    ``load_requirement_manifest()`` is unchanged (9 call sites depend
-    on it returning ``Dict[str, RfcRequirement]``).
+    The file is read once, so that the requirements, the warnings and the cause of
+    a failure speak of the same text. The log names each of them.
+
+    Args:
+        path: The manifest's path.
+
+    Returns:
+        What the read gave. An empty file, a root that is no mapping, and
+        ``requirements`` that are no mapping count as not read; a manifest without
+        requirements, or whose ``requirements`` is null or empty, lists none.
     """
-    try:
-        import yaml
-    except ImportError:
-        return ManifestLoadResult(path=path, warnings=["PyYAML not installed"])
-
     try:
         with open(path, encoding="utf-8") as f:
             data = yaml.safe_load(f)
-    except (yaml.YAMLError, OSError) as exc:
-        return ManifestLoadResult(path=path, warnings=[f"Failed to load: {exc}"])
-
-    if not isinstance(data, dict):
+    except UNREADABLE_YAML_ERRORS as exc:
+        logger.warning("Failed to load manifest %s", path, exc_info=True)
+        reason = unreadable_yaml_reason(exc)
         return ManifestLoadResult(
-            path=path, warnings=["Manifest root is not a mapping"]
+            path=path, warnings=[f"Failed to load: {reason}"], cause=exc
         )
 
     warnings = validate_manifest(data)
-    requirements = load_requirement_manifest(path)
+    for warning in warnings:
+        logger.warning("Manifest %s: %s", path, warning)
+    if not isinstance(data, dict):
+        return ManifestLoadResult(
+            path=path, warnings=warnings, cause=ManifestShapeError(ROOT_IS_NO_MAPPING)
+        )
 
     # Parse metadata if present
     metadata = None
@@ -430,11 +455,43 @@ def load_manifest_with_metadata(path: str) -> ManifestLoadResult:
             draft_version=str(meta_data.get("draft_version", "")),
         )
 
+    entries = data.get("requirements")
+    if entries is None:
+        entries = {}
+    if not isinstance(entries, dict):
+        return ManifestLoadResult(
+            metadata=metadata,
+            warnings=warnings,
+            path=path,
+            cause=ManifestShapeError(_REQUIREMENTS_IS_NO_MAPPING),
+        )
+
+    rfc_name = data.get("rfc", "")
+    requirements: Dict[str, RfcRequirement] = {}
+    left_out: List[str] = []
+    for tag_id, req_data in entries.items():
+        if not isinstance(req_data, dict):
+            left_out.append(_on_one_line(tag_id))
+            continue
+        requirements[str(tag_id)] = RfcRequirement(
+            id=str(tag_id),
+            rfc=str(rfc_name),
+            section=str(req_data.get("section", "")),
+            text=str(req_data.get("text", "")),
+            level=cast(Any, canonical_level(req_data.get("level"))),
+            layer=str(req_data.get("layer", "")),
+            testable=bool(req_data.get("testable", True)),
+            note=str(req_data.get("note") or ""),
+            witness=str(req_data.get("witness") or ""),
+        )
+
     return ManifestLoadResult(
         requirements=requirements,
         metadata=metadata,
         warnings=warnings,
         path=path,
+        left_out=left_out,
+        rfc=str(data.get("rfc") or ""),
     )
 
 
@@ -456,6 +513,11 @@ _LEVEL_SYNONYMS: Dict[str, str] = {
 }
 # What a requirement with no level loads as; validate_manifest warns about it.
 _DEFAULT_LEVEL = "MUST"
+
+
+def _on_one_line(req_id: object) -> str:
+    """Write an entry's id for a warning: a quoted key may span lines, that may not."""
+    return " ".join(str(req_id).split())
 
 
 def _written_level(written: object) -> str:
@@ -537,7 +599,7 @@ def validate_manifest(data: dict) -> List[str]:
     warnings: List[str] = []
 
     if not isinstance(data, dict):
-        warnings.append("Manifest root is not a mapping")
+        warnings.append(ROOT_IS_NO_MAPPING)
         return warnings
 
     if not data.get("rfc"):
@@ -548,31 +610,31 @@ def validate_manifest(data: dict) -> List[str]:
         warnings.append("Missing 'requirements' field")
         return warnings
     if not isinstance(reqs, dict):
-        warnings.append("'requirements' field is not a mapping")
+        warnings.append(_REQUIREMENTS_IS_NO_MAPPING)
         return warnings
 
     seen_ids: set[str] = set()
     for req_id, req_data in reqs.items():
-        str_id = str(req_id)
-        if str_id in seen_ids:
-            warnings.append(f"Duplicate requirement ID: {str_id}")
-        seen_ids.add(str_id)
+        named = _on_one_line(req_id)
+        if str(req_id) in seen_ids:
+            warnings.append(f"Duplicate requirement ID: {named}")
+        seen_ids.add(str(req_id))
 
         if not isinstance(req_data, dict):
-            warnings.append(f"{str_id}: requirement entry is not a mapping")
+            warnings.append(f"{named}: requirement entry is not a mapping")
             continue
 
         if not req_data.get("text"):
-            warnings.append(f"{str_id}: missing or empty 'text' field")
+            warnings.append(f"{named}: missing or empty 'text' field")
         if not req_data.get("section"):
-            warnings.append(f"{str_id}: missing or empty 'section' field")
+            warnings.append(f"{named}: missing or empty 'section' field")
 
         level = _written_level(req_data.get("level"))
         if not level:
-            warnings.append(f"{str_id}: missing or empty 'level' field")
+            warnings.append(f"{named}: missing or empty 'level' field")
         elif level not in _VALID_LEVELS and level not in _LEVEL_SYNONYMS:
             warnings.append(
-                f"{str_id}: invalid level '{req_data.get('level')}'. "
+                f"{named}: invalid level '{req_data.get('level')}'. "
                 f"Valid levels: {sorted(_VALID_LEVELS)}"
             )
 
@@ -584,34 +646,130 @@ def validate_manifest(data: dict) -> List[str]:
 # ---------------------------------------------------------------------------
 
 
-def find_manifests(workspace_root: str, protocol: str | None = None) -> List[str]:
+#: How the file name of a requirement manifest ends.
+MANIFEST_NAME_END = "_requirements.yaml"
+
+
+def find_manifests(
+    workspace_root: str,
+    protocol: str | None = None,
+    *,
+    exclude_paths: Iterable[str],
+    unread: Optional[List[OSError]] = None,
+    searched: Optional[List[str]] = None,
+) -> List[str]:
     """Glob for ``*_requirements.yaml`` under ``protocol-testing/`` or the root itself.
+
+    A folder the project excludes is not searched, nor anything beneath it. Nor is
+    one named in
+    :data:`~ivy_lsp.infra.utils.folder_exclusion.DEFAULT_EXCLUDE_DIRS`, at any
+    depth, as both walks for ``.ivy`` files skip it. Such a name does not count for
+    *workspace_root* itself, where the search starts. A protocol's folder that is a
+    link is searched, and named by the link; another link to a folder is not followed.
+    A folder that such a link leads to is not searched below another protocol's: its
+    manifests are found once, under the link's name.
 
     Args:
         workspace_root: Workspace root or a protocol directory inside
             ``protocol-testing/`` (e.g. from IndexBuilder per-protocol builds).
         protocol: When set, restrict search to ``protocol-testing/{protocol}/``
-            so manifests from other protocols are excluded.
+            so manifests from other protocols are excluded. A protocol whose
+            folder has a skipped name has none.
+        exclude_paths: The project's excluded folders, relative to
+            *workspace_root* or absolute. A caller that searches a protocol
+            directory names them from that directory, or in full. Empty when
+            nothing is excluded.
+        unread: When given, gains the error of each folder that could not be
+            listed, in the order of their paths, so that a caller can say what
+            was not searched; without it, one WARNING names each. A folder that
+            is left out gives none.
+        searched: When given, gains the path of each folder that was listed.
+
+    Returns:
+        The manifests' paths, sorted.
     """
+    excluded = [os.path.join(workspace_root, p) for p in exclude_paths if p]
     results: List[str] = []
     pt_dir = os.path.join(workspace_root, "protocol-testing")
+    starts: List[str] = []
     if os.path.isdir(pt_dir):
+        links = linked_protocol_folders(workspace_root)
         if protocol:
             proto_dir = os.path.join(pt_dir, protocol)
-            search_root = proto_dir if os.path.isdir(proto_dir) else pt_dir
-        else:
-            search_root = pt_dir
+            if protocol in DEFAULT_EXCLUDE_DIRS and os.path.isdir(proto_dir):
+                # A walk from the workspace root does not reach it.
+                return []
+            if os.path.isdir(proto_dir):
+                starts = [proto_dir]
+        if not starts:
+            # protocol-testing/ is listed too when it is itself a link.
+            linked = [os.path.join(workspace_root, place) for _folder, place in links]
+            starts = list(dict.fromkeys([pt_dir, *linked]))
+        for start in starts:
+            real = os.path.realpath(start)
+            excluded += [
+                os.path.join(start, os.path.relpath(folder, real))
+                for folder, _place in links
+                if folder != real and is_excluded_path(folder, [real])
+            ]
     else:
         # Fallback: root is already inside protocol-testing/ (IndexBuilder)
-        search_root = workspace_root
-    for dirpath, _dirnames, filenames in os.walk(search_root):
+        starts = [workspace_root]
+
+    def _note_unread(exc: OSError) -> None:
+        # One gone since the walk began holds nothing.
+        if isinstance(exc, FileNotFoundError):
+            return
+        if unread is not None:
+            unread.append(exc)
+        else:
+            logger.warning(
+                "%s was not searched for requirement manifests (%s); any "
+                "requirement listed there is missing",
+                exc.filename,
+                exc.strerror,
+            )
+
+    walks = (searched_folders(start, excluded, _note_unread) for start in starts)
+    for dirpath, filenames in chain.from_iterable(walks):
+        if searched is not None:
+            searched.append(dirpath)
         for fname in filenames:
-            if fname.endswith("_requirements.yaml"):
+            if fname.endswith(MANIFEST_NAME_END):
                 results.append(os.path.join(dirpath, fname))
+    if unread is not None:
+        unread.sort(key=lambda exc: exc.filename)
     # os.walk() does not guarantee traversal order, so sort for a
     # deterministic result -- manifest order drives first-seen prefix
     # matching downstream.
     return sorted(results)
+
+
+def load_manifests(
+    workspace_root: str,
+    protocol: str | None = None,
+    *,
+    exclude_paths: Iterable[str],
+    unread: Optional[List[OSError]] = None,
+) -> List[ManifestLoadResult]:
+    """Find the requirement manifests and load each once.
+
+    Args:
+        workspace_root: As :func:`find_manifests` takes it.
+        protocol: As :func:`find_manifests` takes it.
+        exclude_paths: As :func:`find_manifests` takes them.
+        unread: As :func:`find_manifests` takes it: the folders that could not be
+            listed. A manifest that could not be read is in the answer.
+
+    Returns:
+        What the read of each manifest gave, in the order of their paths.
+    """
+    return [
+        load_manifest_with_metadata(path)
+        for path in find_manifests(
+            workspace_root, protocol, exclude_paths=exclude_paths, unread=unread
+        )
+    ]
 
 
 def owning_protocol_dir(path: str, protocol_dirs: Iterable[str]) -> Optional[str]:
@@ -770,25 +928,104 @@ def credit_exact_ids(
     return covered_ids, vacuous_ids
 
 
-def no_requirement_tags_warning(tags: list[str], protocol: str) -> str:
+@dataclass(frozen=True)
+class TagSite:
+    """One RFC tag at one tagged line.
+
+    Attributes:
+        tag: The tag as written, without its brackets.
+        file: The tagged line's file, as the annotation names it.
+        line: The tagged line, as the annotation numbers it.
+    """
+
+    tag: str
+    file: str
+    line: int
+
+
+@dataclass(frozen=True)
+class TagCredit:
+    """What one walk over a reading's RFC tags credits, before any demotion.
+
+    Attributes:
+        sites: Per requirement id, each annotation whose tag reaches it, with
+            whether that tag names the id exactly, in the walk's order.
+        exact_ids: Every id some tag names exactly.
+        non_exact_tags: One entry per tag site that names no id exactly, on a
+            protocol whose manifests list requirements.
+        unlisted_tags: The same entries on a protocol whose manifests list none.
+    """
+
+    sites: Dict[str, List[tuple[RfcAnnotation, bool]]]
+    exact_ids: set[str]
+    non_exact_tags: List[TagSite]
+    unlisted_tags: List[TagSite]
+
+
+def credit_tags(
+    annotations: Iterable[RfcAnnotation],
+    manifest_keys: set[str],
+    *,
+    protocol_lists_none: bool,
+) -> TagCredit:
+    """Walk every tag of every annotation once, as coverage credits them.
+
+    A tag that names a manifest id exactly credits it (:func:`exact_manifest_id`);
+    any other tag reaches each id its prefix expands to
+    (:func:`normalize_tag_to_manifest_ids`) as a coarse site, and is kept for
+    the coarse-tag warnings -- or, on a protocol whose manifests list no
+    requirement, for the one warning that names them all.
+
+    Args:
+        annotations: The reading's RFC tagged lines.
+        manifest_keys: The reading's protocol's manifest requirement ids.
+        protocol_lists_none: Whether that protocol's manifests list none.
+
+    Returns:
+        The walk's sites, exact ids and non-exact tag entries.
+    """
+    sites: Dict[str, List[tuple[RfcAnnotation, bool]]] = {}
+    exact_ids: set[str] = set()
+    non_exact_tags: List[TagSite] = []
+    unlisted_tags: List[TagSite] = []
+    for ann in annotations:
+        for tag in ann.tags:
+            exact_id = exact_manifest_id(tag, manifest_keys)
+            if exact_id is not None:
+                exact_ids.add(exact_id)
+                sites.setdefault(exact_id, []).append((ann, True))
+                continue
+            site = TagSite(tag, ann.file, ann.line)
+            if protocol_lists_none:
+                unlisted_tags.append(site)
+            else:
+                non_exact_tags.append(site)
+            for rfc_id in normalize_tag_to_manifest_ids(tag, manifest_keys):
+                sites.setdefault(rfc_id, []).append((ann, False))
+    return TagCredit(sites, exact_ids, non_exact_tags, unlisted_tags)
+
+
+def no_requirement_tags_warning(tags: Iterable[TagSite], protocol: str) -> str:
     """Build the one warning for the RFC tags read on a protocol with no requirement.
 
-    It stands in for the tags' :func:`coarse_and_unresolvable_tag_warnings`:
-    none of the protocol's requirements manifests lists a requirement, so every
-    tag names none. Every tag site is counted, and each tag's document -- the part
-    before its first ``:``, which ``_RFC_TAG_RE`` guarantees -- is named once,
-    sorted, so the text does not depend on the order a model returns its tags in.
+    It stands in for the tags' :func:`tag_warnings`: none of the protocol's
+    requirements manifests lists a requirement, so every tag names none. Every
+    tag site is counted, and each tag's document -- the part before its first
+    ``:``, which ``_RFC_TAG_RE`` guarantees -- is named once, sorted, so the text
+    does not depend on the order a model returns its tags in.
 
     Args:
         tags: The tags read, one entry per tag site.
-        protocol: The protocol none of whose manifests lists a requirement.
+        protocol: The protocol none of whose manifests lists a requirement, or
+            ``"the workspace"`` when none of any protocol does.
 
     Returns:
         ``"<N> RFC tag sites (<documents>) name no requirement of <protocol>: no
         requirements manifest of <protocol> lists one."``, in the singular for
         one site.
     """
-    documents = ", ".join(sorted({tag.partition(":")[0] for tag in tags}))
+    tags = list(tags)
+    documents = ", ".join(sorted({site.tag.partition(":")[0] for site in tags}))
     one = len(tags) == 1
     sites = f"{len(tags)} RFC tag {'site' if one else 'sites'}"
     return (
@@ -797,81 +1034,111 @@ def no_requirement_tags_warning(tags: list[str], protocol: str) -> str:
     )
 
 
-def coarse_and_unresolvable_tag_warnings(
-    tags: Iterable[str], manifest_keys: set[str], credited: set[str]
-) -> List[str]:
+#: A tag warning's ``kind``, and the word that opens its sentence.
+_TAG_KIND_WORDS = {"coarse": "Coarse", "unresolvable": "Unresolvable"}
+
+
+def tag_warnings(
+    tags: Iterable[TagSite], manifest_keys: set[str], credited: set[str]
+) -> List[Dict[str, Any]]:
     """Build one warning per distinct coarse or unresolvable tag of a reading.
 
     Callers already know no tag in *tags* is an exact match (see
-    ``exact_manifest_id``). Two distinct, deliberately differently-worded
-    messages follow from ``normalize_tag_to_manifest_ids``:
+    ``exact_manifest_id``). Two distinct kinds follow from
+    ``normalize_tag_to_manifest_ids``:
 
-    - a tag that reaches requirements by prefix expansion gets a "coarse tag"
-      warning naming every entry it resolves to, none of which it credits;
-    - a tag that reaches none gets a distinctly-worded "unresolvable tag"
-      warning -- it matches nothing at all, exact or by prefix, which is a
-      different defect than being merely imprecise.
+    - a tag that reaches requirements by prefix expansion is ``coarse``, and its
+      text names every entry it resolves to, none of which it credits;
+    - a tag that reaches none is ``unresolvable`` -- it matches nothing at all,
+      exact or by prefix, which is a different defect than being merely imprecise.
 
-    Each distinct tag gets one warning, naming how many sites carry it, and
-    the warnings are sorted by tag, so the same files give the same warnings
-    whatever order the model returns their tags in. A coarse tag's warning
+    Each distinct tag gets one entry carrying how many sites hold it and each
+    site, and the entries are sorted by tag, so the same files give the same
+    warnings whatever order the model returns their tags in. A coarse tag's text
     tells the entries no tag in the reading credits from those an exact tag
-    elsewhere in the reading credits, and when it reaches only credited
-    entries it says the tag adds no coverage.
+    elsewhere in the reading credits, and when it reaches only credited entries
+    it says the tag adds no coverage. The tag and its count are fields, so the
+    text states neither; :func:`tag_warning_sentence` says the whole warning.
 
-    Shared by ``compute_coverage()`` here and by the exact-match counting
-    in ``mcp/tools/traceability.py`` (stats and matrix modes) so the
-    wording -- and the matching logic behind it -- is defined once.
+    Shared by ``compute_coverage()`` here and by the exact-match counting in
+    ``mcp/tools/traceability.py`` (stats and matrix modes), so the wording -- and
+    the matching logic behind it -- is defined once.
 
     Args:
-        tags: The reading's tags that credit nothing, one entry per tag site.
+        tags: The reading's tag sites that credit nothing.
         manifest_keys: Manifest requirement ids, for prefix expansion.
         credited: The ids the same reading credits as covered, after the
             trivial-witness demotion, so a warning never calls credited an
             id the reading counts as uncovered.
 
     Returns:
-        One warning per distinct tag, sorted by tag.
+        One ``{tag, kind, count, sites: [{file, line}], text}`` per distinct tag,
+        sorted by tag, its sites in the reading's order.
     """
-    sites: Dict[str, int] = {}
-    for tag in tags:
-        sites[tag] = sites.get(tag, 0) + 1
-    return [
-        _tag_warning(
-            tag, count, normalize_tag_to_manifest_ids(tag, manifest_keys), credited
+    by_tag: Dict[str, List[TagSite]] = {}
+    for site in tags:
+        by_tag.setdefault(site.tag, []).append(site)
+    entries: List[Dict[str, Any]] = []
+    for tag, group in sorted(by_tag.items()):
+        kind, text = _tag_warning(
+            normalize_tag_to_manifest_ids(tag, manifest_keys), credited
         )
-        for tag, count in sorted(sites.items())
-    ]
+        entries.append(
+            {
+                "tag": tag,
+                "kind": kind,
+                "count": len(group),
+                "sites": [{"file": site.file, "line": site.line} for site in group],
+                "text": text,
+            }
+        )
+    return entries
 
 
-def _tag_warning(tag: str, sites: int, expanded: set[str], credited: set[str]) -> str:
-    """Word one tag's warning for :func:`coarse_and_unresolvable_tag_warnings`."""
-    head = f"[{tag}] ({sites} {'site' if sites == 1 else 'sites'})"
+def tag_warning_sentence(entry: Dict[str, Any]) -> str:
+    """One :func:`tag_warnings` entry as a whole sentence, for a reader with no table.
+
+    Args:
+        entry: A :func:`tag_warnings` entry.
+
+    Returns:
+        ``"<Kind> tag [<tag>] (<n> site(s)) <text>"``.
+    """
+    count = entry["count"]
+    head = f"[{entry['tag']}] ({count} {'site' if count == 1 else 'sites'})"
+    return f"{_TAG_KIND_WORDS[entry['kind']]} tag {head} {entry['text']}"
+
+
+def _tag_warning(expanded: set[str], credited: set[str]) -> tuple[str, str]:
+    """Word one tag's warning for :func:`tag_warnings`: its kind and its text."""
     if not expanded:
         return (
-            f"Unresolvable tag {head} does not match any requirement in the "
-            "manifest, exactly or by prefix."
+            "unresolvable",
+            "does not match any requirement in the manifest, exactly or by prefix.",
         )
     lead = (
-        f"Coarse tag {head} is not an exact requirement ID; it only resolves "
-        f"via prefix expansion to {len(expanded)} requirement(s), "
+        "is not an exact requirement ID; it only resolves via prefix expansion "
+        f"to {len(expanded)} requirement(s), "
     )
     elsewhere = sorted(expanded & credited)
     nowhere = sorted(expanded - credited)
     if not elsewhere:
         return (
+            "coarse",
             f"{lead}none credited as covered: {nowhere}. Use an exact tag per "
-            "requirement."
+            "requirement.",
         )
     if not nowhere:
         return (
+            "coarse",
             f"{lead}each already credited by an exact tag elsewhere in this "
-            f"reading: {elsewhere}. This tag adds no coverage."
+            f"reading: {elsewhere}. This tag adds no coverage.",
         )
     return (
+        "coarse",
         f"{lead}none credited by this tag. Credited by no tag in this reading: "
         f"{nowhere}; credited by an exact tag elsewhere in this reading: "
-        f"{elsewhere}. Use an exact tag per requirement."
+        f"{elsewhere}. Use an exact tag per requirement.",
     )
 
 
@@ -889,9 +1156,10 @@ def compute_coverage(
     entries -- counts as covering none of them; it produces a "coarse tag"
     warning naming those entries instead. A tag that resolves to nothing at
     all, exact or prefix, produces a distinctly worded "unresolvable tag"
-    warning. Each distinct such tag gets one warning, naming its sites
-    (:func:`coarse_and_unresolvable_tag_warnings`). This mirrors -- but is
-    deliberately stricter than -- ``normalize_tag_to_manifest_ids``, which
+    warning. Each distinct such tag gets one warning sentence, naming how many
+    sites carry it (:func:`tag_warnings`, :func:`tag_warning_sentence`). This
+    mirrors -- but is deliberately stricter than --
+    ``normalize_tag_to_manifest_ids``, which
     orphan detection (``is_tag_covered``) uses to ask "does this tag resolve
     to anything at all".
     """
@@ -912,16 +1180,19 @@ def compute_coverage(
     # expansion is a distinct defect from one matching nothing at all, and both
     # are worth telling the author about even though neither earns coverage.
     prefix_only_ids: set[str] = set()
-    non_exact_tags: List[str] = []
+    non_exact_tags: List[TagSite] = []
     for ann in annotations:
         for tag in ann.tags:
             if exact_manifest_id(tag, manifest_keys) is not None:
                 continue
             prefix_only_ids.update(normalize_tag_to_manifest_ids(tag, manifest_keys))
-            non_exact_tags.append(tag)
-    warnings = coarse_and_unresolvable_tag_warnings(
-        non_exact_tags, manifest_keys, covered_ids
-    )
+            non_exact_tags.append(TagSite(tag, ann.file, ann.line))
+    # The monitoring panel reads sentences: it has no table to put the tag,
+    # the count and the sites in.
+    warnings = [
+        tag_warning_sentence(entry)
+        for entry in tag_warnings(non_exact_tags, manifest_keys, covered_ids)
+    ]
 
     prefix_only_ids -= covered_ids
     total = len(requirements)

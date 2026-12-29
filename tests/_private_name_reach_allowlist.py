@@ -1,35 +1,30 @@
-"""The private engine names that tests still reach, by the work that removes them.
+"""The private engine names that tests still reach, grouped by subject.
 
 Read by ``tests/test_private_name_reach.py``. Each key is the subject of an open
-rewrite or design that will take its tests through the public interface; each
-value is the (module, private name) pairs those tests reach today. The list only
-shrinks: whoever removes a reach deletes its entry in the same commit, and the
-guard fails on an entry no test reaches any more, as it does on a reach that no
-entry holds.
+rewrite or design that will take its tests through the public interface or, when
+it starts with ``kept:``, of a design that would have done so and is not planned.
+Each value is the (module, private name) pairs those tests reach today. The list
+only shrinks: whoever removes a reach deletes its entry in the same commit, and
+the guard fails on an entry no test reaches any more, as it does on a reach that
+no entry holds.
 """
 
 from __future__ import annotations
 
 HELD: dict[str, frozenset[tuple[str, str]]] = {
-    "serving graph queries without a fake server": frozenset(
+    "kept: serving graph queries without a fake server is not planned": frozenset(
         {
             ("ivy_lsp.lsp.viz_graphs", "_view_sizes"),
         }
     ),
-    "the deepening of include resolution and staging": frozenset(
+    "kept: the deepening of include resolution and staging is not planned": frozenset(
         {
-            ("ivy_lsp.core.indexer.include_resolver", "_active_layers"),
             ("ivy_lsp.core.indexer.include_resolver", "_collision_map"),
-            ("ivy_lsp.core.indexer.include_resolver", "_exclude_paths"),
-            ("ivy_lsp.core.indexer.include_resolver", "_file_to_layer"),
             ("ivy_lsp.core.indexer.include_resolver", "_file_to_partition"),
             ("ivy_lsp.core.indexer.include_resolver", "_find_source_files"),
             ("ivy_lsp.core.indexer.include_resolver", "_get_std_include_dir"),
-            ("ivy_lsp.core.indexer.include_resolver", "_partition_staging"),
             ("ivy_lsp.core.indexer.include_resolver", "_prune_walk_dirs"),
-            ("ivy_lsp.core.indexer.include_resolver", "_staged_files"),
             ("ivy_lsp.core.indexer.include_resolver", "_staging_dir"),
-            ("ivy_lsp.core.indexer.include_resolver", "_staging_lock"),
             ("ivy_lsp.core.indexer.include_resolver", "_staging_strategy"),
             ("ivy_lsp.core.indexer.include_resolver", "_workspace_layers"),
             ("ivy_lsp.core.indexer.include_resolver", "_workspace_root"),
@@ -37,14 +32,13 @@ HELD: dict[str, frozenset[tuple[str, str]]] = {
             ("ivy_lsp.core.staging.flat", "_STALE_THRESHOLD_SECS"),
             ("ivy_lsp.core.staging.flat", "_cleanup_stale_dirs"),
             ("ivy_lsp.core.staging.flat", "_collision_map"),
-            ("ivy_lsp.core.staging.flat", "_staged_files"),
             ("ivy_lsp.core.staging.flat", "_staging_dir"),
         }
     ),
-    "the deepening of one assembly of the requirement graph": frozenset(
+    (
+        "kept: the deepening of one assembly of the requirement graph is not planned"
+    ): frozenset(
         {
-            ("ivy_lsp.core.analysis.requirement_graph", "_format"),
-            ("ivy_lsp.core.analysis.requirement_graph", "_lock"),
             ("ivy_lsp.core.analysis.test_scope", "_scope_cache"),
             ("ivy_lsp.core.analysis.test_scope", "_test_scopes"),
             ("ivy_lsp.core.indexer._protocols", "_analysis_pipeline"),
@@ -60,7 +54,6 @@ HELD: dict[str, frozenset[tuple[str, str]]] = {
             ("ivy_lsp.core.indexer._protocols", "_parse_for_index"),
             ("ivy_lsp.core.indexer._protocols", "_parser"),
             ("ivy_lsp.core.indexer._protocols", "_read_source"),
-            ("ivy_lsp.core.indexer._protocols", "_symbol_table"),
             ("ivy_lsp.core.indexer._protocols", "_workspace_root"),
             ("ivy_lsp.core.indexer._protocols", "_write_parsed_file"),
             ("ivy_lsp.core.indexer.scope_manager", "_compute_test_scopes"),
@@ -77,7 +70,7 @@ HELD: dict[str, frozenset[tuple[str, str]]] = {
             ("ivy_lsp.mcp.model_builder", "_rebuild_protocol_model"),
         }
     ),
-    "the deepening of one per-file extraction": frozenset(
+    "kept: the deepening of one per-file extraction is not planned": frozenset(
         {
             ("ivy_lsp.core.indexer.parallel_indexer", "_worker_init"),
             ("ivy_lsp.core.indexer.workspace_indexer", "_ScanProgress"),
@@ -95,7 +88,6 @@ HELD: dict[str, frozenset[tuple[str, str]]] = {
             ("ivy_lsp.core.indexer.workspace_indexer", "_parse_for_index"),
             ("ivy_lsp.core.indexer.workspace_indexer", "_parser"),
             ("ivy_lsp.core.indexer.workspace_indexer", "_read_source"),
-            ("ivy_lsp.core.indexer.workspace_indexer", "_symbol_table"),
             ("ivy_lsp.core.indexer.workspace_indexer", "_try_tokenize"),
             ("ivy_lsp.core.indexer.workspace_indexer", "_workspace_root"),
             ("ivy_lsp.core.indexer.workspace_indexer", "_write_parsed_file"),
@@ -106,17 +98,11 @@ HELD: dict[str, frozenset[tuple[str, str]]] = {
             ("ivy_lsp.core.parsing.tiered_extractor", "_TIER1_PROBE_FAILURES_WARNED"),
             ("ivy_lsp.core.parsing.tiered_extractor", "_lexer_available"),
             ("ivy_lsp.core.parsing.tiered_extractor", "_parser_available"),
-            ("ivy_lsp.core.parsing.tiered_extractor", "_resolve_callback"),
             ("ivy_lsp.core.parsing.tiered_extractor", "_try_lexer"),
             ("ivy_lsp.core.parsing.tiered_extractor", "_try_parser"),
         }
     ),
-    "the deepening of one runner for an Ivy tool on a file": frozenset(
-        {
-            ("ivy_lsp.core.verification", "_ivy_entry_command"),
-        }
-    ),
-    "the deepening of one verification run": frozenset(
+    "kept: the deepening of one verification run is not planned": frozenset(
         {
             ("ivy_lsp.mcp.tools.verification", "_STATUS_RANK"),
             ("ivy_lsp.mcp.tools.verification", "_fold_action_fan_out_outcome"),
@@ -127,22 +113,22 @@ HELD: dict[str, frozenset[tuple[str, str]]] = {
             ("ivy_lsp.mcp.tools.verify_journal", "_append_journal_entries"),
         }
     ),
-    "the deepening of protocol identity and home": frozenset(
+    "kept: the deepening of protocol identity and home is not planned": frozenset(
         {
             ("ivy_lsp.lsp.visualization", "_get_requirement_graph"),
             ("ivy_lsp.lsp.visualization", "_resolve_scope"),
             ("ivy_lsp.lsp.visualization", "_serialize_requirement"),
         }
     ),
-    "the deepening of the engine-state seam, `ToolContext`": frozenset(
+    (
+        "kept: the deepening of the engine-state seam, `ToolContext`, is not planned"
+    ): frozenset(
         {
             ("ivy_lsp.mcp.context", "_check_structural_issues"),
             ("ivy_lsp.mcp.context", "_lsp_server_ref"),
             ("ivy_lsp.mcp.context", "_validate_path"),
             ("ivy_lsp.mcp.server", "_build_model"),
             ("ivy_lsp.mcp.server", "_build_requirement_graph"),
-            ("ivy_lsp.mcp.server", "_effective_exclude_dirs"),
-            ("ivy_lsp.mcp.server", "_exclude_paths"),
             ("ivy_lsp.mcp.server", "_graph_builder"),
             ("ivy_lsp.mcp.server", "_model_builder"),
             ("ivy_lsp.mcp.server", "_next_poll_interval"),
@@ -163,34 +149,36 @@ HELD: dict[str, frozenset[tuple[str, str]]] = {
             ("ivy_lsp.mcp.startup", "_restore_workspace_at_boot"),
         }
     ),
-    "the deepening of the protocol index store": frozenset(
+    "kept: the deepening of the protocol index store is not planned": frozenset(
         {
             ("ivy_lsp.core.workspace.context", "_check_staleness"),
             ("ivy_lsp.core.workspace.context", "_load_json"),
             ("ivy_lsp.core.workspace.context", "_load_pickle"),
             ("ivy_lsp.lsp.index_cache", "_load_json"),
-            ("ivy_lsp.lsp.index_writer", "_write_json"),
         }
     ),
-    "the deepening of the tool-runner helpers of `mcp/tools/__init__.py`": frozenset(
+    (
+        "kept: the deepening of the tool-runner helpers of `mcp/tools/__init__.py` "
+        "is not planned"
+    ): frozenset(
         {
-            ("ivy_lsp.mcp.tools", "_COMPLETED_TAIL_S"),
+            ("ivy_lsp.infra.progress", "_COMPLETED_TAIL_S"),
             ("ivy_lsp.mcp.tools", "_Heartbeat"),
             ("ivy_lsp.mcp.tools", "_LOCAL_ONLY_TOOLS"),
             ("ivy_lsp.mcp.tools", "_cancel_safe_wait_for"),
-            ("ivy_lsp.mcp.tools", "_cleanup_sidecar"),
             ("ivy_lsp.mcp.tools", "_error_result"),
             ("ivy_lsp.mcp.tools", "_format_result"),
             ("ivy_lsp.mcp.tools", "_get_effective_timeout"),
             ("ivy_lsp.mcp.tools", "_helpers"),
-            ("ivy_lsp.mcp.tools", "_lock"),
             ("ivy_lsp.mcp.tools", "_runner_deadline"),
             ("ivy_lsp.mcp.tools", "_task"),
-            ("ivy_lsp.mcp.tools", "_tool_semaphore"),
             ("ivy_lsp.mcp.tools", "_try_sidecar_delegation"),
         }
     ),
-    "the deepening of the workflow journal across the engine and the hooks": frozenset(
+    (
+        "kept: the deepening of the workflow journal across the engine and the hooks "
+        "is not planned"
+    ): frozenset(
         {
             ("ivy_lsp.mcp.tools.workflow_state", "_EVENT_PAYLOAD_SCHEMA"),
             ("ivy_lsp.mcp.tools.workflow_state", "_EVENT_VALUE_ENUMS"),
@@ -206,207 +194,77 @@ HELD: dict[str, frozenset[tuple[str, str]]] = {
             ("ivy_lsp.mcp.tools.workflow_state", "_write_journal"),
         }
     ),
-    "the rewrite of the tests of `ivy_lsp/core/analysis/`": frozenset(
-        {
-            ("ivy_lsp.core.analysis.light_mode_extractor", "_LEXER_AVAILABLE"),
-            (
-                "ivy_lsp.core.analysis.light_mode_extractor",
-                "_extract_requirements_regex",
-            ),
-            ("ivy_lsp.core.analysis.light_mode_extractor", "_find_matching_brace"),
-            ("ivy_lsp.core.analysis.mirror", "_lock"),
-            ("ivy_lsp.core.analysis.requirement_extractor", "_extract_bracket_tags"),
-        }
-    ),
     "the rewrite of the tests of `ivy_lsp/core/parsing/`": frozenset(
         {
-            ("ivy_lsp.core.parsing.parser_session", "_build_lock_holder"),
-            ("ivy_lsp.core.parsing.parser_session", "_ivy_build_lock"),
             ("ivy_lsp.core.parsing.parser_session", "_ivy_state_lock"),
             ("ivy_lsp.core.parsing.parser_session", "_parser_lock_holder"),
-            ("ivy_lsp.core.parsing.parser_session", "_resolve_callback"),
-            ("ivy_lsp.core.parsing.parser_session", "_stdlib_path"),
-            ("ivy_lsp.core.parsing.parser_session", "_timeout"),
-            ("ivy_lsp.core.parsing.reference_extraction", "_find_enclosing_action"),
             ("ivy_lsp.core.parsing.symbols", "_includes"),
-        }
-    ),
-    "the rewrite of the tests of `ivy_lsp/core/semantic/`": frozenset(
-        {
-            ("ivy_lsp.core.semantic.model", "_lock"),
-            ("ivy_lsp.core.semantic.model_builder", "_extraction_record"),
-            ("ivy_lsp.core.semantic.summaries", "_MISSING_MODULE_RE"),
-        }
-    ),
-    "the rewrite of the tests of `ivy_lsp/core/workspace/`": frozenset(
-        {
-            ("ivy_lsp.core.workspace.detection", "_apply_marker"),
-            ("ivy_lsp.core.workspace.detection", "_discover_protocols"),
-            ("ivy_lsp.core.workspace.detection", "_panther_heuristic"),
-            ("ivy_lsp.core.workspace.detection", "_read_marker"),
-            ("ivy_lsp.core.workspace.detection", "_resolve_git_worktree"),
-            ("ivy_lsp.core.workspace.detection", "_walk_down_for_marker"),
-            ("ivy_lsp.core.workspace.detection", "_walk_up_for_marker"),
         }
     ),
     "the rewrite of the tests of `ivy_lsp/infra/`": frozenset(
         {
-            ("ivy_lsp.infra.config", "_BOOL_OFF"),
-            ("ivy_lsp.infra.config", "_BOOL_ON"),
-            ("ivy_lsp.infra.config", "_KEYS"),
-            ("ivy_lsp.infra.observability", "_read_session_file"),
-            ("ivy_lsp.infra.utils.async_subprocess", "_semaphore_limit"),
-            ("ivy_lsp.infra.utils.async_subprocess", "_semaphores"),
             ("ivy_lsp.infra.utils.basename_cache", "_cache"),
-            ("ivy_lsp.infra.utils.basename_cache", "_lock"),
             ("ivy_lsp.infra.utils.lazy_builder", "_active"),
-            ("ivy_lsp.infra.utils.lazy_builder", "_building"),
-            ("ivy_lsp.infra.utils.lazy_builder", "_last_error"),
-            ("ivy_lsp.infra.utils.lazy_builder", "_last_failure"),
-            ("ivy_lsp.infra.utils.lazy_builder", "_lock"),
-            ("ivy_lsp.infra.utils.lazy_builder", "_permanent_failed"),
-            ("ivy_lsp.infra.utils.lazy_builder", "_timeout"),
-            ("ivy_lsp.infra.utils.lazy_builder", "_value"),
-            ("ivy_lsp.infra.utils.process", "_wait_for_parent_exit"),
-            ("ivy_lsp.infra.utils.serialization", "_FILE_MODE"),
-            ("ivy_lsp.infra.utils.serialization", "_UMASK"),
-            ("ivy_lsp.infra.utils.serialization", "_log"),
         }
     ),
-    "the rewrite of the tests of `ivy_lsp/lsp/`": frozenset(
+    (
+        "kept: a real start of the language server in the tests that set one up "
+        "is not planned"
+    ): frozenset(
         {
-            ("ivy_lsp.lsp", "_protocols"),
             ("ivy_lsp.lsp._protocols", "_analysis_pipeline"),
             ("ivy_lsp.lsp._protocols", "_bulk_analysis_cancel"),
             ("ivy_lsp.lsp._protocols", "_client_supports_work_done_progress"),
             ("ivy_lsp.lsp._protocols", "_compiler_manager"),
             ("ivy_lsp.lsp._protocols", "_full_mode"),
             ("ivy_lsp.lsp._protocols", "_indexer"),
-            ("ivy_lsp.lsp._protocols", "_make_progress_callback"),
             ("ivy_lsp.lsp._protocols", "_parser"),
             ("ivy_lsp.lsp._protocols", "_semantic_model"),
             ("ivy_lsp.lsp._protocols", "_send_compilation_progress"),
             ("ivy_lsp.lsp._protocols", "_send_model_ready_notification"),
             ("ivy_lsp.lsp._protocols", "_shutdown_event"),
             ("ivy_lsp.lsp._protocols", "_start_bulk_analysis"),
-            ("ivy_lsp.lsp.bulk_orchestrator", "_expand_dirty_set"),
-            ("ivy_lsp.lsp.bulk_orchestrator", "_make_progress_callback"),
             ("ivy_lsp.lsp.bulk_orchestrator", "_send_compilation_progress"),
             ("ivy_lsp.lsp.bulk_orchestrator", "_send_model_ready_notification"),
             ("ivy_lsp.lsp.bulk_orchestrator", "_start_bulk_analysis"),
             ("ivy_lsp.lsp.bulk_orchestrator", "_start_bulk_compilation_via_pipeline"),
             ("ivy_lsp.lsp.bulk_orchestrator", "_t1t2_counts"),
-            ("ivy_lsp.lsp.bulk_orchestrator", "_validate_changes"),
-            ("ivy_lsp.lsp.commands_helpers", "_detect_isolate_at_position"),
-            ("ivy_lsp.lsp.commands_helpers", "_extract_param"),
-            ("ivy_lsp.lsp.completion", "_symbol_kind_to_completion_kind"),
-            ("ivy_lsp.lsp.diagnostics.publisher", "_REINDEX_RETRY_DELAYS_S"),
-            ("ivy_lsp.lsp.diagnostics.publisher", "_hash"),
-            ("ivy_lsp.lsp.diagnostics.publisher", "_lock"),
-            ("ivy_lsp.lsp.document_symbols", "_filter_zero_range"),
-            ("ivy_lsp.lsp.document_symbols", "_status_document_symbol"),
-            ("ivy_lsp.lsp.lsp_log_handler", "_lock"),
-            ("ivy_lsp.lsp.navigation.definition", "_DECL_RE"),
-            ("ivy_lsp.lsp.navigation.definition", "_INCLUDE_RE"),
-            ("ivy_lsp.lsp.navigation.hover", "_enrich_with_semantic_model"),
             ("ivy_lsp.lsp.server", "_analysis_pipeline"),
             ("ivy_lsp.lsp.server", "_bulk_analysis_cancel"),
             ("ivy_lsp.lsp.server", "_client_supports_work_done_progress"),
-            ("ivy_lsp.lsp.server", "_code_lens_enabled"),
             ("ivy_lsp.lsp.server", "_compiler_manager"),
             ("ivy_lsp.lsp.server", "_full_mode"),
             ("ivy_lsp.lsp.server", "_indexer"),
-            ("ivy_lsp.lsp.server", "_initializing"),
-            ("ivy_lsp.lsp.server", "_make_progress_callback"),
             ("ivy_lsp.lsp.server", "_mcp_sidecar_port"),
             ("ivy_lsp.lsp.server", "_mcp_sidecar_thread"),
             ("ivy_lsp.lsp.server", "_parser"),
-            ("ivy_lsp.lsp.server", "_parser_ready_event"),
             ("ivy_lsp.lsp.server", "_semantic_model"),
             ("ivy_lsp.lsp.server", "_send_compilation_progress"),
             ("ivy_lsp.lsp.server", "_shutdown_event"),
             ("ivy_lsp.lsp.server", "_start_bulk_compilation_via_pipeline"),
             ("ivy_lsp.lsp.server", "_stop_mcp_sidecar"),
-            ("ivy_lsp.lsp.signature_help", "_find_call_context"),
-            ("ivy_lsp.lsp.signature_help", "_parse_parameters"),
-            ("ivy_lsp.lsp.ui.status", "_active"),
-            ("ivy_lsp.lsp.ui.status", "_lock"),
-            ("ivy_lsp.lsp.workspace_symbols", "_SEARCH_INTERNAL_LIMIT"),
         }
     ),
-    "the rewrite of the tests of `ivy_lsp/mcp/tools/`": frozenset(
+    "kept: a setting for the waits between two re-index tries is not planned": (
+        frozenset({("ivy_lsp.lsp.diagnostics.publisher", "_REINDEX_RETRY_DELAYS_S")})
+    ),
+    # No test reads this one: they read the attribute of that name in other classes.
+    "kept: another name for the attribute `_active` is not planned": frozenset(
         {
-            ("ivy_lsp.mcp.tools.analysis", "_extractor"),
-            ("ivy_lsp.mcp.tools.analysis", "_handle_collisions_mode"),
-            ("ivy_lsp.mcp.tools.formatters", "_FORMATTERS"),
-            ("ivy_lsp.mcp.tools.formatters", "_code_block"),
-            ("ivy_lsp.mcp.tools.formatters", "_format_generic"),
-            ("ivy_lsp.mcp.tools.formatters.primitives", "_format_context_banner"),
-            ("ivy_lsp.mcp.tools.formatters.verification", "_format_ivy_model_info"),
-            ("ivy_lsp.mcp.tools.formatters.verification", "_format_ivy_verify"),
-            ("ivy_lsp.mcp.tools.formatters.visualization", "_format_ivy_health_check"),
-            ("ivy_lsp.mcp.tools.iut_testing", "_build_experiment_config"),
-            ("ivy_lsp.mcp.tools.iut_testing", "_collect_iut_logs"),
-            ("ivy_lsp.mcp.tools.iut_testing", "_find_output_dir_by_timestamp"),
-            ("ivy_lsp.mcp.tools.iut_testing", "_find_output_dir_deterministic"),
-            ("ivy_lsp.mcp.tools.iut_testing", "_load_experiment_summary"),
-            ("ivy_lsp.mcp.tools.iut_testing", "_prepare_user_config"),
-            ("ivy_lsp.mcp.tools.iut_testing", "_refine_verdict"),
-            ("ivy_lsp.mcp.tools.iut_testing", "_resolve_panther_bin"),
-            ("ivy_lsp.mcp.tools.iut_testing", "_resolve_panther_root"),
-            ("ivy_lsp.mcp.tools.iut_testing", "_validate_inputs"),
-            ("ivy_lsp.mcp.tools.iut_testing", "_verdict_outcome"),
-            ("ivy_lsp.mcp.tools.readback", "_resolve_index_dir"),
-            ("ivy_lsp.mcp.tools.rfc_tools", "_rfc_get_impl"),
-            ("ivy_lsp.mcp.tools.rfc_tools", "_rfc_search_impl"),
-            ("ivy_lsp.mcp.tools.rfc_tools", "_rfc_section_impl"),
-            ("ivy_lsp.mcp.tools.traceability", "_index_freshness"),
-            ("ivy_lsp.mcp.tools.traceability", "_stored_readback_req_ids"),
-            ("ivy_lsp.mcp.tools.traceability", "_trivial_assertion_witness"),
-            (
-                "ivy_lsp.mcp.tools.traceability_extraction",
-                "_ivy_extract_requirements_logic",
-            ),
-            ("ivy_lsp.mcp.tools.traceability_extraction", "_ivy_generate_manifest"),
-            ("ivy_lsp.mcp.tools.workspace", "_handle_get"),
+            ("ivy_lsp.lsp.ui.status", "_active"),
         }
     ),
     "the rewrite of the tests of the engine modules no other rewrite holds": frozenset(
         {
-            ("ivy_lsp.core.environment", "_recorded_install"),
-            ("ivy_lsp.core.indexer.deep_indexer", "_deep_index_from_tests"),
-            ("ivy_lsp.core.indexer.deep_indexer", "_deep_index_from_tests_impl"),
-            ("ivy_lsp.core.indexer.deep_indexer", "_deep_index_parallel"),
-            ("ivy_lsp.core.indexer.deep_indexer", "_deep_index_serial"),
-            ("ivy_lsp.core.indexer.deep_indexer", "_symbol_table"),
             ("ivy_lsp.core.indexer.file_cache", "_cache"),
-            ("ivy_lsp.core.indexer.file_cache", "_lock"),
             ("ivy_lsp.core.indexer.file_cache", "_workspace_root"),
-            ("ivy_lsp.core.protocols", "_client_supports_work_done_progress"),
-            ("ivy_lsp.core.rfc.search", "_extract_rfc_number"),
-            ("ivy_lsp.core.rfc.search", "_extract_std_level"),
             ("ivy_lsp.core.rfc.service", "_cache"),
         }
     ),
-    "the rewrite of the tests of the engine's entry point": frozenset(
-        {
-            ("ivy_lsp.__main__", "_cleanup_and_exit"),
-            ("ivy_lsp.__main__", "_fixed_params_hook"),
-            ("ivy_lsp.__main__", "_launcher_style_log_name"),
-            ("ivy_lsp.__main__", "_make_signal_handler"),
-            ("ivy_lsp.__main__", "_overwrite_pid_file"),
-            ("ivy_lsp.__main__", "_patch_pygls_converter"),
-            ("ivy_lsp.__main__", "_setup_log_rotation"),
-        }
-    ),
-    "the rewrite of the tests of the sidecar client": frozenset(
-        {
-            ("ivy_lsp.mcp.client", "_fetch_health"),
-            ("ivy_lsp.mcp.client", "_runtime_dir"),
-            ("ivy_lsp.mcp.client", "_sidecar_route"),
-        }
-    ),
-    "tier-3 results reaching the model through the compiler seam": frozenset(
+    (
+        "kept: bringing tier-3 results to the model through the compiler seam "
+        "is not planned"
+    ): frozenset(
         {
             ("ivy_lsp.core.adapters.ast_enrichment_adapter", "_extract_action_decl"),
             ("ivy_lsp.core.adapters.ast_enrichment_adapter", "_extract_line"),
@@ -416,13 +274,11 @@ HELD: dict[str, frozenset[tuple[str, str]]] = {
             ("ivy_lsp.core.compilation.compiler_manager", "_Submission"),
             ("ivy_lsp.core.compilation.compiler_manager", "_active"),
             ("ivy_lsp.core.compilation.compiler_manager", "_cache"),
-            ("ivy_lsp.core.compilation.compiler_manager", "_lock"),
             ("ivy_lsp.core.compilation.compiler_manager", "_max_concurrent"),
             ("ivy_lsp.core.compilation.compiler_manager", "_queue_timeout"),
             ("ivy_lsp.core.compilation.compiler_manager", "_scratch_dir"),
             ("ivy_lsp.core.compilation.compiler_manager", "_semaphore"),
             ("ivy_lsp.core.compilation.compiler_manager", "_staging_dir"),
-            ("ivy_lsp.core.compilation.compiler_manager", "_timeout"),
             ("ivy_lsp.core.compilation.compiler_manager", "_worker_entry"),
             ("ivy_lsp.core.semantic.analysis_pipeline", "_bulk"),
             ("ivy_lsp.core.semantic.analysis_pipeline", "_bulk_compile"),

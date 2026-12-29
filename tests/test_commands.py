@@ -1,7 +1,6 @@
 """Tests for LSP custom command handlers (ivy/verify, ivy/compile, etc.)."""
 
 import os
-import sys
 import threading
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,38 +9,20 @@ from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 import pytest
 from lsprotocol import types as lsp
 
-IVY_ROOT = Path(__file__).resolve().parent.parent
-if str(IVY_ROOT) not in sys.path:
-    sys.path.insert(0, str(IVY_ROOT))
-
 from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel, TestScope
 from ivy_lsp.infra.utils.ivy_output import parse_ivy_output
 from ivy_lsp.infra.utils.validation import validate_ivy_param as _validate_ivy_param
-from ivy_lsp.lsp.commands_helpers import (
-    _detect_isolate_at_position,
-    resolve_check_target,
-    resolve_tester_target,
-)
+from ivy_lsp.lsp.commands_helpers import resolve_check_target, resolve_tester_target
 from ivy_lsp.lsp.diagnostics.compute import diagnostics_from_run
 from ivy_lsp.lsp.diagnostics.publisher import DiagnosticCache
-from ivy_lsp.lsp.ui.status import ServerStateTracker
 from tests.helpers import save_targets
+from tests.helpers.lsp_commands import as_entry_point as _as_entry_point
+from tests.helpers.lsp_commands import layered_source as _layered
+from tests.helpers.lsp_commands import namedtuple_params as _make_namedtuple_params
+from tests.helpers.lsp_commands import plain_resolver as _plain_resolver
+from tests.helpers.lsp_commands import registered_handlers as _make_registered_handlers
 from tests.helpers.lsp_helpers import model_with_an_orphaned_tag
 from tests.helpers.scripted_interpreter import ScriptedInterpreter
-
-
-def _plain_resolver(staging_dir=None, file_to_layer=None, partition_staging=None):
-    """An include resolver whose staging attributes are real values.
-
-    An Ivy run stages from these four; every other attribute stays a mock,
-    for the fast diagnostics the verify handler publishes.
-    """
-    resolver = MagicMock()
-    resolver._staging_dir = staging_dir
-    resolver._file_to_layer = file_to_layer or {}
-    resolver._partition_staging = partition_staging or {}
-    resolver._staging_lock = None
-    return resolver
 
 
 def _opened(interpreter) -> list[str]:
@@ -55,17 +36,6 @@ def _opened(interpreter) -> list[str]:
         os.path.realpath(os.path.join(call.cwd, call.argv[-1]))
     )
     return opened
-
-
-def _as_entry_point(server, path) -> None:
-    """Give *server*'s index a graph in which *path* is a test entry point.
-
-    ``ivy/compile`` compiles only a test entry point; a test of what a compile
-    does with its file makes the file one.
-    """
-    graph = ScopedRequirementModel()
-    graph.register_test_scope(save_targets.scope(str(path), (), "entry_point"))
-    server.indexer.requirement_graph = graph
 
 
 # ---------------------------------------------------------------------------
@@ -112,57 +82,72 @@ class TestDiagnosticsFromRun:
 
 
 # ---------------------------------------------------------------------------
-# _detect_isolate_at_position
+# The isolate at the cursor
 # ---------------------------------------------------------------------------
 
 
-class TestDetectIsolateAtPosition:
-    def _make_server(self, symbols):
-        server = MagicMock()
+def _outline_symbol(name, kind, first, last, *children):
+    """A symbol of the file's outline from line *first* to *last*, 0-based."""
+    return lsp.DocumentSymbol(
+        name=name,
+        kind=kind,
+        range=lsp.Range(lsp.Position(first, 0), lsp.Position(last, 1)),
+        selection_range=lsp.Range(lsp.Position(first, 0), lsp.Position(first, 1)),
+        children=list(children),
+    )
+
+
+class TestTheIsolateAtTheCursor:
+    """``ivy/verify`` checks the isolate the cursor is in, else the whole file."""
+
+    OUTLINE = [
+        _outline_symbol(
+            "outer",
+            lsp.SymbolKind.Module,
+            1,
+            5,
+            _outline_symbol("inner", lsp.SymbolKind.Namespace, 2, 4),
+        ),
+        _outline_symbol("other", lsp.SymbolKind.Namespace, 6, 8),
+    ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "line, given, checked",
+        [
+            (None, None, []),
+            (0, None, []),
+            (1, None, []),
+            (2, None, ["isolate=inner"]),
+            (4, None, ["isolate=inner"]),
+            (7, None, ["isolate=other"]),
+            (9, None, []),
+            (3, "other", ["isolate=other"]),
+        ],
+        ids=["no-cursor", "above", "object", "first", "last", "next", "below", "named"],
+    )
+    async def test_the_check_is_of_it(self, line, given, checked):
+        server, registered, interpreter = _make_registered_handlers()
         doc = MagicMock()
-        doc.source = "#lang ivy1.7\nisolate test_iso = {\n  type t\n}\n"
+        doc.source = "#lang ivy1.7\n"
         doc.version = 1
         server.workspace.get_text_document.return_value = doc
-        server.parser = MagicMock()
         server.indexer = MagicMock()
-        return server
+        server.indexer.resolver = _plain_resolver()
+        fields = {"textDocument": {"uri": "file:///test.ivy"}, "workDoneToken": None}
+        if line is not None:
+            fields["position"] = {"line": line, "character": 0}
+        if given is not None:
+            fields["isolate"] = given
 
-    def test_none_position_returns_none(self):
-        server = self._make_server([])
-        result = _detect_isolate_at_position(server, "file:///a.ivy", None)
-        assert result is None
+        with patch(
+            "ivy_lsp.lsp.document_symbols.compute_document_symbols",
+            return_value=self.OUTLINE,
+        ):
+            await registered["ivy/verify"](_make_namedtuple_params(fields))
 
-    @patch("ivy_lsp.lsp.document_symbols.compute_document_symbols")
-    def test_inside_isolate(self, mock_compute):
-        ns_symbol = lsp.DocumentSymbol(
-            name="test_iso",
-            kind=lsp.SymbolKind.Namespace,
-            range=lsp.Range(start=lsp.Position(1, 0), end=lsp.Position(3, 1)),
-            selection_range=lsp.Range(start=lsp.Position(1, 0), end=lsp.Position(1, 8)),
-            children=None,
-        )
-        mock_compute.return_value = [ns_symbol]
-        server = self._make_server([ns_symbol])
-        result = _detect_isolate_at_position(
-            server, "file:///a.ivy", lsp.Position(line=2, character=0)
-        )
-        assert result == "test_iso"
-
-    @patch("ivy_lsp.lsp.document_symbols.compute_document_symbols")
-    def test_outside_isolate(self, mock_compute):
-        ns_symbol = lsp.DocumentSymbol(
-            name="test_iso",
-            kind=lsp.SymbolKind.Namespace,
-            range=lsp.Range(start=lsp.Position(1, 0), end=lsp.Position(3, 1)),
-            selection_range=lsp.Range(start=lsp.Position(1, 0), end=lsp.Position(1, 8)),
-            children=None,
-        )
-        mock_compute.return_value = [ns_symbol]
-        server = self._make_server([ns_symbol])
-        result = _detect_isolate_at_position(
-            server, "file:///a.ivy", lsp.Position(line=0, character=0)
-        )
-        assert result is None
+        [run] = interpreter.calls
+        assert [arg for arg in run.argv if arg.startswith("isolate=")] == checked
 
 
 # ---------------------------------------------------------------------------
@@ -285,52 +270,6 @@ class TestVerifyHandler:
 # ---------------------------------------------------------------------------
 
 
-def _make_registered_handlers(interpreter=None):
-    """Register the handlers on a mock server, its runner on a scripted interpreter.
-
-    Only the interpreter is scripted: the handlers, the server's Ivy runner and
-    the workspace it reads at each run are the ones ``register`` builds.
-
-    Returns:
-        ``(server, handlers by method, interpreter)``.
-    """
-    from ivy_lsp.lsp.commands import register
-
-    if interpreter is None:
-        interpreter = ScriptedInterpreter("ok")
-    server = MagicMock()
-    # A server whose start-up and indexing are over, as a real one reports it.
-    server.initializing = False
-    server.state_tracker = ServerStateTracker()
-    registered = {}
-
-    def fake_feature(method, _options=None):
-        def decorator(fn):
-            registered[method] = fn
-            return fn
-
-        return decorator
-
-    server.feature = fake_feature
-    with patch("ivy_lsp.lsp.commands.ServerInterpreter", return_value=interpreter):
-        register(server)
-    return server, registered, interpreter
-
-
-def _make_namedtuple_params(fields: dict):
-    """Build a nested namedtuple mimicking pygls _dict_to_object() output."""
-    from collections import namedtuple
-
-    def _convert(obj):
-        if isinstance(obj, dict):
-            converted = {k: _convert(v) for k, v in obj.items()}
-            NT = namedtuple("Object", list(converted.keys()), rename=True)
-            return NT(**converted)
-        return obj
-
-    return _convert(fields)
-
-
 class TestShowModelHandlerParams:
     """Verify handlers work with namedtuple params (as pygls actually sends)."""
 
@@ -451,6 +390,36 @@ class TestVerifyHandlerParams:
         server.ask_for_new_pull.assert_called_once_with()
 
     @pytest.mark.asyncio
+    async def test_verify_answers_when_its_own_list_loses_the_parser_lock(self):
+        """The file is not open: what Ivy said is shown, and no list is stored."""
+        server, registered, _ = _make_registered_handlers(
+            ScriptedInterpreter("test.ivy:2: error: deep", ok=False)
+        )
+        server.diagnostic_cache = DiagnosticCache()
+        doc = MagicMock()
+        doc.source = "#lang ivy1.7\n"
+        doc.version = 1
+        server.workspace.get_text_document.return_value = doc
+        server.workspace.text_documents = {}
+        server.indexer = MagicMock()
+        server.indexer.resolver = _plain_resolver()
+        params = _make_namedtuple_params(
+            {"textDocument": {"uri": "file:///test.ivy"}, "workDoneToken": None}
+        )
+
+        with patch(
+            "ivy_lsp.lsp.diagnostics.compute.compute_diagnostics",
+            side_effect=TimeoutError("busy"),
+        ):
+            result = await registered["ivy/verify"](params)
+
+        assert (result["success"], result["diagnosticCount"]) == (False, 1)
+        published = server.text_document_publish_diagnostics.call_args.args[0]
+        assert [d.message for d in published.diagnostics] == ["deep"]
+        assert server.diagnostic_cache.get("file:///test.ivy") is None
+        server.ask_for_new_pull.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_verify_stores_and_pushes_the_semantic_diagnostics(self):
         """The base list holds what the semantic model finds, as an event's does."""
         server, registered, _ = _make_registered_handlers(ScriptedInterpreter("ok"))
@@ -477,7 +446,7 @@ class TestVerifyHandlerParams:
 
     @pytest.mark.asyncio
     async def test_verify_computes_the_document_diagnostics_off_the_event_loop(self):
-        """Their requirement reads can wait out a graph writer's hold; the loop must not."""
+        """Their requirement reads can wait for a graph writer; the loop must not."""
         server, registered, _ = _make_registered_handlers(ScriptedInterpreter("ok"))
         server.diagnostic_cache = DiagnosticCache()
         doc = MagicMock()
@@ -503,29 +472,6 @@ class TestVerifyHandlerParams:
 
         assert len(threads) == 1
         assert threads[0] is not threading.current_thread()
-
-
-def _layered(tmp_path, name="test.ivy"):
-    """A source file in layer ``bgp`` whose staged copy is in the layer's dir.
-
-    Returns ``(source, layer_dir, resolver)``. The flat root also holds a copy,
-    which a layered workspace must never compile through.
-    """
-    source_dir = tmp_path / "src"
-    layer_dir = tmp_path / "layer-bgp"
-    flat = tmp_path / "flat"
-    for d in (source_dir, layer_dir, flat):
-        d.mkdir()
-    source = source_dir / name
-    source.write_text("#lang ivy1.7\n")
-    (layer_dir / name).write_text("#lang ivy1.7\n")
-    (flat / name).write_text("#lang ivy1.7\n")
-    resolver = _plain_resolver(
-        staging_dir=str(flat),
-        file_to_layer={os.path.realpath(source): "bgp"},
-        partition_staging={"bgp": str(layer_dir)},
-    )
-    return source, layer_dir, resolver
 
 
 class TestHandlersStageInTheFilesLayer:
@@ -568,7 +514,7 @@ class TestHandlersStageInTheFilesLayer:
         server, registered, interpreter = _make_registered_handlers()
         opened = _opened(interpreter)
         server.indexer.resolver = resolver
-        server.indexer._workspace_root = str(tmp_path)
+        server.indexer.workspace_root = str(tmp_path)
         _as_entry_point(server, source)
         params = _make_namedtuple_params(
             {

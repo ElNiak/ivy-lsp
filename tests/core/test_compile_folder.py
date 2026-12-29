@@ -1,14 +1,14 @@
-"""Compile folders, read through both callers.
+"""Compile folders, read through the runner that makes them.
 
 A **compile folder** is a fresh folder of links made for one compile. It mirrors
 the folder the compile opens its file through (the server's layer folder, its
 flat root, or the file's own folder): one link per entry, to the entry's real
 path, and an empty ``build/``. The compiler runs there and writes its output
 there, and the folder is removed when the compile ends, so no compile writes
-Ivy's include folder or the model tree. Two callers compile:
-``run_ivy_compile`` (the MCP ``ivy_compile``) and ``IvyRunner.compile`` (the
-Language Server's ``ivy/compile``). Every case here runs against both, with a
-scripted compiler that records where it ran and what it saw while it ran.
+Ivy's include folder or the model tree. ``IvyRunner.compile`` makes it, for the
+MCP ``ivy_compile`` and the Language Server's ``ivy/compile`` alike. Every case
+here runs it with a scripted compiler that records where it ran and what it saw
+while it ran.
 """
 
 from __future__ import annotations
@@ -24,10 +24,15 @@ from typing import Any, Awaitable, Callable
 
 import pytest
 
-from ivy_lsp.core import environment, ivy_run, verification
+from ivy_lsp.core import environment, ivy_run
 from ivy_lsp.core.ivy_run import IvyRunner, RunWorkspace
 from ivy_lsp.core.staging.flat import relink_in_place
-from ivy_lsp.infra.utils.async_subprocess import SubprocessResult
+from tests.helpers.lsp_commands import (
+    as_entry_point,
+    layered_source,
+    namedtuple_params,
+    registered_handlers,
+)
 from tests.helpers.scripted_interpreter import ScriptedInterpreter
 
 pytestmark = pytest.mark.unit
@@ -68,12 +73,7 @@ def _observe(cwd: str, entry: str, include: Path) -> Run:
     )
 
 
-# How each scripted run ends, in each caller's own terms.
-_SUBPROCESS = {
-    "ok": SubprocessResult(success=True, message="OK", duration=0.1),
-    "fail": SubprocessResult(success=False, message="Exit code 1", returncode=1),
-    "timeout": SubprocessResult(success=False, message="Timed out after 1s"),
-}
+# How each scripted run ends.
 _PROCESS = {
     "ok": {"ok": True, "message": "OK"},
     "fail": {"ok": False, "message": "Exit code 1"},
@@ -96,10 +96,9 @@ class _Compiler(ScriptedInterpreter):
 
 
 class Harness:
-    """Compiles through one caller; every compiler start lands on ``runs``.
+    """Compiles through the runner; every compiler start lands on ``runs``.
 
     Attributes:
-        caller: ``"mcp"`` or ``"lsp"``.
         runs: Every compiler start, in order.
         outcome: How the next runs end: ``ok``, ``fail``, ``timeout`` or
             ``cancel`` (the run is cancelled while the compiler runs).
@@ -107,14 +106,11 @@ class Harness:
             the disk is read.
     """
 
-    def __init__(self, caller: str, include: Path, monkeypatch) -> None:
-        self.caller = caller
+    def __init__(self, include: Path) -> None:
         self.include = include
         self.runs: list[Run] = []
         self.outcome = "ok"
         self.during: Callable[[str], Awaitable[None]] | None = None
-        if caller == "mcp":
-            monkeypatch.setattr(verification, "run_ivy_subprocess", self._subprocess)
 
     async def _hook(self, cwd: str, entry: str) -> None:
         if self.during is not None:
@@ -122,10 +118,6 @@ class Harness:
         self.runs.append(_observe(cwd, entry, self.include))
         if self.outcome == "cancel":
             raise asyncio.CancelledError
-
-    async def _subprocess(self, cmd, *, cwd: str = "", **_kwargs):
-        await self._hook(cwd, cmd[-1])
-        return _SUBPROCESS[self.outcome]
 
     async def compile(
         self,
@@ -135,11 +127,7 @@ class Harness:
         staging_dir: str | None = None,
         target: str = "test",
     ) -> dict[str, Any]:
-        """Compile *path* through this harness's caller and return its result."""
-        if self.caller == "mcp":
-            return await verification.run_ivy_compile(
-                str(path), target=target, staging_dir=staging_dir, resolver=resolver
-            )
+        """Compile *path* and return the run's result."""
         reply = _PROCESS.get(self.outcome, _PROCESS["ok"])
         runner = IvyRunner(
             _Compiler(self._hook, **reply),
@@ -148,17 +136,17 @@ class Harness:
         return dict(await runner.compile(str(path), target=target))
 
 
-@pytest.fixture(params=["mcp", "lsp"])
-def harness(request, monkeypatch, tmp_path) -> Harness:
-    """A harness on one caller, with a stand-in for Ivy's include folder."""
+@pytest.fixture
+def harness(monkeypatch, tmp_path) -> Harness:
+    """A harness with a stand-in for Ivy's include folder."""
     include = tmp_path / "ivy-stdlib" / "1.7"
     include.mkdir(parents=True)
     (include / "own.ivy").write_text("#lang ivy1.7\n")
-    for module in (environment, verification, ivy_run):
+    for module in (environment, ivy_run):
         monkeypatch.setattr(
             module, "ivy_stdlib_dir", lambda: str(include), raising=False
         )
-    return Harness(request.param, include, monkeypatch)
+    return Harness(include)
 
 
 def _marker(root: Path, layers: list[list[str]], **extra: Any) -> None:
@@ -216,10 +204,10 @@ def _world(tmp_path: Path, *, link_the_test: bool = True) -> World:
     for path in linked:
         os.symlink(path, layer_dir / path.name)
     resolver = SimpleNamespace(
-        _staging_dir=str(root),
-        _file_to_layer={os.path.realpath(p): "layer0" for p in linked},
-        _partition_staging={"layer0": str(layer_dir)},
-        _staging_lock=None,
+        staging_dir=str(root),
+        file_to_layer={os.path.realpath(p): "layer0" for p in linked},
+        partition_staging={"layer0": str(layer_dir)},
+        staging_lock=None,
         refresh_if_moved=lambda: None,
     )
     return World(test, files, root, layer_dir, resolver)
@@ -239,10 +227,8 @@ def _refusal(harness: Harness, result: dict[str, Any]) -> str:
     summary = result["error_summary"]
     assert summary.startswith("staging failed: "), summary
     cause = summary.removeprefix("staging failed: ")
-    if harness.caller == "mcp":
-        assert result["staging_failed"] == cause
-    else:
-        assert result["cannot_run"] is False
+    assert result["staging_failed"] == cause
+    assert result["cannot_run"] is False
     return cause
 
 
@@ -410,24 +396,17 @@ async def test_a_file_the_workspace_excludes_compiles_as_one_in_no_layer(
 
 
 async def test_the_editor_compile_reads_the_disk_before_it_picks_a_folder(tmp_path):
-    from tests.test_commands import (
-        _as_entry_point,
-        _layered,
-        _make_namedtuple_params,
-        _make_registered_handlers,
-    )
-
     events: list[str] = []
-    source, _layer_dir, resolver = _layered(tmp_path)
+    source, _layer_dir, resolver = layered_source(tmp_path)
     resolver.refresh_if_moved = lambda: events.append("refresh")
     interpreter = ScriptedInterpreter(
         "ok", during_run=lambda _call: events.append("compile")
     )
-    server, registered, _ = _make_registered_handlers(interpreter)
+    server, registered, _ = registered_handlers(interpreter)
     server.indexer.resolver = resolver
-    server.indexer._workspace_root = str(tmp_path)
-    _as_entry_point(server, source)
-    params = _make_namedtuple_params(
+    server.indexer.workspace_root = str(tmp_path)
+    as_entry_point(server, source)
+    params = namedtuple_params(
         {
             "textDocument": {"uri": source.as_uri()},
             "workDoneToken": None,

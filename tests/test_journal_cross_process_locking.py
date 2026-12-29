@@ -8,8 +8,8 @@ test proves only that it does not race against itself.
 Measured on the plugin side before either took the lock: four writers
 appending 50 events each left 52 of 200 entries on disk.
 
-The plugin surface is read via a relative path; if panther-ivy-plugin is not
-checked out as a sibling submodule, the test skips with a clear marker.
+The plugin surface is read via a relative path; a panther-ivy-plugin that is not
+checked out as a sibling submodule falls under ``tests/_stated_absence.py``'s rule.
 """
 
 from __future__ import annotations
@@ -49,14 +49,12 @@ import sys
 sys.path.insert(0, {hooks!r})
 from lib.workflow_state.journal import append_journal_event
 for i in range({n}):
-    append_journal_event({proto!r}, "progress", {{"detail": "hook%d" % i}}, "refine", "1")
+    append_journal_event({proto!r}, "progress", {{"detail": "hook%d" % i}}, \
+"refine", "1")
 """
 
 
-@pytest.mark.skipif(
-    not PLUGIN_HOOKS.is_dir(),
-    reason="panther-ivy-plugin not checked out as a sibling submodule",
-)
+@pytest.mark.usefixtures("plugin_dir")
 def test_mcp_and_hook_writers_do_not_lose_each_others_events(tmp_path):
     proto_dir = tmp_path / "protocol-testing" / "bgp"
     (proto_dir / ".panther-ivy").mkdir(parents=True)
@@ -98,10 +96,7 @@ def test_mcp_and_hook_writers_do_not_lose_each_others_events(tmp_path):
     assert sum(d.startswith("hook") for d in details) == _PER_WRITER
 
 
-@pytest.mark.skipif(
-    not PLUGIN_HOOKS.is_dir(),
-    reason="panther-ivy-plugin not checked out as a sibling submodule",
-)
+@pytest.mark.usefixtures("plugin_dir")
 def test_both_implementations_derive_the_same_lock_path(tmp_path):
     """An advisory lock on two different paths protects nothing.
 
@@ -157,10 +152,7 @@ for _ in range({n}):
 """
 
 
-@pytest.mark.skipif(
-    not PLUGIN_HOOKS.is_dir(),
-    reason="panther-ivy-plugin not checked out as a sibling submodule",
-)
+@pytest.mark.usefixtures("plugin_dir")
 def test_engine_and_hook_record_writers_serialise_on_one_lock(tmp_path):
     """A read-modify-write under each side's record lock loses no increment.
 
@@ -190,10 +182,7 @@ def test_engine_and_hook_record_writers_serialise_on_one_lock(tmp_path):
     assert int(counter.read_text()) == 2 * _PER_WRITER
 
 
-@pytest.mark.skipif(
-    not PLUGIN_HOOKS.is_dir(),
-    reason="panther-ivy-plugin not checked out as a sibling submodule",
-)
+@pytest.mark.usefixtures("plugin_dir")
 def test_both_implementations_derive_the_same_record_lock_path(tmp_path):
     """The record lock's sidecar has one fixed name in both repositories."""
     sys.path.insert(0, str(PLUGIN_HOOKS))

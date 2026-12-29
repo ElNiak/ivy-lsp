@@ -8,7 +8,6 @@ runtime.
 
 from __future__ import annotations
 
-import logging
 import os
 import threading
 import time
@@ -16,7 +15,7 @@ from typing import TYPE_CHECKING, Any, List, Optional
 
 from ivy_lsp.core.parsing.symbols import IvySymbol, SymbolTable
 from ivy_lsp.infra.config import get_config
-from ivy_lsp.infra.observability import LogCategory, LogEvent, timed_phase
+from ivy_lsp.infra.observability import LogCategory, LogEvent, get_logger, timed_phase
 
 if TYPE_CHECKING:
     from ivy_lsp.core.indexer._protocols import WorkspaceIndexerHost
@@ -26,7 +25,7 @@ if TYPE_CHECKING:
 else:
     _DeepIndexBase = object
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class DeepIndexMixin(_DeepIndexBase):
@@ -98,18 +97,6 @@ class DeepIndexMixin(_DeepIndexBase):
             self._stop_requested.is_set() or self._deep_index_progress is not progress
         )
 
-    def _adopt_or_open_deep_index_run(self) -> "DeepIndexProgress":
-        """The open run on the current record, or a new run when none is open.
-
-        For a caller that runs the deep index itself instead of through
-        :meth:`_start_deep_index`'s thread.
-        """
-        with self._progress_lock:
-            current = self._deep_index_progress
-            if current.run and current.ended_at is None:
-                return current
-        return self._open_deep_index_run()
-
     def _notify_progress(self) -> None:
         """Invoke the progress callback with current deep-index state.
 
@@ -132,9 +119,7 @@ class DeepIndexMixin(_DeepIndexBase):
                 exc_info=True,
             )
 
-    def _deep_index_from_tests(
-        self, progress: Optional["DeepIndexProgress"] = None
-    ) -> None:
+    def _deep_index_from_tests(self, progress: "DeepIndexProgress") -> None:
         """Full-parse from the test scopes in a background thread.
 
         Only the active test scopes are parsed: the files of the active
@@ -144,16 +129,12 @@ class DeepIndexMixin(_DeepIndexBase):
         progressively enriches the symbol table while keeping lock
         contention to a minimum.
 
-        The run ends here however it ends -- its end, an exception, a refused
-        process pool or a stop -- and its window closes with it.
+        The run ends here however it ends -- its end, an exception, the
+        interpreter's end or a stop -- and its window closes with it.
 
         Args:
-            progress: The record of the run :meth:`_start_deep_index` opened;
-                None for a caller that runs the deep index itself, which then
-                runs the open run of the current record, or opens one.
+            progress: The record of the run :meth:`_start_deep_index` opened.
         """
-        if progress is None:
-            progress = self._adopt_or_open_deep_index_run()
         try:
             self._deep_index_from_tests_impl(progress)
         except RuntimeError as e:
@@ -167,22 +148,17 @@ class DeepIndexMixin(_DeepIndexBase):
         finally:
             self._end_deep_index_run(progress)
 
-    def _deep_index_from_tests_impl(
-        self, progress: Optional["DeepIndexProgress"] = None
-    ) -> None:
+    def _deep_index_from_tests_impl(self, progress: "DeepIndexProgress") -> None:
         """Inner implementation of deep indexing (separated for clean shutdown).
 
         Args:
-            progress: The run's record; None runs on the current record, from
-                the active test scopes when no run was opened on it.
+            progress: The run's record.
         """
         from ivy_lsp.infra.observability import StructuredLogAdapter
 
         slog = StructuredLogAdapter(logger, {})
 
-        if progress is None:
-            progress = self._deep_index_progress
-        test_files = list(progress.files) if progress.run else self.active_test_scopes()
+        test_files = list(progress.files)
         slog.info(
             "Deep index: %d test scopes out of %d files",
             len(test_files),
@@ -314,19 +290,17 @@ class DeepIndexMixin(_DeepIndexBase):
         return True
 
     def _deep_index_serial(
-        self, test_files: List[str], progress: Optional["DeepIndexProgress"] = None
+        self, test_files: List[str], progress: "DeepIndexProgress"
     ) -> None:
         """Serial deep indexing of test files, recorded on the run's *progress*.
 
         Args:
             test_files: The files to read.
-            progress: The run's record; None for the current record.
+            progress: The run's record.
         """
         from ivy_lsp.core.indexer.workspace_indexer import FileIndexStatus
         from ivy_lsp.core.parsing.ast_to_symbols import ast_to_symbols
 
-        if progress is None:
-            progress = self._deep_index_progress
         for test_file in test_files:
             if self._deep_index_run_stopped(progress):
                 if self._stop_requested.is_set():
@@ -363,6 +337,11 @@ class DeepIndexMixin(_DeepIndexBase):
                     test_file,
                     exc_info=True,
                 )
+
+            # A Re-index during the parse may have read a newer text of the file.
+            # Its rows stand: nothing of this run goes into its tables.
+            if self._deep_index_progress is not progress:
+                break
 
             if result is not None and result.success and result.ast is not None:
                 ast_symbols = ast_to_symbols(result.ast, test_file, source)
@@ -440,19 +419,22 @@ class DeepIndexMixin(_DeepIndexBase):
         self,
         test_files: List[str],
         num_workers: int,
-        progress: Optional["DeepIndexProgress"] = None,
+        progress: "DeepIndexProgress",
     ) -> None:
         """Parallel deep indexing using ProcessPoolExecutor, recorded on *progress*.
+
+        When the system refuses the pool, this thread reads the files one by one
+        instead, so the run still reads them all. When the pool breaks, it reads
+        the files that have no result, after it has recorded the others. A file whose
+        parse ended its worker is one of these, and is then parsed in this process.
 
         Args:
             test_files: The files to read.
             num_workers: The process pool's size.
-            progress: The run's record; None for the current record.
+            progress: The run's record.
         """
         from ivy_lsp.core.indexer.workspace_indexer import FileIndexStatus
 
-        if progress is None:
-            progress = self._deep_index_progress
         if self._deep_index_run_stopped(progress):
             return
 
@@ -460,13 +442,25 @@ class DeepIndexMixin(_DeepIndexBase):
         from ivy_lsp.core.analysis.test_scope import ExportImportInfo
         from ivy_lsp.core.indexer.parallel_indexer import ParallelDeepIndexer
         from ivy_lsp.core.parsing.symbols import IvySymbol as _IvySymbol
+        from ivy_lsp.infra.utils.process import POOL_REFUSALS
 
         indexer = ParallelDeepIndexer(
             num_workers=num_workers,
             resolver_config=self._resolver.to_config_dict(),
             stop_event=self._stop_requested,
         )
-        results = indexer.parse_files(test_files)
+        try:
+            results = indexer.parse_files(test_files)
+        except POOL_REFUSALS as exc:
+            logger.warning(
+                "Deep index: the system refuses a process pool (%s: %s); "
+                "reading its %d files one by one",
+                type(exc).__name__,
+                exc,
+                len(test_files),
+            )
+            self._deep_index_serial(test_files, progress)
+            return
 
         for filepath, worker_result in results.items():
             if self._deep_index_run_stopped(progress):
@@ -574,6 +568,16 @@ class DeepIndexMixin(_DeepIndexBase):
                 progress.completed_test_files += 1
             self._notify_progress()
 
+        unread = [path for path in test_files if path not in results]
+        if unread and not self._deep_index_run_stopped(progress):
+            logger.warning(
+                "Deep index: the process pool gave no result for %d of %d files; "
+                "reading them one by one",
+                len(unread),
+                len(test_files),
+            )
+            self._deep_index_serial(unread, progress)
+
     def _upgrade_file_symbols(
         self,
         filepath: str,
@@ -600,12 +604,44 @@ class DeepIndexMixin(_DeepIndexBase):
         cached = self._cache.get(filepath)
         includes = cached.includes if cached else []
         self._cache.put(filepath, parse_result, new_symbols, includes)
+        # The index holds the file's own parse: rows kept for navigation are spent.
+        self._forget_navigation_rows(filepath, parsed=True)
 
-    def deep_parse_on_demand(self, filepath: str) -> bool:
-        """Parse a file with the full AST parser if it was only shallow-indexed.
+    def parse_for_navigation(self, filepath: str) -> bool:
+        """Parse a file the index has only lexer-scanned, and keep its rows apart.
 
-        Returns True if the file was upgraded, False if already deep-parsed
-        or not eligible.
+        The rows are for a method call's walk alone (:meth:`navigation_rows`). The
+        symbol table, the file cache and the file's status stay as they are, so no
+        other reader of the index (the requirement graph, the coverage hints, the
+        workspace search, a lookup by a word) reads this parse.
+
+        A parse is recorded whether it succeeds or not, and the file is not
+        parsed this way again while the record stands: a save whose own parse
+        fails drops it, and so does indexing the workspace again. Nothing is
+        recorded, and a later request parses again, for a file that cannot be
+        read, for a parse the parser's lock refused, and for a parse overtaken by
+        a rewrite of the file's rows. Two requests for one file at once give one
+        parse: the second waits for the first and then finds the file read. A
+        file already read answers at once, whatever parse is running for another
+        file. A file whose rows in the index are a parse's (the index's parse on
+        demand, its background pass, a save whose parse succeeded), and one the
+        index tried to parse on demand or in its background pass, is not parsed
+        here: its rows in the index stand. Each parse recorded is logged with its
+        duration, a failed one too.
+
+        Args:
+            filepath: The file to parse.
+
+        Returns:
+            True if this call parsed the file and kept its rows; False if the file
+            was read this way before, if its rows in the index are a parse's or
+            the index tried to parse it, if it is not an indexed file, cannot be
+            read or does not parse, or if its rows in the index were rewritten,
+            or the workspace indexed again, while it was being parsed.
+
+        Raises:
+            TimeoutError: The parser's lock was not acquired in time. Nothing is
+                kept, so a later request parses the file.
         """
         from ivy_lsp.core.parsing.ast_to_symbols import ast_to_symbols
         from ivy_lsp.infra.observability import StructuredLogAdapter
@@ -613,7 +649,110 @@ class DeepIndexMixin(_DeepIndexBase):
         slog = StructuredLogAdapter(logger, {})
 
         abs_path = os.path.abspath(filepath)
+        # This index's own record: a re-index replaces both, and a parse still
+        # running then writes into a record nobody reads.
         status = self._deep_index_progress.file_statuses.get(abs_path)
+        kept = self._navigation_rows
+        if status is None or status.deep_parse_attempted or abs_path in kept:
+            return False
+        with self._navigation_guard:
+            file_lock = self._navigation_locks.setdefault(abs_path, threading.Lock())
+        # One file's check, parse and record together: a second request for the
+        # file waits here, then finds it read.
+        with file_lock:
+            # The check and the count are read together: a parse of the index's
+            # own landing between them would go unseen, and this parse's rows
+            # would replace the record of it.
+            with self._navigation_guard:
+                if status.deep_parse_attempted or abs_path in kept:
+                    return False
+                written = self._navigation_writes.get(abs_path, 0)
+
+            try:
+                with open(abs_path) as f:
+                    source = f.read()
+            except (OSError, UnicodeDecodeError):
+                return False
+
+            started = time.perf_counter()
+            # These rows join no index: where the parser can, the parse leaves
+            # Ivy's label counter as it found it, so the index's own later parses
+            # number their monitors and assertions as they would have.
+            apart = getattr(self._parser, "parse_labels_apart", None)
+            result = (apart or self._parser.parse)(source, abs_path)
+            rows = (
+                ast_to_symbols(result.ast, abs_path, source) if result.success else None
+            )
+            with self._navigation_guard:
+                if self._navigation_writes.get(abs_path, 0) != written:
+                    # The index rewrote the file's rows meanwhile: these are of
+                    # a text it has replaced.
+                    return False
+                kept[abs_path] = rows
+            slog.info(
+                (
+                    "On-demand deep parse: %s (%.2f s, rows kept for navigation)"
+                    if rows is not None
+                    else "On-demand deep parse failed: %s (%.2f s, for navigation)"
+                ),
+                os.path.basename(abs_path),
+                time.perf_counter() - started,
+            )
+            # A workspace indexed again meanwhile reads another record.
+            return rows is not None and kept is self._navigation_rows
+
+    def navigation_rows(self, filepath: str) -> Optional[List[IvySymbol]]:
+        """The rows :meth:`parse_for_navigation` kept for a file, if they stand.
+
+        Args:
+            filepath: The file.
+
+        Returns:
+            The file's rows as Ivy's parser gives them; None for a file not read
+            that way, one whose parse failed, and one whose rows the index has
+            rewritten since (a save, a parse of the index's own): the index's
+            rows are then the ones to read.
+        """
+        return self._navigation_rows.get(os.path.abspath(filepath))
+
+    def _forget_navigation_rows(self, filepath: str, parsed: bool = False) -> None:
+        """Drop a file's rows kept for navigation: the index rewrote the file's own.
+
+        A parse of the file under way for navigation keeps nothing either.
+
+        Args:
+            filepath: The file.
+            parsed: Whether the rows the index wrote are a parse's. The file is
+                then recorded as read with nothing to keep, so no request parses
+                it again for navigation: the index's rows are that parse.
+        """
+        filepath = os.path.abspath(filepath)
+        with self._navigation_guard:
+            if parsed:
+                self._navigation_rows[filepath] = None
+            else:
+                self._navigation_rows.pop(filepath, None)
+            # Only a file a parse for navigation has locked can have one under
+            # way: the lock is made before the count is read.
+            if filepath in self._navigation_locks:
+                self._navigation_writes[filepath] = (
+                    self._navigation_writes.get(filepath, 0) + 1
+                )
+
+    def deep_parse_on_demand(self, filepath: str) -> bool:
+        """Parse a file with the full AST parser if it was only shallow-indexed.
+
+        Returns True if the file was upgraded, False if already deep-parsed,
+        not eligible, or indexed again while it was being parsed.
+        """
+        from ivy_lsp.core.parsing.ast_to_symbols import ast_to_symbols
+        from ivy_lsp.infra.observability import StructuredLogAdapter
+
+        slog = StructuredLogAdapter(logger, {})
+
+        abs_path = os.path.abspath(filepath)
+        progress = self._deep_index_progress
+        status = progress.file_statuses.get(abs_path)
         if status is None:
             return False
         if status.deep_parse_attempted:
@@ -622,10 +761,13 @@ class DeepIndexMixin(_DeepIndexBase):
         try:
             with open(abs_path) as f:
                 source = f.read()
-        except OSError:
+        except (OSError, UnicodeDecodeError):
             return False
 
         result = self._parser.parse(source, abs_path)
+        # A Re-index during the parse: its rows stand, as in the background run.
+        if self._deep_index_progress is not progress:
+            return False
         status.deep_parse_attempted = True
         if not result.success:
             status.deep_parse_succeeded = False

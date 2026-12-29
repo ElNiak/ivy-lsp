@@ -4,10 +4,9 @@ import threading
 import time
 from unittest.mock import patch
 
-from test_compile_queue_manager import _as_stored, _Harness
-
 from ivy_lsp.core.compilation import compiler_manager as cm
 from ivy_lsp.core.compilation.ir import CompiledModuleIR
+from tests.helpers.compile_queue import CompileHarness, as_stored
 
 
 def _cache_compiles(mgr, tmp_path, names, source="type t\n"):
@@ -16,7 +15,7 @@ def _cache_compiles(mgr, tmp_path, names, source="type t\n"):
     The subprocess is faked; each compile finishes at once. Returns the
     files' paths, in the order of *names*.
     """
-    harness = _Harness()
+    harness = CompileHarness()
     paths = []
     with patch.object(cm, "multiprocessing") as mp:
         mp.get_context.return_value.Pipe = harness.pipe
@@ -72,7 +71,7 @@ class TestCompilerManager:
             ir1 = mgr.compile_sync("type bool", "test.ivy")
             ir2 = mgr.compile_sync("type bool", "test.ivy")
             # The cached entry (each delivery carries its own order)
-            assert _as_stored(ir1) == _as_stored(ir2)
+            assert as_stored(ir1) == as_stored(ir2)
         finally:
             mgr.shutdown()
 
@@ -86,7 +85,7 @@ class TestCompilerManager:
             ir2 = mgr.compile_sync("type cid", "test.ivy")
             # Not the cached entry: a hit would be a copy of it, equal but
             # for its order.
-            assert _as_stored(ir1) != _as_stored(ir2)
+            assert as_stored(ir1) != as_stored(ir2)
         finally:
             mgr.shutdown()
 
@@ -152,7 +151,7 @@ class TestCompilerManager:
                 self.pid = None
 
             def start(self):
-                self.pid = 1  # any non-None value -- "started" for this fake
+                self.pid = 2**30  # any non-None value -- "started" for this fake
                 with lock:
                     active_count[0] += 1
                     if active_count[0] > max_active[0]:
@@ -363,6 +362,32 @@ class TestCompilerManager:
         assert mgr.get_stats()["cachedFiles"] == 0
         assert mgr.get_stats()["activeProcesses"] == 0
 
+    def test_cached_count_stops_at_the_file_where_it_is_cancelled(self, tmp_path):
+        """The file where the stop is read is not looked up, nor are the rest."""
+        from ivy_lsp.core.compilation.compiler_manager import CompilerManager
+
+        mgr = CompilerManager(timeout=30)
+        paths = _cache_compiles(mgr, tmp_path, ["a.ivy", "b.ivy", "c.ivy"])
+        handed = []
+
+        def files():
+            for path in paths:
+                handed.append(path)
+                yield path
+
+        try:
+            with patch.object(
+                cm, "include_closure_digest", wraps=cm.include_closure_digest
+            ) as looked_up:
+                assert mgr.cached_count(files(), lambda: len(handed) == 2) == 1
+            assert handed == paths[:2]
+            # A look-up walks one include closure: only the first file's was.
+            walked = [call.kwargs["filename"] for call in looked_up.call_args_list]
+            assert walked == paths[:1]
+            assert mgr.cached_count(paths, lambda: False) == 3
+        finally:
+            mgr.shutdown()
+
     def test_get_stats_returns_correct_counts(self, tmp_path):
         """get_stats reflects cache population."""
         from ivy_lsp.core.compilation.compiler_manager import CompilerManager
@@ -376,3 +401,14 @@ class TestCompilerManager:
         _cache_compiles(mgr, tmp_path, ["a.ivy"])
         assert mgr.get_stats()["cachedFiles"] == 1
         mgr.shutdown()
+
+
+def test_a_shutdown_with_nothing_to_end_asks_for_no_configuration(monkeypatch):
+    """It can run in a finalizer, which can meet the lock of a load."""
+
+    def ask():
+        raise AssertionError("the configuration was asked for")
+
+    manager = cm.CompilerManager()
+    monkeypatch.setattr("ivy_lsp.infra.config.get_config", ask)
+    manager.shutdown()

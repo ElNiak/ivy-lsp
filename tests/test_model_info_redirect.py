@@ -7,25 +7,24 @@ used to swallow every failure: a raise, or a requirement graph that was never
 built, looked exactly like "no test entry point includes this file". These
 tests pin how a failed lookup is reported instead: it logs a WARNING and adds
 ``redirect: "failed (...)"`` to the result, and every other outcome adds no
-``redirect`` key. They also pin the formatter line that renders the reason.
+``redirect`` key. They also pin the formatter line that renders the reason, and
+the one that names both files after a redirect.
 """
 
 import logging
-import os
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock
 
 import pytest
-from _silent_handlers import find_silent_broad_handlers  # noqa: E402
 
 from ivy_lsp.core.analysis.test_scope import (  # noqa: E402
     ScopedRequirementModel,
     TestScope,
 )
-from ivy_lsp.mcp.context import ToolContext  # noqa: E402
-from ivy_lsp.mcp.tools import verification  # noqa: E402
-from ivy_lsp.mcp.tools.formatters.verification import (  # noqa: E402
-    _format_ivy_model_info,
+from ivy_lsp.mcp.tools.formatters import (  # noqa: E402
+    format_tool_body,
+    format_tool_result,
 )
+from tests.helpers.model_info_tool import registered_model_info, show_stub, shown_model
 
 pytestmark = pytest.mark.unit
 
@@ -35,20 +34,6 @@ _LOGGER = "ivy_lsp.mcp.tools.verification"
 # ---------------------------------------------------------------------------
 # Harness
 # ---------------------------------------------------------------------------
-
-
-class _FakeMcp:
-    """Captures the handlers ``register_verification_tools`` registers."""
-
-    def __init__(self) -> None:
-        self.tools: dict = {}
-
-    def tool(self, *args, **kwargs):
-        def _decorator(fn):
-            self.tools[fn.__name__] = fn
-            return fn
-
-        return _decorator
 
 
 class _Graph:
@@ -64,41 +49,6 @@ class _Graph:
         if self._raises is not None:
             raise self._raises
         return self._target
-
-
-def _register(tmp_path, get_req_graph_or_none):
-    """Register ivy_model_info over a workspace holding ``model.ivy``.
-
-    ``get_req_graph_or_none`` is set on every case, never left at the default: a
-    bare ``ToolContext`` defaults it to a *sync* ``lambda timeout=0.0: None``, and
-    awaiting its ``None`` raises ``TypeError`` -- a failure shape of its own, not
-    the one a case means to exercise.
-    """
-    (tmp_path / "model.ivy").write_text("#lang ivy1.7\n")
-    ctx = ToolContext(root=str(tmp_path))
-    ctx.get_req_graph_or_none = get_req_graph_or_none
-    mcp = _FakeMcp()
-    verification.register_verification_tools(mcp, ctx)
-    return mcp.tools["ivy_model_info"], ctx
-
-
-def _show_stub():
-    """An ``ivy_show`` stand-in returning a fresh result dict per call."""
-    return AsyncMock(side_effect=lambda **kw: {"success": True, "output": "ok"})
-
-
-async def _call(ivy_model_info, show, **kwargs):
-    with (
-        patch.object(verification, "shared_ivy_show", show),
-        patch.object(verification, "ivy_entry_importable", return_value=True),
-    ):
-        result = await ivy_model_info(relative_path="model.ivy", **kwargs)
-    return _payload(result)
-
-
-def _payload(result):
-    """The structured dict ``safe_tool`` wraps in a CallToolResult."""
-    return getattr(result, "structuredContent", result)
 
 
 def _warnings(caplog):
@@ -123,16 +73,16 @@ async def test_a_lookup_that_raises_is_reported_and_warned(tmp_path, caplog, sit
         graph_read = AsyncMock(side_effect=boom)
     else:
         graph_read = AsyncMock(return_value=_Graph(raises=boom))
-    ivy_model_info, _ = _register(tmp_path, graph_read)
-    show = _show_stub()
+    ivy_model_info, _ = registered_model_info(tmp_path, graph_read)
+    show = show_stub()
 
     with caplog.at_level(logging.WARNING, logger=_LOGGER):
-        data = await _call(ivy_model_info, show)
+        data = await shown_model(ivy_model_info, show)
 
     assert data["redirect"] == "failed (RuntimeError: boom)"
     assert "redirected_to" not in data
     assert data["success"] is True
-    assert show.await_args.kwargs["filepath"] == str(tmp_path / "model.ivy")
+    assert show.await_args.kwargs["path"] == str(tmp_path / "model.ivy")
     assert any(
         rec.exc_info and isinstance(rec.exc_info[1], RuntimeError)
         for rec in _warnings(caplog)
@@ -141,16 +91,16 @@ async def test_a_lookup_that_raises_is_reported_and_warned(tmp_path, caplog, sit
 
 async def test_a_failed_graph_build_is_reported_and_warned(tmp_path, caplog):
     """A ``None`` graph is not "no test includes this file"."""
-    ivy_model_info, ctx = _register(tmp_path, AsyncMock(return_value=None))
+    ivy_model_info, ctx = registered_model_info(tmp_path, AsyncMock(return_value=None))
     ctx.get_req_graph_status = lambda: {
         "state": "failed",
         "error": "boom",
         "retry_in_seconds": 12,
     }
-    show = _show_stub()
+    show = show_stub()
 
     with caplog.at_level(logging.WARNING, logger=_LOGGER):
-        data = await _call(ivy_model_info, show)
+        data = await shown_model(ivy_model_info, show)
 
     assert data["redirect"] == "failed (requirement graph build failed: boom)"
     assert "redirected_to" not in data
@@ -165,11 +115,13 @@ async def test_a_failed_graph_build_is_reported_and_warned(tmp_path, caplog):
 
 async def test_a_graph_with_no_target_adds_no_redirect(tmp_path, caplog):
     """No scope is the file or encloses it: a fact, not a failure."""
-    ivy_model_info, _ = _register(tmp_path, AsyncMock(return_value=_Graph()))
-    show = _show_stub()
+    ivy_model_info, _ = registered_model_info(
+        tmp_path, AsyncMock(return_value=_Graph())
+    )
+    show = show_stub()
 
     with caplog.at_level(logging.WARNING, logger=_LOGGER):
-        data = await _call(ivy_model_info, show)
+        data = await shown_model(ivy_model_info, show)
 
     assert "redirect" not in data
     assert "redirected_to" not in data
@@ -179,14 +131,14 @@ async def test_a_graph_with_no_target_adds_no_redirect(tmp_path, caplog):
 async def test_a_successful_redirect_adds_no_redirect_key(tmp_path):
     """The redirect happened; ``redirected_to`` says where, ``redirect`` stays out."""
     entry = str(tmp_path / "test_entry.ivy")
-    ivy_model_info, _ = _register(
+    ivy_model_info, _ = registered_model_info(
         tmp_path, AsyncMock(return_value=_Graph(target=entry))
     )
-    show = _show_stub()
+    show = show_stub()
 
-    data = await _call(ivy_model_info, show)
+    data = await shown_model(ivy_model_info, show)
 
-    assert show.await_args.kwargs["filepath"] == entry
+    assert show.await_args.kwargs["path"] == entry
     assert data["redirected_from"] == "model.ivy"
     assert data["redirected_to"] == "test_entry.ivy"
     assert "redirect" not in data
@@ -233,14 +185,18 @@ def _scoped_graph(tmp_path, scopes):
 async def test_a_module_is_redirected_to_its_check_target(tmp_path, scopes, runs_on):
     """An enclosing entry point is chosen before a harness that sorts first."""
     graph = _scoped_graph(tmp_path, scopes)
-    ivy_model_info, _ = _register(tmp_path, AsyncMock(return_value=graph))
-    show = _show_stub()
+    ivy_model_info, _ = registered_model_info(tmp_path, AsyncMock(return_value=graph))
+    show = show_stub()
 
-    data = await _call(ivy_model_info, show)
+    data = await shown_model(ivy_model_info, show)
 
-    assert show.await_args.kwargs["filepath"] == str(tmp_path / runs_on)
+    assert show.await_args.kwargs["path"] == str(tmp_path / runs_on)
     assert data["redirected_from"] == "model.ivy"
     assert data["redirected_to"] == runs_on
+    reply = format_tool_result("ivy_model_info", data)
+    assert (
+        f"ran on `{runs_on}`, which includes the file asked for, `model.ivy`" in reply
+    )
 
 
 @pytest.mark.parametrize(
@@ -260,24 +216,25 @@ async def test_a_module_is_redirected_to_its_check_target(tmp_path, scopes, runs
 async def test_a_scoped_file_resolves_to_itself(tmp_path, scopes):
     """A file with its own scope is shown as itself, even inside another scope."""
     graph = _scoped_graph(tmp_path, scopes)
-    ivy_model_info, _ = _register(tmp_path, AsyncMock(return_value=graph))
-    show = _show_stub()
+    ivy_model_info, _ = registered_model_info(tmp_path, AsyncMock(return_value=graph))
+    show = show_stub()
 
-    data = await _call(ivy_model_info, show)
+    data = await shown_model(ivy_model_info, show)
 
-    assert show.await_args.kwargs["filepath"] == str(tmp_path / "model.ivy")
+    assert show.await_args.kwargs["path"] == str(tmp_path / "model.ivy")
     assert "redirected_from" not in data
     assert "redirected_to" not in data
     assert "redirect" not in data
+    assert "Redirect" not in format_tool_result("ivy_model_info", data)
 
 
 async def test_an_explicit_isolate_skips_the_lookup(tmp_path):
     """With ``isolate`` given there is nothing to redirect, so nothing is asked."""
     graph_read = AsyncMock()
-    ivy_model_info, _ = _register(tmp_path, graph_read)
-    show = _show_stub()
+    ivy_model_info, _ = registered_model_info(tmp_path, graph_read)
+    show = show_stub()
 
-    data = await _call(ivy_model_info, show, isolate="foo")
+    data = await shown_model(ivy_model_info, show, isolate="foo")
 
     graph_read.assert_not_awaited()
     assert show.await_args.kwargs["isolate"] == "foo"
@@ -291,27 +248,9 @@ async def test_an_explicit_isolate_skips_the_lookup(tmp_path):
 
 
 def test_the_formatter_renders_the_redirect_reason():
-    out = _format_ivy_model_info(
-        {"file": "x.ivy", "redirect": "failed (RuntimeError: boom)"}
+    out = format_tool_body(
+        "ivy_model_info", {"file": "x.ivy", "redirect": "failed (RuntimeError: boom)"}
     )
 
     assert "Redirect" in out
     assert "failed (RuntimeError: boom)" in out
-
-
-# ---------------------------------------------------------------------------
-# Ticket 16 ruling 1: no silent broad ``except`` in a file 09 touches
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    "relpath",
-    [
-        ("mcp", "tools", "verification.py"),
-        ("mcp", "tools", "formatters", "verification.py"),
-    ],
-    ids=["tools/verification.py", "formatters/verification.py"],
-)
-def test_file_has_no_silent_broad_handlers(relpath):
-    path = os.path.join(os.path.dirname(__file__), "..", "ivy_lsp", *relpath)
-    assert find_silent_broad_handlers(path) == []

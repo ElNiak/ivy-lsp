@@ -1,7 +1,6 @@
-"""The profile switch: ``IVY_LSP_PROFILE`` starts a profiled run's tool in every engine process.
+"""``IVY_LSP_PROFILE`` starts a profiled run's tool in every engine process.
 
-ivy-lsp-performance ticket 13 lands what ticket 05 ruled (R2, R4, R7-R9, R12)
-with its plan-time rulings P1-P3: one environment-only variable naming yappi on
+One environment-only variable naming yappi on
 the wall or cpu clock, or memray with or without native traces; a server that
 cannot start the tool refuses to start; the profile is written beside the
 process's log before ``os._exit`` and at a normal end; a spawn child started by
@@ -17,6 +16,7 @@ calls, and the child-process tests put a fake ``yappi.py`` first on
 from __future__ import annotations
 
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -30,7 +30,14 @@ import pytest
 
 from ivy_lsp.infra.config import get_config, reset_config
 from ivy_lsp.infra.observability import profile
-from tests.test_signal_handler import _ivy_lsp_root
+from tests.helpers.entry_point import (
+    Exited,
+    OsProxy,
+    end_in_this_process,
+    read_or_unreadable,
+    run_lsp_child,
+)
+from tests.helpers.mcp_child import ivy_lsp_root
 
 pytestmark = pytest.mark.unit
 
@@ -74,7 +81,7 @@ def _run_python(tmp_path: Path, script: str, *args: str) -> subprocess.Completed
         if not key.startswith(("COV_CORE_", "COVERAGE_", "CLAUDE_PLUGIN_OPTION_"))
     }
     env["PYTHONPATH"] = os.pathsep.join(
-        p for p in (str(fakes), _ivy_lsp_root(), env.get("PYTHONPATH")) if p
+        p for p in (str(fakes), ivy_lsp_root(), env.get("PYTHONPATH")) if p
     )
     return subprocess.run(
         [sys.executable, "-c", script, *args],
@@ -91,7 +98,7 @@ _STEM_NAME = "ivy-lsp-2026-10-26T130000-42"
 
 
 class _FakeYappi(types.ModuleType):
-    """Stands in for yappi: records each call, and its stats' ``save`` writes the file."""
+    """Stands in for yappi: records each call; its stats' ``save`` writes the file."""
 
     def __init__(self, calls: list) -> None:
         super().__init__("yappi")
@@ -264,7 +271,7 @@ class _YappiThatCannotStart(_FakeYappi):
 
 
 class TestRefusal:
-    """A server that cannot run the tool its variable names refuses to start (R12)."""
+    """A server that cannot run the tool its variable names refuses to start."""
 
     def test_an_unknown_value_is_refused_naming_it_and_the_known_values(self, tmp_path):
         with pytest.raises(profile.ProfileRefused) as refused:
@@ -327,7 +334,7 @@ class TestHandDownAndNormalEnd:
         assert os.environ[profile.PROFILE_ENV] == "yappi-cpu"
 
     def test_a_process_that_returns_normally_leaves_its_profile(self, tmp_path):
-        """The MCP process's normal return, which no ``_cleanup_and_exit`` follows."""
+        """The MCP process's normal return, which no cleanup follows."""
         log = tmp_path / _LOG_NAME
         script = (
             "import sys\n"
@@ -376,8 +383,38 @@ class TestTheSave:
         )
 
 
+class TestTheProfileIsItsOwnersAlone:
+    """A profile in the temporary folder must not be readable by other users."""
+
+    @pytest.fixture(autouse=True)
+    def _files_are_readable_by_all_unless_closed(self):
+        before = os.umask(0o022)
+        yield
+        os.umask(before)
+
+    @pytest.mark.parametrize("value", ["yappi", "yappi-cpu", "memray", "memray-native"])
+    def test_a_servers_profile(self, yappi_calls, memray_calls, tmp_path, value):
+        path = profile.start_server_profile(value, str(tmp_path / _LOG_NAME))
+        profile.save_active()
+        assert Path(path).stat().st_mode & 0o777 == 0o600
+
+    @pytest.mark.parametrize("value", ["yappi", "memray"])
+    def test_a_childs_profile(
+        self, yappi_calls, memray_calls, monkeypatch, tmp_path, value
+    ):
+        monkeypatch.setenv("IVY_LSP_PROFILE", value)
+        monkeypatch.setenv("IVY_LSP_PROFILE_STEM", str(tmp_path / _STEM_NAME))
+        path = profile.start_child_profile()
+        profile.save_active()
+        assert Path(path).stat().st_mode & 0o777 == 0o600
+
+    def test_a_capture_that_is_still_being_written(self, memray_calls, tmp_path):
+        path = profile.start_server_profile("memray", str(tmp_path / _LOG_NAME))
+        assert Path(path).stat().st_mode & 0o777 == 0o600
+
+
 class TestTheExitPath:
-    """``_cleanup_and_exit`` -- the signal handler's, the watchdog's and the clean end's."""
+    """The clean end's way out, which the signal handler and the watchdog share."""
 
     @staticmethod
     def _entry_whose_exit_records(monkeypatch, saved: Path, exits: list):
@@ -386,51 +423,42 @@ class TestTheExitPath:
         The stub records the exit code and whether the profile was on disk.
         """
         import ivy_lsp.__main__ as entry
-        from tests.test_signal_handler import _Exited, _OsProxy
 
         def _exit(code: int) -> None:
             exits.append((code, saved.exists()))
-            raise _Exited(code)
+            raise Exited(code)
 
         monkeypatch.setattr(entry, "kill_all_registered", lambda: None)
         monkeypatch.setattr(entry, "kill_multiprocessing_children", lambda: None)
-        monkeypatch.setattr(entry, "os", _OsProxy(_exit=_exit))
+        monkeypatch.setattr(entry, "os", OsProxy(_exit=_exit))
         return entry
 
     def test_the_profile_is_on_disk_when_os_exit_runs(
         self, yappi_calls, monkeypatch, tmp_path
     ):
-        from tests.test_signal_handler import _Exited
-
         saved = Path(profile.start_server_profile("yappi", str(tmp_path / _LOG_NAME)))
         exits: list = []
-        entry = self._entry_whose_exit_records(monkeypatch, saved, exits)
+        self._entry_whose_exit_records(monkeypatch, saved, exits)
 
-        with pytest.raises(_Exited):
-            entry._cleanup_and_exit([], 143)
+        end_in_this_process()
 
-        assert exits == [(143, True)]
+        assert exits == [(0, True)]
 
     def test_an_action_that_raises_still_saves_then_exits(
         self, yappi_calls, monkeypatch, tmp_path
     ):
-        from tests.test_signal_handler import _Exited
-
         saved = Path(profile.start_server_profile("yappi", str(tmp_path / _LOG_NAME)))
         exits: list = []
-        entry = self._entry_whose_exit_records(monkeypatch, saved, exits)
+        self._entry_whose_exit_records(monkeypatch, saved, exits)
 
         def _raising_action() -> None:
             raise RuntimeError("cleanup failed")
 
-        with pytest.raises(_Exited):
-            entry._cleanup_and_exit([_raising_action], 0)
+        end_in_this_process([_raising_action])
 
         assert exits == [(0, True)]
 
     def test_a_save_that_raises_still_exits(self, monkeypatch, tmp_path):
-        from tests.test_signal_handler import _Exited
-
         exits: list = []
         entry = self._entry_whose_exit_records(monkeypatch, tmp_path / "none", exits)
 
@@ -439,14 +467,46 @@ class TestTheExitPath:
 
         monkeypatch.setattr(entry, "save_active", _raising_save)
 
-        with pytest.raises(_Exited):
-            entry._cleanup_and_exit([], 0)
+        end_in_this_process()
 
         assert exits == [(0, False)]
 
 
 _YAPPI_THAT_CANNOT_IMPORT_PY = (
     'raise ImportError("yappi is not built for this interpreter")\n'
+)
+
+# A signal lands inside the final save. The sleep gives the handler its turn.
+_YAPPI_SIGNALLED_AT_ITS_END_PY = (
+    _FAKE_YAPPI_PY
+    + """
+
+def stop():
+    import os, signal, time
+
+    os.kill(os.getpid(), signal.SIGTERM)
+    time.sleep(5)
+"""
+)
+
+# The same, one step earlier: while the save stops the thread of the interval saves.
+_YAPPI_SIGNALLED_AS_THE_SAVER_STOPS_PY = (
+    _FAKE_YAPPI_PY
+    + """
+import os, signal, sys, threading, time
+
+_notify_all = threading.Condition.notify_all
+
+
+def _signalled(self):
+    if sys._getframe(2).f_code.co_name == "finish":
+        os.kill(os.getpid(), signal.SIGTERM)
+        time.sleep(0.2)
+    _notify_all(self)
+
+
+threading.Condition.notify_all = _signalled
+"""
 )
 
 
@@ -483,7 +543,7 @@ def _run_language_server(
             "IVY_WORKSPACE_ROOT": str(workspace),
             "IVY_SESSION_ID": f"p13-test-{os.getpid()}-{tmp_path.name}",
             "PYTHONPATH": os.pathsep.join(
-                p for p in (str(fakes), _ivy_lsp_root(), env.get("PYTHONPATH")) if p
+                p for p in (str(fakes), ivy_lsp_root(), env.get("PYTHONPATH")) if p
             ),
         }
     )
@@ -530,6 +590,28 @@ class TestTheServer:
         saved = tmp_path / f"{_STEM_NAME}.yappi-wall.pstat"
         assert saved.read_text() == "pstat profile\n"
         assert f"Profiling with yappi; the profile goes to {saved}" in log.read_text()
+
+    @pytest.mark.parametrize(
+        "yappi_py",
+        [_YAPPI_SIGNALLED_AS_THE_SAVER_STOPS_PY, _YAPPI_SIGNALLED_AT_ITS_END_PY],
+        ids=["as-the-saver-stops", "as-the-tool-stops"],
+    )
+    def test_a_server_signalled_while_it_saves_its_profile_still_ends(
+        self, tmp_path, yappi_py
+    ):
+        """The handler asks for the save too, on the thread that is saving."""
+        (tmp_path / "yappi.py").write_text(yappi_py)
+
+        returncode, files, _pid = run_lsp_child(
+            tmp_path,
+            hold="return",
+            env={
+                "IVY_LSP_PROFILE": "yappi",
+                "PYTHONPATH": os.pathsep.join((str(tmp_path), ivy_lsp_root())),
+            },
+        )
+
+        assert returncode == 128 + signal.SIGTERM, read_or_unreadable(files["stderr"])
 
 
 def _saver_threads() -> list:
@@ -592,6 +674,8 @@ class TestTheChild:
 
     def test_a_memray_child_starts_no_saver(self, memray_calls, handed_down):
         prefix = handed_down("memray-native")
+        # An earlier test's saver may still be ending.
+        assert _wait_for(lambda: _saver_threads() == [])
 
         path = profile.start_child_profile(interval_s=0.01)
 
@@ -661,6 +745,7 @@ class TestTheChild:
         self, yappi_calls, handed_down
     ):
         handed_down("yappi")
+        assert _wait_for(lambda: _saver_threads() == [])
         profile.start_child_profile(interval_s=60.0)
         assert len(_saver_threads()) == 1
 
@@ -817,9 +902,9 @@ class TestASpawnChild:
 class TestPlysNullLoggersUnderYappi:
     """yappi reads a profiled method's class; ply's NullLogger answered it with itself.
 
-    ply.lex and ply.yacc each define a NullLogger whose ``__getattribute__`` answers every
-    name, ``__class__`` included, with the logger; the Ivy lexer builds one at import, and
-    every yappi-profiled engine process died there by SIGSEGV (13's evidence, ruling P5).
+    ply.lex and ply.yacc each define a NullLogger whose ``__getattribute__`` answers
+    every name, ``__class__`` included, with the logger; the Ivy lexer builds one at
+    import, and every yappi-profiled engine process died there by SIGSEGV.
     """
 
     @pytest.mark.parametrize("value", ["yappi", "yappi-cpu"])

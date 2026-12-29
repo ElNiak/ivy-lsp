@@ -27,7 +27,6 @@ import logging
 import os
 import re
 from contextlib import asynccontextmanager
-from pathlib import Path
 from types import SimpleNamespace
 
 import anyio
@@ -615,18 +614,3 @@ def test_start_mcp_never_writes_a_reply_for_a_cancelled_id(monkeypatch, tmp_path
     ]
     assert 5 not in replied, [item.message.root for item in seen]
     assert replied == [1, 2]
-
-
-# ---------------------------------------------------------------------------
-# 9. 16 r1: no silent broad handler in the new module
-# ---------------------------------------------------------------------------
-
-
-def test_cancelled_reply_filter_has_no_silent_broad_handler():
-    from _silent_handlers import find_silent_broad_handlers
-
-    import ivy_lsp
-
-    path = Path(ivy_lsp.__file__).resolve().parent / "mcp/cancelled_reply_filter.py"
-    assert path.is_file()
-    assert find_silent_broad_handlers(str(path)) == []

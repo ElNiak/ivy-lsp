@@ -13,14 +13,13 @@ from typing import Dict, List, Optional
 
 from lsprotocol import types as lsp
 
-from ivy_lsp.infra.utils import uri_to_path
 from ivy_lsp.infra.utils.name_utils import get_last_component
 from ivy_lsp.infra.utils.position_utils import make_range, word_at_position
+from ivy_lsp.lsp.client_address import at_client_addresses
 
 
 def compute_rename(
     indexer,
-    filepath: str,
     position: lsp.Position,
     source_lines: List[str],
     new_name: str,
@@ -33,7 +32,6 @@ def compute_rename(
     Args:
         indexer: The :class:`WorkspaceIndexer` instance providing access to
             the workspace file list via ``indexer.resolver.find_all_ivy_files()``.
-        filepath: Absolute path of the document containing the cursor.
         position: The cursor position (0-based line and character).
         source_lines: The source of the current document split into lines.
         new_name: The new name to replace the symbol with.
@@ -99,15 +97,13 @@ def register(server) -> None:
         if not doc.source:
             return None
         lines = doc.source.split("\n")
-        filepath = uri_to_path(uri)
         indexer = server.indexer
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(
             None,
-            compute_rename,
-            indexer,
-            filepath,
-            params.position,
-            lines,
-            params.new_name,
+            lambda: at_client_addresses(
+                server,
+                compute_rename(indexer, params.position, lines, params.new_name),
+                uri,
+            ),
         )

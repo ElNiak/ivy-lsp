@@ -440,4 +440,4 @@ def write_once(folder: Path, content: bytes) -> Path:
     Raises:
         OSError: The folder could not be made or the file not written.
     """
-    return preserved.write_once(folder, file_name(content), content)
+    return preserved.write_once_private(folder, file_name(content), content)

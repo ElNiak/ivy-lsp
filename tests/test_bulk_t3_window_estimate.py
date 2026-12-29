@@ -18,12 +18,10 @@ import os
 import threading
 import time
 from contextlib import contextmanager
-from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
 from unittest.mock import MagicMock, patch
 
 import pytest
-from test_compile_cache_include_closure import _RecordingGraph
 
 from ivy_lsp.core.adapters.compiler_adapter import CompilerAdapter
 from ivy_lsp.core.adapters.null_adapter import (
@@ -39,11 +37,21 @@ from ivy_lsp.core.semantic.analysis_pipeline import AnalysisPipeline
 from ivy_lsp.core.semantic.model import SemanticModel
 from ivy_lsp.infra.config import reset_config
 from ivy_lsp.infra.observability import LogCategory
+from tests.helpers.bulk_compile import (
+    BULK_WAIT,
+    AwaitedNotifications,
+    BulkSubmitter,
+    bulk_records,
+    finished_records,
+    until,
+)
+from tests.helpers.bulk_server import bare_language_server
+from tests.helpers.compile_queue import ChildConn, join_waiters
 from tests.helpers.null_parser import NullParserAdapter
+from tests.helpers.recording_graph import RecordingGraph
 
 pytestmark = pytest.mark.unit
 
-WAIT = 5.0  # seconds: the bound on every wait in this file
 # Seconds: the stall budget of the two stall tests.  Wide enough that all four
 # submissions land before the first stall, even under load.
 QUEUE_BUDGET = 0.5
@@ -59,7 +67,7 @@ def _window_of_four(monkeypatch):
     reset_config()
 
 
-# -- the fake subprocess (the pattern of test_compile_queue_manager.py) ------
+# -- the fake subprocess (as in tests/helpers/compile_queue.py) --------------
 
 
 class _Channel:
@@ -109,14 +117,6 @@ class _ParentConn:
         pass
 
 
-class _ChildConn:
-    def __init__(self, channel: _Channel) -> None:
-        self.channel = channel
-
-    def close(self) -> None:
-        pass
-
-
 class _FakeProcess:
     """``multiprocessing.Process`` stand-in driven by its ``_Channel``."""
 
@@ -126,8 +126,8 @@ class _FakeProcess:
 
     def start(self) -> None:
         if self.channel.start_gate is not None:
-            assert self.channel.start_gate.wait(WAIT), "start gate never opened"
-        self.pid = 1
+            assert self.channel.start_gate.wait(BULK_WAIT), "start gate never opened"
+        self.pid = 2**30  # no process has it, so no signal goes out
         self.channel.started_mono = time.monotonic()
         self.channel.started.set()
         if self.channel.finish_after is not None:
@@ -149,6 +149,8 @@ class _FakeProcess:
         self.channel.payload = EOFError()
         self.channel.ready.set()
 
+    terminate = kill
+
     def join(self, timeout: Optional[float] = None) -> None:
         pass
 
@@ -169,7 +171,7 @@ class _Harness:
     def pipe(self, duplex: bool = False):
         channel = _Channel()
         self.channels.append(channel)
-        return _ParentConn(channel), _ChildConn(channel)
+        return _ParentConn(channel), ChildConn(channel)
 
     def process(self, target=None, args=(), daemon=None) -> _FakeProcess:
         channel = args[2].channel
@@ -185,13 +187,6 @@ class _Harness:
 
     def started_count(self) -> int:
         return sum(ch.started.is_set() for ch in self.channels)
-
-
-def _join_waiters(timeout: float = WAIT) -> None:
-    deadline = time.monotonic() + timeout
-    for thread in threading.enumerate():
-        if thread.name.startswith("ivy-compile-"):
-            thread.join(max(0.0, deadline - time.monotonic()))
 
 
 @contextmanager
@@ -222,7 +217,7 @@ def _queue(**kwargs: Any):
                     if channel.start_gate is not None:
                         channel.start_gate.set()
                     channel.finish()
-                _join_waiters()
+                join_waiters(BULK_WAIT)
     finally:
         mgr.shutdown()
 
@@ -234,14 +229,6 @@ def _release(channel: _Channel) -> None:
     channel.start_gate.set()
 
 
-def _until(predicate, what: str) -> None:
-    deadline = time.monotonic() + WAIT
-    while not predicate():
-        if time.monotonic() > deadline:
-            raise AssertionError(f"{what} within {WAIT}s")
-        time.sleep(0.005)
-
-
 # -- the pipeline side -------------------------------------------------------
 
 
@@ -249,56 +236,6 @@ def _write(tmp_path, name: str, content: str = "type cid\n") -> str:
     path = tmp_path / name
     path.write_text(content)
     return str(path)
-
-
-class _Notifications:
-    """Records every notification_callback call; the finals can be awaited."""
-
-    def __init__(self) -> None:
-        self.calls: List[SimpleNamespace] = []
-        self._cond = threading.Condition()
-
-    def __call__(
-        self,
-        completed,
-        total,
-        filepath,
-        success,
-        *,
-        succeeded,
-        failed,
-        final_counts,
-        estimate,
-        cache_hits=None,
-    ):
-        with self._cond:
-            self.calls.append(
-                SimpleNamespace(
-                    completed=completed,
-                    total=total,
-                    filepath=filepath,
-                    success=success,
-                    succeeded=succeeded,
-                    failed=failed,
-                    final_counts=final_counts,
-                    estimate=estimate,
-                    cache_hits=cache_hits,
-                )
-            )
-            self._cond.notify_all()
-
-    @property
-    def finals(self) -> List[SimpleNamespace]:
-        with self._cond:
-            return [c for c in self.calls if c.final_counts is not None]
-
-    def wait_finals(self, count: int = 1) -> None:
-        with self._cond:
-            ok = self._cond.wait_for(
-                lambda: sum(c.final_counts is not None for c in self.calls) >= count,
-                WAIT,
-            )
-        assert ok, f"{count} final notification(s) did not arrive within {WAIT}s"
 
 
 def _pipeline(
@@ -315,62 +252,13 @@ def _pipeline(
     )
 
 
-class _Submitter:
-    """Runs ``run_bulk_tier3`` on its own thread, as both callers do."""
-
-    def __init__(self, pipeline: AnalysisPipeline, files: List[str]) -> None:
-        self.cancel = threading.Event()
-        self.errors: List[BaseException] = []
-        self.thread = threading.Thread(
-            target=self._run, args=(pipeline, files), name="bulk-submitter"
-        )
-        self.thread.daemon = True
-        self.thread.start()
-
-    def _run(self, pipeline: AnalysisPipeline, files: List[str]) -> None:
-        try:
-            pipeline.run_bulk_tier3(files, cancel_event=self.cancel)
-        except BaseException as exc:  # reported by join()
-            self.errors.append(exc)
-
-    def join(self, timeout: float = WAIT) -> None:
-        """Wait for submission to end; a run still submitting fails the test."""
-        self.thread.join(timeout)
-        if self.thread.is_alive():
-            self.cancel.set()
-            self.thread.join(WAIT)
-            pytest.fail(f"run_bulk_tier3 was still submitting after {timeout}s")
-        assert self.errors == []
-
-
 def _run_bulk(pipeline: AnalysisPipeline, files: List[str]) -> None:
-    _Submitter(pipeline, files).join()
-
-
-@contextmanager
-def _bulk_records():
-    """Collect every ``compile_bulk`` record ``log_phase`` receives."""
-    records: List[Dict[str, Any]] = []
-    real = ap.log_phase
-
-    def spy(logger, **kwargs):
-        if kwargs.get("phase") == "compile_bulk":
-            records.append(kwargs)
-        return real(logger, **kwargs)
-
-    with patch.object(ap, "log_phase", side_effect=spy):
-        yield records
+    BulkSubmitter(pipeline, files).join()
 
 
 def _started(records) -> List[Dict[str, Any]]:
     return [
         r for r in records if r["message"].startswith("Bulk T3 compilation started")
-    ]
-
-
-def _finished(records) -> List[Dict[str, Any]]:
-    return [
-        r for r in records if r["message"].startswith("Bulk T3 compilation finished")
     ]
 
 
@@ -418,7 +306,7 @@ class _HeldManager:
     def get_cached(self, filepath):
         return None
 
-    def cached_count(self, filepaths):
+    def cached_count(self, filepaths, cancelled=None):
         return sum(1 for f in filepaths if self.get_cached(f) is not None)
 
     def get_stats(self):
@@ -430,12 +318,12 @@ class _HeldManager:
 
 def test_the_window_keeps_four_outstanding_and_the_slots_warm(tmp_path):
     files = [_write(tmp_path, f"w{i}.ivy") for i in range(10)]
-    notes = _Notifications()
+    notes = AwaitedNotifications()
     with _queue(max_concurrent=2) as (mgr, h):
         h.default = {"finish_after": 0.05}
         counted = _Outstanding(mgr)
         pipeline = _pipeline(counted, notes)
-        with _bulk_records() as records:
+        with bulk_records() as records:
             _run_bulk(pipeline, files)
             notes.wait_finals()
         starts = sorted(ch.started_mono for ch in h.channels)
@@ -448,7 +336,7 @@ def test_the_window_keeps_four_outstanding_and_the_slots_warm(tmp_path):
     # follows that release at once, because a submission was already queued.
     gaps = [starts[k] - finishes[k - 2] for k in range(2, len(starts))]
     assert max(gaps) < 0.25, gaps
-    (rec,) = _finished(records)
+    (rec,) = finished_records(records)
     assert (rec["data"]["succeeded"], rec["data"]["attempted"]) == (10, 10)
     assert rec["data"]["aborted"] is None
 
@@ -460,11 +348,11 @@ def test_a_cancel_while_the_window_is_full_is_seen_within_the_poll(
     reset_config()
     files = [_write(tmp_path, f"c{i}.ivy") for i in range(3)]
     manager = _HeldManager()
-    notes = _Notifications()
+    notes = AwaitedNotifications()
     pipeline = _pipeline(manager, notes)
-    with _bulk_records() as records:
-        submitter = _Submitter(pipeline, files)
-        _until(lambda: len(manager.held) == 1, "the first file was not submitted")
+    with bulk_records() as records:
+        submitter = BulkSubmitter(pipeline, files)
+        until(lambda: len(manager.held) == 1, "the first file was not submitted")
         submitter.cancel.set()
         cancelled_at = time.monotonic()
         submitter.join()
@@ -475,7 +363,7 @@ def test_a_cancel_while_the_window_is_full_is_seen_within_the_poll(
 
     # The wait re-checks the cancel every 0.5 s at most.
     assert seen_after < 1.5
-    (rec,) = _finished(records)
+    (rec,) = finished_records(records)
     assert (rec["data"]["attempted"], rec["data"]["cancelled"]) == (1, True)
     assert rec["data"]["aborted"] is None
     assert len(notes.finals) == 1
@@ -487,7 +375,7 @@ def test_a_cancel_while_the_window_is_full_is_seen_within_the_poll(
 def test_a_stall_aborts_the_run_and_the_window_drains(tmp_path, monkeypatch):
     monkeypatch.setattr(cm, "_OCCUPANT_GRACE_S", STALL_GRACE)
     files = [_write(tmp_path, f"s{i}.ivy") for i in range(10)]
-    notes = _Notifications()
+    notes = AwaitedNotifications()
     with _queue(
         max_concurrent=2, timeout=STALL_TIMEOUT, queue_timeout=QUEUE_BUDGET
     ) as (mgr, h):
@@ -495,14 +383,14 @@ def test_a_stall_aborts_the_run_and_the_window_drains(tmp_path, monkeypatch):
             # Holds its slot inside start(), past its compile budget.
             h.plan(held, start_gate=threading.Event())
         pipeline = _pipeline(mgr, notes)
-        with _bulk_records() as records:
+        with bulk_records() as records:
             # Submission ends on the abort, with two compiles still holding
             # their slots (69 P2: nothing here frees a stuck occupant).
             _run_bulk(pipeline, files)
             # The first stall alone aborts the run; each queued waiter stalls
             # on its own clock, so both must have stalled before a slot is
             # freed, or the second would take it.
-            _until(
+            until(
                 lambda: pipeline.get_pipeline_state()["bulkCompileCompleted"] == 2,
                 "the two queued files did not stall",
             )
@@ -514,7 +402,7 @@ def test_a_stall_aborts_the_run_and_the_window_drains(tmp_path, monkeypatch):
         submitted = len(h.channels)
 
     assert submitted == 4
-    (rec,) = _finished(records)
+    (rec,) = finished_records(records)
     data = rec["data"]
     assert data["aborted"] == "queue stalled"
     assert data["cancelled"] is False
@@ -534,7 +422,7 @@ def test_a_stall_seen_only_in_the_final_drain_aborts_nothing(tmp_path, monkeypat
     # R-13: the abort is recorded only when it stops a submission.
     monkeypatch.setattr(cm, "_OCCUPANT_GRACE_S", STALL_GRACE)
     files = [_write(tmp_path, f"d{i}.ivy") for i in range(4)]
-    notes = _Notifications()
+    notes = AwaitedNotifications()
     with _queue(
         max_concurrent=2, timeout=STALL_TIMEOUT, queue_timeout=QUEUE_BUDGET
     ) as (mgr, h):
@@ -542,10 +430,10 @@ def test_a_stall_seen_only_in_the_final_drain_aborts_nothing(tmp_path, monkeypat
             # Holds its slot inside start(), past its compile budget.
             h.plan(held, start_gate=threading.Event())
         pipeline = _pipeline(mgr, notes)
-        with _bulk_records() as records:
+        with bulk_records() as records:
             # The window holds all four: submission ends before the stall.
             _run_bulk(pipeline, files)
-            _until(
+            until(
                 lambda: pipeline.get_pipeline_state()["bulkCompileCompleted"] == 2,
                 "the two queued files did not stall",
             )
@@ -553,7 +441,7 @@ def test_a_stall_seen_only_in_the_final_drain_aborts_nothing(tmp_path, monkeypat
                 _release(h.channel_for(held))
             notes.wait_finals()
 
-    (rec,) = _finished(records)
+    (rec,) = finished_records(records)
     data = rec["data"]
     assert data["by_cause"] == {"queue_timeout": 2}
     assert (data["attempted"], data["total"]) == (4, 4)
@@ -571,11 +459,11 @@ def test_a_stalled_result_counted_stale_still_aborts_the_run(tmp_path, monkeypat
     reset_config()
     first, second = (_write(tmp_path, n) for n in ("g0.ivy", "g1.ivy"))
     manager = _HeldManager()
-    notes = _Notifications()
+    notes = AwaitedNotifications()
     pipeline = _pipeline(manager, notes)
-    with _bulk_records() as records:
-        submitter = _Submitter(pipeline, [first, second])
-        _until(lambda: len(manager.held) == 1, "the first file was not submitted")
+    with bulk_records() as records:
+        submitter = BulkSubmitter(pipeline, [first, second])
+        until(lambda: len(manager.held) == 1, "the first file was not submitted")
         manager.deliver(
             0,
             CompiledModuleIR(
@@ -588,7 +476,7 @@ def test_a_stalled_result_counted_stale_still_aborts_the_run(tmp_path, monkeypat
         submitter.join()
 
     assert [filepath for filepath, _ in manager.held] == [first]
-    (rec,) = _finished(records)
+    (rec,) = finished_records(records)
     data = rec["data"]
     assert data["by_cause"] == {"stale": 1}
     assert (data["attempted"], data["total"]) == (1, 2)
@@ -601,21 +489,21 @@ def test_a_stalled_result_counted_stale_still_aborts_the_run(tmp_path, monkeypat
 
 def test_a_result_superseded_by_a_redirected_save_counts_stale(tmp_path, caplog):
     test_file = _write(tmp_path, "t.ivy")
-    notes = _Notifications()
+    notes = AwaitedNotifications()
     with _queue(max_concurrent=2) as (mgr, h):
         pipeline = _pipeline(mgr, notes)
         with (
             caplog.at_level(logging.DEBUG, logger=ap.logger.name),
-            _bulk_records() as records,
+            bulk_records() as records,
         ):
             _run_bulk(pipeline, [test_file])
-            _until(lambda: h.started_count() == 1, "the bulk compile never started")
+            until(lambda: h.started_count() == 1, "the bulk compile never started")
             # A save redirected to the enclosing test: the same path, a new
             # source, and no Tier 1 on the test.
             mgr.compile_async("type edited\n", test_file, lambda ir: None)
             notes.wait_finals()
 
-    (rec,) = _finished(records)
+    (rec,) = finished_records(records)
     assert rec["data"]["by_cause"] == {"stale": 1}
     assert rec["data"]["failed"] == 1
     assert any(
@@ -631,10 +519,10 @@ def test_a_result_superseded_by_a_redirected_save_counts_stale(tmp_path, caplog)
 
 def test_the_first_run_estimates_from_the_seed(tmp_path):
     files = [_write(tmp_path, f"e{i}.ivy") for i in range(4)]
-    notes = _Notifications()
+    notes = AwaitedNotifications()
     with _queue(max_concurrent=2) as (mgr, h):
         h.default = {"finish_after": 0.0}
-        with _bulk_records() as records:
+        with bulk_records() as records:
             _run_bulk(_pipeline(mgr, notes), files)
             notes.wait_finals()
 
@@ -672,9 +560,9 @@ def test_the_next_run_uses_the_mean_of_the_real_compiles(tmp_path):
     fresh = [_write(tmp_path, f"n{i}.ivy") for i in range(4)]
     later = _write(tmp_path, "later.ivy")
     with _queue(max_concurrent=2, timeout=10.0) as (mgr, h):
-        notes = _Notifications()
+        notes = AwaitedNotifications()
         pipeline = _pipeline(mgr, notes)
-        with _bulk_records() as records:
+        with bulk_records() as records:
             # Run 1: a success (2 s) and a compile error (5 s) are real
             # compiles; a crash (whose duration is the manager's 10 s budget)
             # is not.
@@ -746,7 +634,7 @@ def test_a_stored_mean_of_zero_is_measured_not_the_seed(tmp_path):
     manager = _HeldManager(workers=2)
     pipeline = _pipeline(manager)
     pipeline._compile_mean_s = 0.0
-    with _bulk_records() as records:
+    with bulk_records() as records:
         _run_bulk(pipeline, [test_file])
         manager.deliver(0, CompiledModuleIR(success=True, source_file=test_file))
 
@@ -757,6 +645,60 @@ def test_a_stored_mean_of_zero_is_measured_not_the_seed(tmp_path):
     assert (start["data"]["per_file_s"], start["data"]["basis"]) == (0.0, "measured")
 
 
+class _CountedFiles(List[str]):
+    """The run's files; sets *stop* while it hands out the one named *last*."""
+
+    def __init__(self, files: List[str], last: str, stop: threading.Event) -> None:
+        super().__init__(files)
+        self.last = last
+        self.stop = stop
+        self.handed: List[str] = []
+
+    def __iter__(self):
+        for filepath in super().__iter__():
+            self.handed.append(filepath)
+            if filepath == self.last:
+                self.stop.set()
+            yield filepath
+
+
+@pytest.mark.parametrize("last", [0, 1, 3], ids=["first", "second", "last-file"])
+def test_a_stop_during_the_count_writes_no_start_line_and_no_estimate(
+    tmp_path, caplog, last
+):
+    files = [_write(tmp_path, f"k{i}.ivy") for i in range(4)]
+    server = bare_language_server()
+    notes = AwaitedNotifications()
+
+    def both(*args, **kwargs):
+        server._send_compilation_progress(*args, **kwargs)
+        notes(*args, **kwargs)
+
+    with _queue(max_concurrent=2) as (mgr, h):
+        pipeline = _pipeline(mgr, both)
+        stop = threading.Event()
+        counted = _CountedFiles(files, files[last], stop)
+        with (
+            caplog.at_level(logging.INFO, logger=ap.logger.name),
+            bulk_records() as records,
+        ):
+            pipeline.run_bulk_tier3(counted, cancel_event=stop)
+        assert h.channels == []
+
+    # The count, cut short, then the submission loop, which ends at its first file.
+    assert counted.handed == files[: last + 1] + files[:1]
+    assert _started(records) == []
+    (closing,) = records
+    assert closing["message"].startswith("Bulk T3 compilation finished")
+    assert closing["data"]["cancelled"] is True
+    assert '"cancelled": true' in caplog.records[-1].getMessage()
+    (final,) = notes.calls
+    assert final.estimate is None
+    (payload,) = _sent(server, "ivy/compilationProgress")
+    assert "estimate" not in payload
+    assert pipeline.get_pipeline_state()["bulkCompileRunning"] is False
+
+
 # -- 5. an on-save compile during the bulk run (30 r5) -----------------------
 
 
@@ -764,14 +706,14 @@ def test_an_on_save_compile_mid_run_waits_at_most_the_window(tmp_path):
     cost = 0.1  # seconds per bulk compile
     files = [_write(tmp_path, f"b{i:02}.ivy") for i in range(30)]
     on_save = _write(tmp_path, "on_save.ivy")
-    notes = _Notifications()
+    notes = AwaitedNotifications()
     with _queue(max_concurrent=2) as (mgr, h):
         h.default = {"finish_after": cost}
-        submitter = _Submitter(_pipeline(mgr, notes), files)
-        _until(lambda: h.started_count() >= 4, "four bulk compiles never started")
+        submitter = BulkSubmitter(_pipeline(mgr, notes), files)
+        until(lambda: h.started_count() >= 4, "four bulk compiles never started")
         saved = threading.Event()
         mgr.compile_async("type saved\n", on_save, lambda ir: saved.set())
-        assert saved.wait(WAIT), "the on-save compile was never delivered"
+        assert saved.wait(BULK_WAIT), "the on-save compile was never delivered"
         (acquired,) = [
             r
             for r in h.records
@@ -781,21 +723,11 @@ def test_an_on_save_compile_mid_run_waits_at_most_the_window(tmp_path):
         # At most the window's worth of compiles ahead of it (the fan-out
         # would queue it behind the other twenty-odd files: about 1.2 s).
         assert acquired["data"]["wait_ms"] / 1000 <= 4 * cost + 0.3
-        submitter.join(WAIT * 2)
+        submitter.join(BULK_WAIT * 2)
         notes.wait_finals()
 
 
 # -- 6. the estimate reaches the payload (69 R3) -----------------------------
-
-
-def _server():
-    from ivy_lsp.lsp.server import IvyLanguageServer
-
-    server = IvyLanguageServer.__new__(IvyLanguageServer)
-    server.protocol = MagicMock()
-    server._shutdown_event = threading.Event()
-    server._indexer = None
-    return server
 
 
 def _sent(server, method: str) -> List[Dict[str, Any]]:
@@ -812,7 +744,7 @@ def test_the_estimate_rides_the_compilation_progress_payload():
         "perFileSeconds": 3.0,
         "basis": "seed",
     }
-    server = _server()
+    server = bare_language_server()
     server._send_compilation_progress(
         2,
         238,
@@ -842,10 +774,10 @@ def test_the_estimate_rides_the_compilation_progress_payload():
 
 def test_the_pipeline_hands_the_estimate_to_the_lsp_payload(tmp_path):
     files = [_write(tmp_path, f"p{i}.ivy") for i in range(3)]
-    server = _server()
+    server = bare_language_server()
     with _queue(max_concurrent=2) as (mgr, h):
         h.default = {"finish_after": 0.0}
-        notes = _Notifications()
+        notes = AwaitedNotifications()
 
         def both(*args, **kwargs):
             server._send_compilation_progress(*args, **kwargs)
@@ -923,7 +855,7 @@ class _OneResult:
     def get_cached(self, filepath):
         return None
 
-    def cached_count(self, filepaths):
+    def cached_count(self, filepaths, cancelled=None):
         return sum(1 for f in filepaths if self.get_cached(f) is not None)
 
 
@@ -1020,16 +952,16 @@ def _completions(harness: _Harness) -> List[str]:
 
 def test_a_fresh_manager_compiles_every_file_once_and_hits_no_cache(tmp_path):
     files = [_write(tmp_path, f"f{i}.ivy", f"type t{i}\n") for i in range(5)]
-    notes = _Notifications()
+    notes = AwaitedNotifications()
     with _queue(max_concurrent=2) as (mgr, h):
         h.default = {"finish_after": 0.0}
-        with _bulk_records() as records:
+        with bulk_records() as records:
             _run_bulk(_pipeline(mgr, notes), files)
             notes.wait_finals()
         compiled = _completions(h)
 
     assert sorted(compiled) == sorted(files)
-    (rec,) = _finished(records)
+    (rec,) = finished_records(records)
     n = len(files)
     assert rec["data"]["cache_hits"] == 0
     assert rec["message"] == (
@@ -1040,14 +972,14 @@ def test_a_fresh_manager_compiles_every_file_once_and_hits_no_cache(tmp_path):
 
 def test_a_run_inside_the_cache_ttl_is_served_from_the_cache(tmp_path):
     files = [_write(tmp_path, f"r{i}.ivy", f"type t{i}\n") for i in range(5)]
-    notes = _Notifications()
+    notes = AwaitedNotifications()
     with _queue(max_concurrent=2) as (mgr, h):
         h.default = {"finish_after": 0.0}
         pipeline = _pipeline(mgr, notes)
         _run_bulk(pipeline, files)
         notes.wait_finals(1)
         compiled_by_the_first_run = len(_completions(h))
-        with _bulk_records() as records:
+        with bulk_records() as records:
             _run_bulk(pipeline, files)
             notes.wait_finals(2)
         compiled = len(_completions(h))
@@ -1055,7 +987,7 @@ def test_a_run_inside_the_cache_ttl_is_served_from_the_cache(tmp_path):
     n = len(files)
     # The second run starts no compile: every result is the cache's.
     assert compiled == compiled_by_the_first_run == n
-    (rec,) = _finished(records)
+    (rec,) = finished_records(records)
     assert rec["data"]["cache_hits"] == n
     assert rec["message"] == (
         f"Bulk T3 compilation finished: {n} ok, 0 failed of {n} attempted "
@@ -1065,13 +997,13 @@ def test_a_run_inside_the_cache_ttl_is_served_from_the_cache(tmp_path):
 
 def test_a_cached_compile_error_is_a_cache_hit_and_a_failure(tmp_path):
     ok, err = _write(tmp_path, "ok.ivy"), _write(tmp_path, "err.ivy", "type e\n")
-    notes = _Notifications()
+    notes = AwaitedNotifications()
     with _queue(max_concurrent=2) as (mgr, h):
         h.default = {"finish_after": 0.0}
         # The child's failed result; the manager caches it as a compile_error.
         h.plan(err, result=CompiledModuleIR.empty(err, errors=["boom"]))
         pipeline = _pipeline(mgr, notes)
-        with _bulk_records() as records:
+        with bulk_records() as records:
             _run_bulk(pipeline, [ok, err])
             notes.wait_finals(1)
             _run_bulk(pipeline, [ok, err])
@@ -1079,7 +1011,7 @@ def test_a_cached_compile_error_is_a_cache_hit_and_a_failure(tmp_path):
         compiled = _completions(h)
 
     assert sorted(compiled) == sorted([ok, err])
-    first, second = _finished(records)
+    first, second = finished_records(records)
     assert (first["data"]["cache_hits"], first["data"]["by_cause"]) == (
         0,
         {"compile_error": 1},
@@ -1095,8 +1027,8 @@ def test_a_cached_compile_error_is_a_cache_hit_and_a_failure(tmp_path):
 
 def test_cache_hits_ride_every_compilation_progress_payload(tmp_path):
     files = [_write(tmp_path, f"h{i}.ivy", f"type t{i}\n") for i in range(3)]
-    server = _server()
-    notes = _Notifications()
+    server = bare_language_server()
+    notes = AwaitedNotifications()
 
     def both(*args, **kwargs):
         server._send_compilation_progress(*args, **kwargs)
@@ -1120,21 +1052,19 @@ def test_cache_hits_ride_every_compilation_progress_payload(tmp_path):
 def test_tier3_pending_counts_the_outstanding_bulk_submissions(tmp_path):
     files = [_write(tmp_path, f"q{i}.ivy") for i in range(6)]
     manager = _HeldManager()
-    notes = _Notifications()
+    notes = AwaitedNotifications()
     pipeline = _pipeline(manager, notes)
 
     def pending() -> int:
         return pipeline.get_pipeline_state()["tier3Pending"]
 
     assert pending() == 0
-    submitter = _Submitter(pipeline, files)
-    _until(lambda: pending() == 4, "tier3Pending never reached the window")
+    submitter = BulkSubmitter(pipeline, files)
+    until(lambda: pending() == 4, "tier3Pending never reached the window")
     # The window is full: nothing more is submitted until a result arrives.
     assert len(manager.held) == 4
     for index, test_file in enumerate(files):
-        _until(
-            lambda i=index: len(manager.held) > i, f"{test_file} was never submitted"
-        )
+        until(lambda i=index: len(manager.held) > i, f"{test_file} was never submitted")
         manager.deliver(index, CompiledModuleIR(success=True, source_file=test_file))
     submitter.join()
     notes.wait_finals()
@@ -1160,19 +1090,19 @@ def _compiled(filepath: str, **fields: Any) -> CompiledModuleIR:
 def test_an_include_edited_while_the_bulk_run_compiles_counts_stale(tmp_path, ttl):
     _write(tmp_path, "lib.ivy", "#lang ivy1.7\ntype l\n")
     top = _write(tmp_path, "top.ivy", "#lang ivy1.7\ninclude lib\ntype t\n")
-    graph = _RecordingGraph()
-    notes = _Notifications()
+    graph = RecordingGraph()
+    notes = AwaitedNotifications()
     with _queue(max_concurrent=2, cache_ttl=ttl) as (mgr, h):
         h.plan(top, payload=_compiled(top))
         pipeline = _pipeline(mgr, notes, graph=graph)
-        with _bulk_records() as records:
+        with bulk_records() as records:
             _run_bulk(pipeline, [top])
-            _until(lambda: h.started_count() == 1, "the bulk compile never started")
+            until(lambda: h.started_count() == 1, "the bulk compile never started")
             _write(tmp_path, "lib.ivy", "#lang ivy1.7\ntype l\ntype m\n")
             h.channel_for(top).finish()
             notes.wait_finals()
 
-    (rec,) = _finished(records)
+    (rec,) = finished_records(records)
     assert (rec["data"]["succeeded"], rec["data"]["by_cause"]) == (0, {"stale": 1})
     assert graph.actions == {}
 
@@ -1183,14 +1113,14 @@ def test_a_tier_1_run_during_a_compile_keeps_its_compile_error(tmp_path):
     test_file = _write(tmp_path, "p.ivy")
     manager = _HeldManager()
     pipeline = _pipeline(manager)
-    with _bulk_records() as records:
+    with bulk_records() as records:
         _run_bulk(pipeline, [test_file])
         pipeline.run_tier1("type cid\n", test_file)
         manager.deliver(
             0, CompiledModuleIR.empty(test_file, errors=["boom"], cause="compile_error")
         )
 
-    (rec,) = _finished(records)
+    (rec,) = finished_records(records)
     assert rec["data"]["by_cause"] == {"compile_error": 1}
 
 
@@ -1200,14 +1130,14 @@ def test_a_start_that_re_analyses_the_first_window_loses_no_result(tmp_path, cle
     # bulk analysis runs Tier 1 on each again while the first window compiles.
     files = [_write(tmp_path, f"m{i}.ivy") for i in range(4)]
     manager = _HeldManager()
-    graph = _RecordingGraph()
+    graph = RecordingGraph()
     pipeline = _pipeline(manager, graph=graph)
     pipeline.mark_files_analyzed(set(files))
 
     def analysed() -> int:
         return pipeline.get_pipeline_state()["tier1FileCount"]
 
-    with _bulk_records() as records:
+    with bulk_records() as records:
         _run_bulk(pipeline, files)
         assert len(manager.held) == 4
         if clear == "reset_tracking":
@@ -1220,7 +1150,7 @@ def test_a_start_that_re_analyses_the_first_window_loses_no_result(tmp_path, cle
         for index, test_file in enumerate(files):
             manager.deliver(index, _compiled(test_file))
 
-    (rec,) = _finished(records)
+    (rec,) = finished_records(records)
     assert (rec["data"]["succeeded"], rec["data"]["by_cause"]) == (4, {})
     assert set(graph.actions) == {"/" + os.path.basename(f) for f in files}
 
@@ -1229,14 +1159,14 @@ def test_an_unchanged_analysis_during_its_compile_keeps_the_result(tmp_path):
     # An open whose unchanged check fails analyses the same text again.
     test_file = _write(tmp_path, "o.ivy")
     manager = _HeldManager()
-    graph = _RecordingGraph()
+    graph = RecordingGraph()
     pipeline = _pipeline(manager, graph=graph)
-    with _bulk_records() as records:
+    with bulk_records() as records:
         _run_bulk(pipeline, [test_file])
         pipeline.analyze("type cid\n", test_file, "change")
         manager.deliver(0, _compiled(test_file))
 
-    (rec,) = _finished(records)
+    (rec,) = finished_records(records)
     assert (rec["data"]["succeeded"], rec["data"]["by_cause"]) == (1, {})
     assert set(graph.actions) == {"/o.ivy"}
 
@@ -1244,11 +1174,11 @@ def test_an_unchanged_analysis_during_its_compile_keeps_the_result(tmp_path):
 def test_a_result_whose_closure_changed_counts_stale_and_in_the_mean(tmp_path, caplog):
     changed, later = _write(tmp_path, "c.ivy"), _write(tmp_path, "later.ivy")
     manager = _HeldManager()
-    graph = _RecordingGraph()
+    graph = RecordingGraph()
     pipeline = _pipeline(manager, graph=graph)
     with (
         caplog.at_level(logging.DEBUG, logger=ap.logger.name),
-        _bulk_records() as records,
+        bulk_records() as records,
     ):
         _run_bulk(pipeline, [changed])
         manager.deliver(
@@ -1257,7 +1187,7 @@ def test_a_result_whose_closure_changed_counts_stale_and_in_the_mean(tmp_path, c
         _run_bulk(pipeline, [later])
         manager.deliver(1, _compiled(later))
 
-    first, _ = _finished(records)
+    first, _ = finished_records(records)
     assert (first["data"]["succeeded"], first["data"]["by_cause"]) == (
         0,
         {"stale": 1},
@@ -1289,14 +1219,14 @@ def test_a_withdrawn_result_counts_stale_and_stays_out_of_the_mean(tmp_path, cha
         marked = dataclasses.replace(marked, closure_changed=True)
     manager = _HeldManager()
     pipeline = _pipeline(manager)
-    with _bulk_records() as records:
+    with bulk_records() as records:
         _run_bulk(pipeline, [ok, withdrawn])
         manager.deliver(0, _compiled(ok, compile_duration=1.0))
         manager.deliver(1, marked)
         _run_bulk(pipeline, [later])
         manager.deliver(2, _compiled(later))
 
-    first, _ = _finished(records)
+    first, _ = finished_records(records)
     assert (first["data"]["succeeded"], first["data"]["by_cause"]) == (
         1,
         {"stale": 1},
@@ -1309,16 +1239,16 @@ def test_a_withdrawn_result_counts_stale_and_stays_out_of_the_mean(tmp_path, cha
 def test_a_cache_hit_on_a_file_the_bulk_run_compiles_withdraws_its_result(tmp_path):
     new, old = "type new\n", "type old\n"
     test_file = _write(tmp_path, "h.ivy", new)
-    notes = _Notifications()
+    notes = AwaitedNotifications()
     hits: List[CompiledModuleIR] = []
     with _queue(max_concurrent=2) as (mgr, h):
         h.plan(test_file, finish_after=0.0)
         assert mgr.compile_sync(new, test_file).success is True
         _write(tmp_path, "h.ivy", old)
         pipeline = _pipeline(mgr, notes)
-        with _bulk_records() as records:
+        with bulk_records() as records:
             _run_bulk(pipeline, [test_file])
-            _until(lambda: h.started_count() == 2, "the bulk compile never started")
+            until(lambda: h.started_count() == 2, "the bulk compile never started")
             mgr.compile_async(new, test_file, hits.append)
             # Killed before the hit returns, so a regression fails here, not
             # on the wait for the final.
@@ -1327,5 +1257,5 @@ def test_a_cache_hit_on_a_file_the_bulk_run_compiles_withdraws_its_result(tmp_pa
 
     (hit,) = hits
     assert hit.success is True
-    (rec,) = _finished(records)
+    (rec,) = finished_records(records)
     assert (rec["data"]["succeeded"], rec["data"]["by_cause"]) == (0, {"stale": 1})

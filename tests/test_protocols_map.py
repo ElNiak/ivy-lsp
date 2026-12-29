@@ -2,7 +2,7 @@
 
 ``ivy_workspace(action="list")`` and ``ivy_status(mode="health")`` both carry
 ``protocols: {<dir name>: {"files": <int>, "status": <str>}}`` for every
-non-hidden directory under ``protocol-testing/``. ``files`` counts the results of
+protocol's directory under ``protocol-testing/``. ``files`` counts the results of
 ``find_ivy_files(root)`` that fall under that directory (in sidecar mode those
 come back absolute, so they are normalised against the root); ``status`` is a
 live ``IndexBuilder.check_status`` at call time. A source-less directory is
@@ -23,10 +23,13 @@ from unittest.mock import MagicMock
 import pytest
 from _protocol_tree import build_protocol_tree
 
+from ivy_lsp.core.workspace.context import WorkspaceContext
+from ivy_lsp.core.workspace.detection import WorkspaceConfig
 from ivy_lsp.infra.utils.ivy_output import find_ivy_files
+from ivy_lsp.lsp.index_builder import IndexBuilder
 from ivy_lsp.mcp.context import ToolContext
 from ivy_lsp.mcp.server import create_mcp_app
-from ivy_lsp.mcp.tools.formatters.visualization import _format_ivy_health_check
+from ivy_lsp.mcp.tools.formatters import format_tool_body
 from tests.helpers.mcp_helpers import extract_text
 
 pytestmark = pytest.mark.unit
@@ -64,7 +67,7 @@ class _WorkspaceToolContext:
     root: str
     active_workspace: Any = None
     workspace_groups: dict = field(default_factory=dict)
-    include_resolver: Any = field(default_factory=MagicMock)
+    include_resolver: Any = field(default_factory=lambda: MagicMock(places_of_links={}))
 
     def build_context_metadata(self) -> dict:
         return {}
@@ -121,6 +124,24 @@ class TestWorkspaceList:
         assert "protocols" in result
         assert result["protocols"]["patterns"] == {"files": 0, "status": "empty"}
         assert result["protocols"]["http"] == {"files": 0, "status": "empty"}
+
+    async def test_a_directory_every_search_skips_is_not_a_protocol(self, tree):
+        """``ivy_index`` builds it no index either, and no reader looks for one."""
+        build = tree / "protocol-testing" / "build"
+        build.mkdir()
+        (build / "made.ivy").write_text("#lang ivy1.7\ntype t\n")
+        ctx = _WorkspaceToolContext(root=str(tree))
+        ctx.find_ivy_files = _relative_finder
+
+        listed = (await _workspace_list_tool(ctx)(action="list"))["protocols"]
+        config = WorkspaceConfig(workspace_root=str(tree))
+        built = IndexBuilder(str(tree), config, fast=True, force=True).build_all()
+        loaded = WorkspaceContext.load(str(tree)).protocol_indexes
+
+        assert sorted(listed) == ["bgp", "http", "patterns", "quic"]
+        assert sorted(s["protocol"] for s in built) == ["bgp", "quic"]
+        assert sorted(loaded) == ["bgp", "quic"]
+        assert not (build / ".ivy-index").exists()
 
     async def test_hidden_directories_and_stray_files_are_not_protocols(self, tree):
         ctx = _WorkspaceToolContext(root=str(tree))
@@ -197,8 +218,10 @@ class TestProtocolsSummaryFailures:
 
 
 def test_rendered_health_text_names_each_protocol_and_its_status():
-    text = _format_ivy_health_check(
+    text = format_tool_body(
+        "ivy_status",
         {
+            "mode": "health",
             "server": {"workspace": "/w"},
             "model_status": {"state": "ready"},
             "protocols": {
@@ -206,7 +229,7 @@ def test_rendered_health_text_names_each_protocol_and_its_status():
                 "patterns": {"files": 0, "status": "empty"},
                 "quic": {"files": 7, "status": "stale_major"},
             },
-        }
+        },
     )
 
     assert "Protocols" in text

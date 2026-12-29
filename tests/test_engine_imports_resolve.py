@@ -34,13 +34,11 @@ _PACKAGE = "ivy_lsp"
 _PACKAGE_DIR = Path(ivy_lsp.__file__).resolve().parent
 _ROOT = _PACKAGE_DIR.parent
 
-# The path literals known not to resolve. ``SUBSYSTEM_MAP`` still names the
-# ``tools`` package, which was deleted; no logger name matches it any more.
+# The path literals known not to resolve: none today.
 # The assertion is an equality: it fails on a new stale path, and it fails when
 # a listed one is repaired while still listed here, so an exemption cannot
-# outlive its defect. Whoever repairs the table empties this set in the same
-# commit.
-KNOWN_UNRESOLVED_PATHS: set[str] = {"ivy_lsp.tools"}
+# outlive its defect.
+KNOWN_UNRESOLVED_PATHS: set[str] = set()
 
 _PATH_LITERAL = re.compile(r"ivy_lsp(\.[A-Za-z_][A-Za-z0-9_]*)+")
 # A dotted name passed to one of these is a logger name, not a module path.
@@ -216,8 +214,9 @@ def _spawn_walk(tree: ast.Module) -> tuple[list[tuple[int, str]], list[int]]:
     """Find the functions a module hands to a child process, from its syntax.
 
     Three shapes are read: ``Process(target=f)``,
-    ``ProcessPoolExecutor(initializer=f)``, and ``pool.submit(f, ...)`` or
-    ``pool.map(f, ...)`` on a name bound to such a pool.
+    ``ProcessPoolExecutor(initializer=f)``, and ``pool.submit(f, ...)``,
+    ``pool.map(f, ...)`` or ``submit_to_pool(pool, f, ...)`` on a name bound to
+    such a pool.
 
     Args:
         tree: The module's syntax tree.
@@ -257,17 +256,19 @@ def _spawn_walk(tree: ast.Module) -> tuple[list[tuple[int, str]], list[int]]:
     unseen += [call.lineno for key, call in pool_calls.items() if key not in bound_as]
     fed: set[str] = set()
     for node in ast.walk(tree):
-        if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr in ("submit", "map")
-            and node.args
-            and ast.unparse(node.func.value) in pools
-        ):
+        if not isinstance(node, ast.Call):
+            continue
+        if isinstance(node.func, ast.Attribute) and node.func.attr in ("submit", "map"):
+            given = [node.func.value, *node.args]
+        elif _last_name(node.func) == "submit_to_pool":
+            given = node.args
+        else:
+            continue
+        if len(given) > 1 and ast.unparse(given[0]) in pools:
             before = len(handed)
-            _file_handed(node.args[0], node.lineno, handed, unseen)
+            _file_handed(given[1], node.lineno, handed, unseen)
             if len(handed) > before:
-                fed.add(ast.unparse(node.func.value))
+                fed.add(ast.unparse(given[0]))
     unseen += [line for pool, line in pools.items() if pool not in fed]
     return handed, sorted(unseen)
 

@@ -24,56 +24,6 @@ from ivy_lsp.core.workspace.detection import WorkspaceConfig
 from ivy_lsp.lsp.index_builder import IndexBuilder
 
 # ---------------------------------------------------------------------------
-# Fixture: force Tier 3 (regex) when ivy module unavailable
-# ---------------------------------------------------------------------------
-
-
-def _check_ivy_lexer_available():
-    """Check if the PLY lexer actually works (requires ivy module at runtime)."""
-    try:
-        from ivy_lsp.core.parsing.token_stream import tokenize_ivy
-
-        tokenize_ivy("type t\n", "<test>")
-        return True
-    except (ImportError, ModuleNotFoundError, Exception):
-        return False
-
-
-_IVY_LEXER_AVAILABLE = _check_ivy_lexer_available()
-
-
-@pytest.fixture(autouse=True)
-def _force_regex_tier_if_no_lexer(monkeypatch):
-    """When the ivy module is unavailable, force Tier 3 (regex) extraction.
-
-    Without this, Tier 2 (PLY lexer) reports success but returns empty
-    results, causing the builder to produce indexes with no symbols.
-    """
-    if _IVY_LEXER_AVAILABLE:
-        yield
-        return
-
-    from ivy_lsp.core.parsing import tiered_extractor as _te_mod
-
-    original_init = _te_mod.TieredExtractor.__init__
-
-    def patched_init(self, *args, **kwargs):
-        original_init(self, *args, **kwargs)
-        self._parser_available = False
-        self._lexer_available = False
-
-    _te_mod.TieredExtractor.__init__ = patched_init
-
-    import ivy_lsp.core.analysis.light_mode_extractor as _lme_mod
-
-    original_lexer_flag = _lme_mod._LEXER_AVAILABLE
-    _lme_mod._LEXER_AVAILABLE = False
-    yield
-    _te_mod.TieredExtractor.__init__ = original_init
-    _lme_mod._LEXER_AVAILABLE = original_lexer_flag
-
-
-# ---------------------------------------------------------------------------
 # Sample .ivy content
 # ---------------------------------------------------------------------------
 

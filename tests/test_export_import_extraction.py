@@ -3,7 +3,7 @@
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-import pytest
+import ivy  # noqa: F401
 
 from ivy_lsp.core.analysis.light_mode_extractor import extract_exports_imports_light
 from ivy_lsp.core.analysis.requirement_extractor import extract_exports_imports_full
@@ -493,21 +493,18 @@ class TestFullModeRowsFromTheRealParser:
         return extract_exports_imports_full(parsed.ast, str(main), _MAIN_INSTANTIATING)
 
     def test_an_included_files_export_is_not_in_the_row(self, tmp_path):
-        pytest.importorskip("ivy")
         info = self._row(tmp_path)
 
         assert info.exports == ["bar"]
         assert info.export_lines == {"bar": 6}
 
     def test_an_instance_expansion_stays_at_the_instance_line(self, tmp_path):
-        pytest.importorskip("ivy")
         info = self._row(tmp_path)
 
         assert info.imports == ["c.show"]
         assert info.import_lines == {"c.show": 4}
 
     def test_the_row_is_the_same_under_a_symlinked_root(self, tmp_path):
-        pytest.importorskip("ivy")
         real = tmp_path / "real"
         real.mkdir()
         link = tmp_path / "link"

@@ -42,12 +42,12 @@ class _StubContext:
 
 
 def test_a_result_without_a_success_key_is_not_a_failure():
-    """Verbatim from the wire: ``ivy_index(protocol="patterns", status=True)``.
+    """Verbatim from the wire: ``ivy_index(protocol="patterns", action="status")``.
 
-    It returns ``{protocol, status, changed_files, total_files}`` and nothing
-    else, and it succeeded. ``safe_tool``'s success branch is reached only when
-    the handler returned normally, so a dict with no ``success`` key is a
-    completed call, not a silent failure.
+    It returns ``{protocol, status, changed_files, total_files}`` and no
+    ``success`` key, and it succeeded. ``safe_tool``'s success branch is reached
+    only when the handler returned normally, so a dict with no ``success`` key is
+    a completed call, not a silent failure.
     """
     out = oc.default_outcome(
         "ivy_index",
@@ -97,7 +97,7 @@ def test_model_unavailable_types_itself_from_the_build_state(state, status, reas
     """Each branch carries its own verdict, derived from the state key.
 
     ``default_outcome`` sees only a falsy ``success`` and called every one of
-    these ERROR/internal_error -- ``fix_environment`` for a model whose own
+    these ERROR/internal_error -- an environment fault for a model whose own
     advice is "Try again shortly". Only this function knows which.
 
     The ``ready`` row is the fallback: the state says ready but ``get_model()``
@@ -115,11 +115,11 @@ def test_model_unavailable_types_itself_from_the_build_state(state, status, reas
 def test_a_building_model_says_wait_not_repair():
     """The measured mislabel: ivy_coverage(mode="stats") mid-build.
 
-    The payload's own advice is "Try again shortly"; ERROR routes the reader to
-    fix_environment instead.
+    The payload's own advice is "Try again shortly"; ERROR would send the reader
+    to repair the environment instead.
     """
     payload = model_unavailable_response(_StubContext("building"), tool="ivy_coverage")
-    assert oc.next_action(payload["outcome"]["status"]) == "retry_with_budget"
+    assert payload["outcome"]["status"] == oc.INCOMPLETE
 
 
 def test_a_failed_build_carries_its_retry_advice_as_the_detail():

@@ -13,26 +13,22 @@ module is the budget/regression suite for that proxy:
    tools still over after dedenting alone were cut by engine-landing 04);
 3. every ``@safe_tool``-decorated handler is still also spelled
    ``@mcp.tool(...)`` (the plugin's parity check parses the source for
-   exactly this shape);
-4. ``tools/__init__.py`` carries no silent broad ``except`` handler (ticket
-   16 ruling 1, since this task touches that file).
+   exactly this shape).
 
 ``DESCRIPTION_BUDGET``/``CLIENT_DESCRIPTION_LIMIT`` are imported lazily,
 inside the tests that need them, rather than at module scope: they do not
 exist until this ticket's implementation lands, and importing them at module
 scope would fail collection for the whole file, hiding the independent
-pass/fail signal of checks 1, 3, and 4.
+pass/fail signal of checks 1 and 3.
 """
 
 from __future__ import annotations
 
 import ast
 import inspect
-import os
 from pathlib import Path
 
 import pytest
-from _silent_handlers import find_silent_broad_handlers
 
 from ivy_lsp.mcp.context import ToolContext
 from ivy_lsp.mcp.server import create_mcp_app
@@ -175,17 +171,3 @@ class TestDecoratorSpelling:
                     "mcp.tool" in d for d in decorator_srcs
                 ), f"{path.name}:{node.name} has @safe_tool but no @mcp.tool()"
         assert found == len(_EXPECTED_TOOL_NAMES)
-
-
-# ---------------------------------------------------------------------------
-# 4. Ticket 16 ruling 1: tools/__init__.py carries no silent broad except.
-# ---------------------------------------------------------------------------
-
-
-class TestNoSilentBroadHandlers:
-    def test_tools_init_has_no_silent_broad_handlers(self):
-        """``tools/__init__.py`` is touched by this ticket, so it must be clean."""
-        path = os.path.join(
-            os.path.dirname(__file__), "..", "ivy_lsp", "mcp", "tools", "__init__.py"
-        )
-        assert find_silent_broad_handlers(path) == []

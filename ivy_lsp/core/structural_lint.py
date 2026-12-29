@@ -6,15 +6,16 @@ convert via ``d.to_lsp()`` (LSP) or ``d.to_mcp_dict()`` (MCP).
 
 from __future__ import annotations
 
+import functools
 import re
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Collection, Dict, Iterable, List, Optional, Tuple
 
 from lsprotocol import types as lsp
 
 from ivy_lsp.core.diagnostics.rich_diagnostic import IvyDiagnostic
 from ivy_lsp.core.patterns import INCLUDE_RE
 from ivy_lsp.infra.utils.position_utils import offset_to_position
-from ivy_lsp.infra.utils.source_masking import mask_non_code
+from ivy_lsp.infra.utils.source_masking import blank_quoted_symbols, mask_non_code
 
 # A name as written: one word, or words joined by dots (`a.r`), never with a
 # leading or trailing dot. Ivy's parser accepts a declaration's own name written
@@ -75,14 +76,19 @@ def check_structural_issues(
     """
     diags: List[IvyDiagnostic] = []
     lines = source.split("\n")
-    # Comments and `<<< ... >>>` native blocks blanked, offsets preserved. Every
-    # token scan below reads this rather than `source`: the embedded C++ in a
+    # Comments and `<<< ... >>>` native blocks blanked, offsets preserved. The
+    # token scans below read this rather than `source`: the embedded C++ in a
     # native block carries its own braces, `//` comments and string literals,
     # and reading those as Ivy is what made the brace counters below report
-    # failures that were not there. `lines` stays available for the checks that
-    # genuinely want the raw text (the `#lang` header, comment detection).
+    # failures that were not there. Only the `#lang` header's check and the test
+    # that an `after init` block holds nothing read the raw text.
+    # `masked` keeps quoted symbols; the three brace counts and the two searches
+    # for an `after init` header read `brace_text`, the same text with those
+    # blanked too, so a brace or a header inside one is not counted.
     masked = mask_non_code(source)
     masked_lines = masked.split("\n")
+    brace_text = blank_quoted_symbols(masked)
+    brace_lines = brace_text.split("\n")
 
     # 1. Missing #lang header
     # Line-only by design: the diagnostic flags the *absence* of a token at
@@ -106,7 +112,7 @@ def check_structural_issues(
     # IvyDiagnostic.data so the corresponding code-action quickfix can
     # locate the offending token without re-scanning the source.
     depth = 0
-    for i, code_text in enumerate(masked_lines):
+    for i, code_text in enumerate(brace_lines):
         for col, ch in enumerate(code_text):
             if ch == "{":
                 depth += 1
@@ -169,13 +175,13 @@ def check_structural_issues(
     assigned: set[str] = set()
     in_init = False
     init_depth = 0
-    for masked_line in masked_lines:
+    for masked_line, brace_line in zip(masked_lines, brace_lines):
         stripped_line = masked_line.strip()
-        if "after init" in stripped_line:
+        if "after init" in brace_line:
             in_init = True
             init_depth = 0
         if in_init:
-            for ch in stripped_line:
+            for ch in brace_line:
                 if ch == "{":
                     init_depth += 1
                 elif ch == "}":
@@ -222,9 +228,12 @@ def check_structural_issues(
     # declaration — there is no action name to capture, and this needs the block
     # body. Canonical MONITOR_BLOCK_RE captures keyword and name and requires a
     # name between them, so it cannot match `after init` at all.
+    # The block is found in the text without comments, native code and quoted
+    # symbols, but its body is read raw: one that holds only a comment is not
+    # empty.
     _INIT_BLOCK_RE = re.compile(r"after\s+init\s*\{([^}]*)\}", re.MULTILINE | re.DOTALL)
-    for m in _INIT_BLOCK_RE.finditer(source):
-        body = m.group(1).strip()
+    for m in _INIT_BLOCK_RE.finditer(brace_text):
+        body = source[m.start(1) : m.end(1)].strip()
         if not body:
             start = offset_to_position(m.start(), source)
             # Span "after init {" on the starting line. The block can span
@@ -254,9 +263,10 @@ def check_structural_issues(
     # Every canonical declaration constant allows indentation, so importing one
     # would silently convert this into a 111-finding check. A repeat in a nested
     # scope is left to Ivy's parser, which rejects a redeclaration within one
-    # scope as "redefining"; its error shows with the debounced diagnostics. A
-    # name written with dots is compared whole, so `relation a.r` and
-    # `relation a.s` are two names, and neither repeats a `type a`.
+    # scope as "redefining". The server's own parse leaves that error out, so
+    # only an Ivy run after a save or a verify shows it. A name written with dots
+    # is compared whole, so `relation a.r` and `relation a.s` are two names, and
+    # neither repeats a `type a`.
     _TOP_DECL_RE = re.compile(
         rf"^(relation|function|type|individual)\s+({_NAME})", re.MULTILINE
     )
@@ -297,9 +307,9 @@ def check_structural_issues(
         depth = 1
         pos = action_start
         while pos < len(masked) and depth > 0:
-            if masked[pos] == "{":
+            if brace_text[pos] == "{":
                 depth += 1
-            elif masked[pos] == "}":
+            elif brace_text[pos] == "}":
                 depth -= 1
             pos += 1
         action_body = masked[action_start : pos - 1] if pos > action_start else ""
@@ -352,27 +362,39 @@ def _levenshtein(s1: str, s2: str) -> int:
     return prev_row[-1]
 
 
-def _find_near_miss(name: str, basename_map: Dict[str, List[str]]) -> Optional[str]:
-    """Find a close match for an unresolved include name."""
-    name_segments = set(name.split("_"))
-    for candidate in basename_map:
-        if candidate == name:
-            continue
-        if set(candidate.split("_")) == name_segments:
-            return candidate
-    for candidate in basename_map:
-        if candidate == name:
-            continue
-        if _levenshtein(name, candidate) <= 2:
-            return candidate
-    return None
+def _closest_name(name: str, known: Iterable[str]) -> Optional[str]:
+    """Name the module an unresolved include most likely misspells.
+
+    A module of the same words in another order comes first. Module names can be
+    short (``ip``, ``tcp``), so another counts as close only when at most two
+    edits, and fewer than half as many as *name* has letters, turn one into the
+    other; anything else is another word.
+
+    Args:
+        name: The include name that does not resolve.
+        known: The names of the modules there are.
+
+    Returns:
+        The closest module, the first by name among equals; None when none is
+        close, or when *name* is a module itself, which is no misspelling.
+    """
+    names = set(known)
+    if name in names:
+        return None
+    words = set(name.split("_"))
+    reordered = [other for other in names if set(other.split("_")) == words]
+    if reordered:
+        return min(reordered)
+    edits, closest = min(((_levenshtein(name, n), n) for n in names), default=(0, None))
+    return closest if edits <= 2 and 2 * edits < len(name) else None
 
 
 def check_unresolved_includes_raw(
     source: str,
     filepath: str,
     resolve_callback: Callable[[str, str], Optional[str]],
-    basename_map: Optional[Dict[str, List[str]]] = None,
+    workspace_modules: Callable[[], Collection[str]] = frozenset,
+    library_modules: Callable[[], Iterable[str]] = frozenset,
 ) -> List[IvyDiagnostic]:
     """Check for unresolved include directives.
 
@@ -384,14 +406,20 @@ def check_unresolved_includes_raw(
             the include does not resolve; there is no directory guess behind
             it, and a caller with no resolver skips this check instead of
             passing a stand-in.
-        basename_map: Optional mapping of basename -> list of paths, used
+        workspace_modules: Gives the names of the workspace's modules, used
             only to suggest a near-miss correction once ``resolve_callback``
-            has answered ``None``; it never resolves an include itself.
+            has answered ``None``; it never resolves an include itself. Asked
+            once at most.
+        library_modules: Gives the names of Ivy's library modules. Asked only
+            for an unresolved include that the workspace's modules have no
+            suggestion for and do not hold, and only to suggest one.
 
     Returns:
-        List of ``IvyDiagnostic`` instances, one per unresolved include.
+        List of ``IvyDiagnostic`` instances, one per unresolved include. Each is
+        an error, with a suggestion or without: Ivy refuses the file.
     """
     diags: List[IvyDiagnostic] = []
+    workspace_modules = functools.cache(workspace_modules)
 
     for match in INCLUDE_RE.finditer(source):
         inc_name = match.group(1)
@@ -401,20 +429,25 @@ def check_unresolved_includes_raw(
             # Span the include name token (group 1 of INCLUDE_RE).
             name_start = offset_to_position(match.start(1), source)
             name_end = offset_to_position(match.end(1), source)
-            suggestion = (
-                _find_near_miss(inc_name, basename_map) if basename_map else None
-            )
+            files = workspace_modules()
+            suggestion = _closest_name(inc_name, files)
+            if suggestion is None and inc_name not in files:
+                suggestion = _closest_name(inc_name, library_modules())
             if suggestion:
                 diags.append(
                     IvyDiagnostic(
                         code="ivy.include.nearMiss",
-                        message=f"Cannot resolve include '{inc_name}'. Did you mean '{suggestion}'?",
+                        message=(
+                            f"Cannot resolve include '{inc_name}'. Did you mean "
+                            f"'{suggestion}'?"
+                        ),
                         line=name_start.line,
                         character=name_start.character,
                         end_line=name_start.line,
                         end_character=name_end.character,
-                        severity=lsp.DiagnosticSeverity.Warning,
+                        severity=lsp.DiagnosticSeverity.Error,
                         source="ivy-lint",
+                        data={"suggestion": suggestion},
                     )
                 )
             else:

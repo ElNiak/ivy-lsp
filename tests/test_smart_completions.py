@@ -18,7 +18,7 @@ def _build_completion_graph():
         kind="require",
         formula_text="conn_state(C) = open",
         line=12,
-        col=0,
+        start_col=0,
         file="/test/quic.ivy",
         monitor_action="send_pkt",
         mixin_kind="before",
@@ -96,7 +96,7 @@ class TestComputeSemanticCompletions:
     def test_after_block_suggests_written_vars(self):
         graph = _build_completion_graph()
         # Add a WRITES edge so the after-block path has data
-        graph.add_edge("write:pkt_num", EdgeType.WRITES, "/pkt_num")
+        graph.add_edge("/send_pkt", EdgeType.WRITES, "/pkt_num")
         result = compute_semantic_completions(graph, "/test/quic.ivy", 12, "after")
         names = [c["label"] for c in result]
         assert "pkt_num" in names

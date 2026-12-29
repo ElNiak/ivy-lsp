@@ -1,12 +1,14 @@
-"""How ``python -m ivy_lsp --mcp`` treats an exception group from the MCP server.
+"""How ``python -m ivy_lsp --mcp`` treats an exception from the MCP server.
 
 A group holding a cancel-scope error, a nested group whose message names the cancel
 scope included, starts the server again, up to three starts in all. The third such
 group, or a group of other errors at any start, ends the process with status 1 and
-one ``[MCP-FATAL]`` line.
+one ``[MCP-FATAL]`` line, and so does an error that is in no group. A Language
+Server's port held by one start is not held by the next.
 
 Each case runs the entry point in a child process whose ``start_mcp`` is replaced:
-it prints one line per call and raises the case's error for that call, or returns.
+it prints one line per call, with the port held then, holds a port of its own, and
+raises the case's error for that call, or returns.
 Every path the child writes is under the test's ``tmp_path``.
 """
 
@@ -30,6 +32,7 @@ import sys
 cfg = json.loads(sys.argv[1])
 
 import ivy_lsp.mcp.startup as startup
+from ivy_lsp.mcp.client import get_sidecar_port, set_sidecar_port
 
 CANCEL_SCOPE = "Attempted to exit cancel scope in a different task"
 calls = []
@@ -37,7 +40,8 @@ calls = []
 
 def start_mcp(**_kwargs):
     calls.append(1)
-    print(f"start_mcp call {len(calls)}", flush=True)
+    print(f"start_mcp call {len(calls)}, port held: {get_sidecar_port()}", flush=True)
+    set_sidecar_port(4000 + len(calls))
     kind = cfg["errors"][min(len(calls), len(cfg["errors"])) - 1]
     if kind == "cancel":
         raise BaseExceptionGroup("serve", [RuntimeError(CANCEL_SCOPE)])
@@ -46,6 +50,10 @@ def start_mcp(**_kwargs):
         raise BaseExceptionGroup("serve", [inner])
     if kind == "other":
         raise BaseExceptionGroup("serve", [ValueError("not a cancel scope")])
+    if kind == "plain":
+        raise ValueError("in no group")
+    if kind == "runtime":
+        raise RuntimeError("in no group")
 
 
 startup.start_mcp = start_mcp
@@ -65,7 +73,7 @@ def _run_mcp_mode(
     Args:
         tmp_path: Directory for every file the child reads or writes.
         errors: The error kind of each call, the last repeated: ``cancel``,
-            ``nested``, ``other``, or ``none`` to return.
+            ``nested``, ``other``, ``plain``, ``runtime``, or ``none`` to return.
 
     Returns:
         The completed process.
@@ -126,6 +134,16 @@ def test_the_third_cancel_scope_group_ends_the_process(tmp_path: Path):
     assert proc.stderr.count("[MCP-FATAL] Ivy MCP server crashed") == 1
 
 
+@pytest.mark.parametrize("kind", ["plain", "runtime"])
+def test_an_error_in_no_group_ends_the_process_at_once(tmp_path: Path, kind: str):
+    proc = _run_mcp_mode(tmp_path, [kind])
+
+    assert proc.returncode == 1, proc.stderr[-2000:]
+    assert _calls(proc) == 1
+    assert "[MCP-RESTART]" not in proc.stderr
+    assert proc.stderr.count("[MCP-FATAL] Ivy MCP server crashed: in no group") == 1
+
+
 def test_a_group_of_other_errors_ends_the_process_at_once(tmp_path: Path):
     proc = _run_mcp_mode(tmp_path, ["other"])
 
@@ -133,3 +151,12 @@ def test_a_group_of_other_errors_ends_the_process_at_once(tmp_path: Path):
     assert _calls(proc) == 1
     assert "[MCP-RESTART]" not in proc.stderr
     assert proc.stderr.count("[MCP-FATAL] Ivy MCP server crashed") == 1
+
+
+def test_a_restart_drops_the_held_port(tmp_path: Path):
+    proc = _run_mcp_mode(tmp_path, ["cancel", "cancel", "none"])
+
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    assert proc.stdout.splitlines() == [
+        f"start_mcp call {number}, port held: None" for number in (1, 2, 3)
+    ]

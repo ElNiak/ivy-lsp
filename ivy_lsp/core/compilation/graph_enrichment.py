@@ -8,13 +8,13 @@ file's content. The record itself stays in the compiler manager.
 
 from __future__ import annotations
 
-import logging
 from typing import Any
 
 from ivy_lsp.core.compilation.ir import CompiledModuleIR
+from ivy_lsp.infra.observability import get_logger
 from ivy_lsp.infra.utils.name_utils import get_last_component
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 def enrich_requirement_graph(

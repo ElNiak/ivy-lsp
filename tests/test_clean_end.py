@@ -1,4 +1,4 @@
-"""A Language Server that ends cleanly leaves by ``os._exit``, not the interpreter's exit.
+"""A Language Server ending cleanly leaves by ``os._exit``, not the interpreter's exit.
 
 When the client sends ``exit``, or closes stdin (how Claude Code ends almost
 every real server), pygls returns from ``start_io()``. Left to the interpreter,
@@ -8,7 +8,7 @@ directories, one last log line naming how the server ended, a bounded flush
 and close of every logging handler -- and ends with ``os._exit(0)``.
 
 The child-process tests run the real ``ivy_lsp.__main__.main()`` through the
-harness in ``test_signal_handler``. An ``atexit`` marker the child registers
+harness in ``tests/helpers/entry_point.py``. An ``atexit`` marker the child registers
 before ``main()`` tells which exit ran: it exists only after the interpreter's.
 The in-process tests never call the real ``kill_all_registered`` or
 ``kill_multiprocessing_children`` (they SIGKILL process groups other tests
@@ -26,22 +26,22 @@ import time
 
 import pytest
 
-from tests.test_signal_handler import _Exited, _OsProxy, _read, run_lsp_child
+from tests.helpers.entry_point import (
+    Exited,
+    OsProxy,
+    framed,
+    read_or_unreadable,
+    run_lsp_child,
+)
 
 pytestmark = pytest.mark.unit
 
 
-def _framed(message: dict) -> bytes:
-    """One LSP base-protocol frame holding *message*."""
-    body = json.dumps(message).encode()
-    return b"Content-Length: %d\r\n\r\n" % len(body) + body
-
-
-_EXIT_FRAME = _framed({"jsonrpc": "2.0", "method": "exit"})
+_EXIT_FRAME = framed({"jsonrpc": "2.0", "method": "exit"})
 
 
 def _last_line(files) -> str:
-    lines = _read(files["log"]).splitlines()
+    lines = read_or_unreadable(files["log"]).splitlines()
     return lines[-1] if lines else ""
 
 
@@ -63,7 +63,7 @@ def _assert_last_line_data(match: re.Match, how: str) -> None:
 
 def _assert_clean_end(returncode, files, pid, how: str) -> None:
     """The child exited 0 by ``os._exit`` after writing its last line."""
-    stderr = _read(files["stderr"])
+    stderr = read_or_unreadable(files["stderr"])
     assert returncode == 0, stderr
     assert not files["atexit_marker"].exists(), (
         "the interpreter's exit ran (atexit fired); stderr:\n" + stderr
@@ -71,7 +71,7 @@ def _assert_clean_end(returncode, files, pid, how: str) -> None:
     match = re.fullmatch(
         r".* ivy_lsp INFO: " + _last_line_pattern(how, str(pid)), _last_line(files)
     )
-    assert match, _read(files["log"])
+    assert match, read_or_unreadable(files["log"])
     _assert_last_line_data(match, how)
     assert "Log handlers left open" not in stderr
 
@@ -117,7 +117,7 @@ class TestCleanEndLeavesNoFiles:
             tmp_path, hold=hold, staging=True, session_slot=True
         )
 
-        assert returncode == 0, _read(files["stderr"])
+        assert returncode == 0, read_or_unreadable(files["stderr"])
         staging_dir = files["staging_record"].read_text()
         assert staging_dir.startswith(str(tmp_path / "child" / "tmp"))
         assert not os.path.exists(staging_dir)
@@ -131,7 +131,7 @@ class TestCleanEndLeavesNoFiles:
             tmp_path, hold="return", closing_marker=True
         )
 
-        assert returncode == 0, _read(files["stderr"])
+        assert returncode == 0, read_or_unreadable(files["stderr"])
         assert files["closing_marker"].exists()
 
 
@@ -158,19 +158,19 @@ class _RecordingHandler(logging.Handler):
 
 @pytest.fixture
 def stubbed_exit(monkeypatch):
-    """``os._exit`` raises ``_Exited``; the two process killers only record."""
+    """``os._exit`` raises ``Exited``; the two process killers only record."""
     import ivy_lsp.__main__ as entry
 
     calls: list = []
 
     def _exit(code):
-        raise _Exited(code)
+        raise Exited(code)
 
     monkeypatch.setattr(entry, "kill_all_registered", lambda: calls.append("kill"))
     monkeypatch.setattr(
         entry, "kill_multiprocessing_children", lambda: calls.append("children")
     )
-    monkeypatch.setattr(entry, "os", _OsProxy(_exit=_exit))
+    monkeypatch.setattr(entry, "os", OsProxy(_exit=_exit))
     return calls
 
 
@@ -221,7 +221,7 @@ class TestCleanEndInProcess:
         saved = list(root.handlers)
         root.addHandler(lsp_handler)
         try:
-            with pytest.raises(_Exited) as exited:
+            with pytest.raises(Exited) as exited:
                 entry.end_cleanly(
                     [lambda: calls.append("first"), lambda: calls.append("second")],
                     exit_notified=True,
@@ -253,7 +253,7 @@ class TestCleanEndInProcess:
             calls.append("action")
             raise ValueError("cleanup action failed")
 
-        with pytest.raises(_Exited) as exited:
+        with pytest.raises(Exited) as exited:
             entry.end_cleanly(
                 [_failing_action, lambda: calls.append("after")],
                 exit_notified=False,
@@ -357,7 +357,7 @@ class TestBoundedHandlerClose:
 
         with _HeldLock(stuck):
             started = time.monotonic()
-            with pytest.raises(_Exited) as exited:
+            with pytest.raises(Exited) as exited:
                 entry.end_cleanly(
                     [],
                     exit_notified=False,

@@ -12,13 +12,6 @@ added: what each test reads is what the handler attached.
 from __future__ import annotations
 
 import pytest
-from test_assumptions import IRREFLEXIVITY, TOTALITY, TRANSITIVITY
-from test_assumptions_through_the_manager import (
-    _assumptions,
-    _OneResultManager,
-    _RecordingManager,
-    _state_context,
-)
 
 from ivy_lsp.core.compilation.ir import (
     CompiledModuleIR,
@@ -27,6 +20,15 @@ from ivy_lsp.core.compilation.ir import (
     SymbolIR,
 )
 from ivy_lsp.mcp import outcome as oc
+from tests.helpers.assumptions_tool import (
+    IRREFLEXIVITY,
+    TOTALITY,
+    TRANSITIVITY,
+    OneResultManager,
+    RecordingManager,
+    assumptions,
+    state_and_context,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -67,9 +69,9 @@ def _bgp_ir(
 async def _call(tmp_path, ir: CompiledModuleIR, mode: str) -> dict:
     """Call the tool on ``a.ivy`` with a manager that delivers *ir*."""
     (tmp_path / "a.ivy").write_text("#lang ivy1.7\ntype t\n")
-    _, ctx = _state_context(tmp_path)
-    ctx.compiler_manager = _OneResultManager(ir)
-    return await _assumptions(ctx, relative_path="a.ivy", mode=mode)
+    _, ctx = state_and_context(tmp_path)
+    ctx.compiler_manager = OneResultManager(ir)
+    return await assumptions(ctx, relative_path="a.ivy", mode=mode)
 
 
 def _file_evidence(payload: dict, *, discharged: int, refuted: int) -> None:
@@ -160,10 +162,10 @@ async def test_a_compile_that_reported_errors_reads_fail_on_its_errors(tmp_path,
     errors = ["a.ivy(2): error: boom", "a.ivy(3): error: bang"]
     failed = CompiledModuleIR.empty("a.ivy", errors=errors, cause="compile_error")
     (tmp_path / "a.ivy").write_text("#lang ivy1.7\ntype t\n")
-    _, ctx = _state_context(tmp_path)
-    ctx.compiler_manager = _OneResultManager(failed)
+    _, ctx = state_and_context(tmp_path)
+    ctx.compiler_manager = OneResultManager(failed)
 
-    payload = await _assumptions(ctx, relative_path="a.ivy", mode=mode)
+    payload = await assumptions(ctx, relative_path="a.ivy", mode=mode)
 
     assert "outcome" in payload, payload
     out = payload["outcome"]
@@ -257,11 +259,11 @@ async def test_a_compile_with_no_known_cause_keeps_its_untyped_reply(tmp_path, f
 
 async def test_no_compile_manager_keeps_its_untyped_reply(tmp_path):
     (tmp_path / "a.ivy").write_text("#lang ivy1.7\ntype t\n")
-    _, ctx = _state_context(tmp_path)
+    _, ctx = state_and_context(tmp_path)
     ctx.compiler_manager = None
     ctx.sidecar_compile_manager = None
 
-    payload = await _assumptions(ctx, relative_path="a.ivy")
+    payload = await assumptions(ctx, relative_path="a.ivy")
 
     assert payload["success"] is False
     assert "outcome" not in payload, payload
@@ -273,10 +275,10 @@ async def test_an_unreadable_file_keeps_its_untyped_reply(tmp_path):
     top.write_text("#lang ivy1.7\ntype t\n")
     top.chmod(0)
     try:
-        _, ctx = _state_context(tmp_path)
-        ctx.compiler_manager = _RecordingManager()
+        _, ctx = state_and_context(tmp_path)
+        ctx.compiler_manager = RecordingManager()
 
-        payload = await _assumptions(ctx, relative_path="a.ivy")
+        payload = await assumptions(ctx, relative_path="a.ivy")
     finally:
         top.chmod(0o644)
 
@@ -285,14 +287,15 @@ async def test_an_unreadable_file_keeps_its_untyped_reply(tmp_path):
     assert payload["message"].startswith("Could not read ")
 
 
-async def test_a_missing_file_keeps_its_untyped_reply(tmp_path):
-    _, ctx = _state_context(tmp_path)
-    ctx.compiler_manager = _RecordingManager()
+async def test_a_missing_file_is_named_as_one(tmp_path):
+    _, ctx = state_and_context(tmp_path)
+    ctx.compiler_manager = RecordingManager()
 
-    payload = await _assumptions(ctx, relative_path="absent.ivy")
+    payload = await assumptions(ctx, relative_path="absent.ivy")
 
     assert payload["success"] is False
-    assert "outcome" not in payload, payload
+    assert payload["outcome"]["reason"] == "file_not_found"
+    assert payload["outcome"]["detail"] == "File not found: absent.ivy"
 
 
 # -- the description names what the tool reads -------------------------------
@@ -301,7 +304,7 @@ async def test_a_missing_file_keeps_its_untyped_reply(tmp_path):
 async def test_the_description_names_each_reading(tmp_path):
     from ivy_lsp.mcp.server import create_mcp_app
 
-    _, ctx = _state_context(tmp_path)
+    _, ctx = state_and_context(tmp_path)
     tools = {t.name: t for t in await create_mcp_app(ctx).list_tools()}
     text = tools["ivy_assumptions"].description
 

@@ -32,7 +32,7 @@ class TestSidecarDelegationBudget:
                 ),
                 patch("ivy_lsp.mcp.tools.call_sidecar_once", call),
             ):
-                await _try_sidecar_delegation(name, {}, budget)
+                await _try_sidecar_delegation(name, {}, budget, call_id="test-call-5")
             waited = call.await_args.args[3]
             assert (
                 waited == budget + cfg.delegation_margin > cfg.sidecar_handshake_timeout

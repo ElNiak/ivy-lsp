@@ -12,6 +12,8 @@ from __future__ import annotations
 import json
 import os
 
+# Without the Ivy parser every file is degraded, the valid one too.
+import ivy.ivy_parser  # noqa: F401
 import pytest
 
 from ivy_lsp.core.workspace.detection import WorkspaceConfig
@@ -58,9 +60,7 @@ class TestParseErrorInManifestEntry:
             parser_timeout=5.0,
         )
 
-        if result.tier_label == "ast":
-            pytest.skip("Tier 1 unavailable or accepted the sample")
-
+        assert result.tier_label != "ast", "Ivy's parser accepted the bad sample"
         assert result.manifest_entry.get(
             "parse_error"
         ), "degraded entry carries no reason"
@@ -75,9 +75,7 @@ class TestParseErrorInManifestEntry:
             parser_timeout=5.0,
         )
 
-        if result.tier_label != "ast":
-            pytest.skip("Tier 1 unavailable")
-
+        assert result.tier_label == "ast", "Ivy's parser did not read the good sample"
         assert "parse_error" not in result.manifest_entry
 
 
@@ -99,8 +97,7 @@ class TestParseErrorSurvivesTheCache:
     def test_reason_is_written_to_the_manifest_on_disk(self, workspace):
         ws_root, proto_dir = workspace
         first = self._build(ws_root, proto_dir, force=True)
-        if first.get("parse_tiers", {}).get("lexer", 0) == 0:
-            pytest.skip("Tier 1 unavailable or accepted the sample")
+        assert first["parse_tiers"].get("lexer"), "the bad sample was not degraded"
 
         manifest_path = os.path.join(proto_dir, ".ivy-index", "manifest.json")
         with open(manifest_path) as fh:
@@ -113,8 +110,7 @@ class TestParseErrorSurvivesTheCache:
         """The rebuild is all cache hits; the failure must not vanish."""
         ws_root, proto_dir = workspace
         first = self._build(ws_root, proto_dir, force=True)
-        if first.get("parse_tiers", {}).get("lexer", 0) == 0:
-            pytest.skip("Tier 1 unavailable or accepted the sample")
+        assert first["parse_tiers"].get("lexer"), "the bad sample was not degraded"
         assert first.get("tier1_failures"), "first build reported no failure"
 
         second = self._build(ws_root, proto_dir, force=False)

@@ -100,24 +100,27 @@ class TestLspLintResolvesThroughResolve:
     """The LSP lint answers an include through ``IncludeResolver.resolve`` only."""
 
     class _SpyResolver:
-        """Only ``resolve`` exists on this spy.
+        """``resolve`` is this spy's one resolution entry point.
 
         A call to any other resolution entry point raises AttributeError, so
         the lint cannot take a second chain.
         """
 
-        def __init__(self, answer, known_files=()):
+        def __init__(self, answer, known_modules=()):
             self._answer = answer
             self.calls = []
-            self._known_files = list(known_files)
-            self._partition_staging = {"some_partition": "/ws/staging/some_partition"}
+            self._known_modules = frozenset(known_modules)
+            self.partition_staging = {"some_partition": "/ws/staging/some_partition"}
 
         def resolve(self, name, from_file):
             self.calls.append((name, from_file))
             return self._answer
 
-        def find_all_ivy_files(self):
-            return list(self._known_files)
+        def workspace_modules(self):
+            return self._known_modules
+
+        def stdlib_modules(self):
+            return frozenset()
 
     def _lint(self, resolver):
         from ivy_lsp.lsp.diagnostics.compute import check_structural_issues
@@ -146,16 +149,14 @@ class TestLspLintResolvesThroughResolve:
         assert len(unresolved) == 1
 
     def test_a_same_basename_file_in_another_layer_never_resolves_an_include(self):
-        """The basename map only suggests near misses; ``resolve`` is the one chain.
+        """The module names only suggest near misses; ``resolve`` is the one chain.
 
-        A lint that tried the basename map before (or instead of) ``resolve``
+        A lint that tried the names before (or instead of) ``resolve``
         would find ``quic_types.ivy`` here and report nothing. ``resolve``
         answers ``None``, so exactly one unresolved include is reported, and
-        no near-miss fires: ``_find_near_miss`` skips the exact-name candidate.
+        no near-miss fires: a name that a file has is no misspelling.
         """
-        resolver = self._SpyResolver(
-            None, known_files=["/ws/protocol-testing/bgp/bgp_stack/quic_types.ivy"]
-        )
+        resolver = self._SpyResolver(None, known_modules=["quic_types"])
 
         _filepath, unresolved = self._lint(resolver)
 
@@ -164,12 +165,10 @@ class TestLspLintResolvesThroughResolve:
         assert unresolved[0].message == "Unresolved include: quic_types"
 
     def test_an_unresolved_include_with_a_close_basename_is_a_near_miss(self):
-        """The LSP lint hands the resolver's basename map to the near-miss hint."""
+        """The LSP lint hands the resolver's module names to the near-miss hint."""
         from ivy_lsp.lsp.diagnostics.compute import check_structural_issues
 
-        resolver = self._SpyResolver(
-            None, known_files=["/ws/protocol-testing/quic/quic_stack/quic_type.ivy"]
-        )
+        resolver = self._SpyResolver(None, known_modules=["quic_type"])
         indexer = MagicMock()
         indexer.resolver = resolver
         source = "#lang ivy1.7\n\ninclude quic_types\n"
@@ -199,7 +198,7 @@ class TestCollisionCountFiltering:
 
         ws = MagicMock()
         ws.active_group = "test-group"
-        ws.active_layers = list(resolver._active_layers)
+        ws.active_layers = list(resolver.active_layers)
         ws.set_by = "test"
         ctx.active_workspace = ws
 
@@ -208,12 +207,12 @@ class TestCollisionCountFiltering:
     def test_cross_protocol_collisions_excluded(self):
         """Collisions between files in different protocols should not be counted."""
         resolver = MagicMock()
-        resolver._file_to_layer = {
+        resolver.file_to_layer = {
             "/ws/protocol-testing/bgp/bgp_stack/types.ivy": "bgp",
             "/ws/protocol-testing/quic/quic_stack/types.ivy": "quic",
         }
-        resolver._active_layers = {"bgp"}
-        resolver._collision_map = {
+        resolver.active_layers = {"bgp"}
+        resolver.collision_map = {
             "types.ivy": [
                 "/ws/protocol-testing/bgp/bgp_stack/types.ivy",
                 "/ws/protocol-testing/quic/quic_stack/types.ivy",
@@ -226,12 +225,12 @@ class TestCollisionCountFiltering:
     def test_same_protocol_collisions_counted(self):
         """Collisions between files in the same protocol should be counted."""
         resolver = MagicMock()
-        resolver._file_to_layer = {
+        resolver.file_to_layer = {
             "/ws/protocol-testing/quic/quic_stack/types.ivy": "quic",
             "/ws/protocol-testing/quic/quic_utils/types.ivy": "quic",
         }
-        resolver._active_layers = {"quic"}
-        resolver._collision_map = {
+        resolver.active_layers = {"quic"}
+        resolver.collision_map = {
             "types.ivy": [
                 "/ws/protocol-testing/quic/quic_stack/types.ivy",
                 "/ws/protocol-testing/quic/quic_utils/types.ivy",

@@ -46,18 +46,6 @@ def test_unknown_status_rejected():
         oc.validate(oc.make("ivy_verify", "NOT_RUN", reason="timeout"))
 
 
-def test_next_action_is_distinct_per_status():
-    """Each status must map to exactly one distinct action, or it earns no seat."""
-    actions = {s: oc.next_action(s) for s in oc.STATUSES}
-    assert len(set(actions.values())) == len(oc.STATUSES)
-
-
-def test_incomplete_never_says_fix_the_model():
-    """The whole point: a timeout must not send anyone to edit the spec."""
-    assert oc.next_action(oc.INCOMPLETE) == "retry_with_budget"
-    assert oc.next_action(oc.FAIL) == "fix_model"
-
-
 def test_resolver_unavailable_is_an_incomplete_reason():
     """A lint with no IncludeResolver skipped its include check; it did not pass."""
     assert "resolver_unavailable" in oc.REASONS_BY_STATUS[oc.INCOMPLETE]
@@ -122,6 +110,8 @@ _NOT_CACHEABLE = frozenset(
         "no_coverage_baseline",
         "no_stored_index",
         "staging_failed",
+        "invalid_argument",
+        "ivy_crashed",
         "internal_error",
     }
 )
@@ -143,8 +133,21 @@ def test_a_pass_is_cacheable():
     assert oc.is_cacheable(outcome) is True
 
 
+@pytest.mark.parametrize("reason", ["invalid_argument", "ivy_crashed"])
+def test_a_refused_argument_and_an_ivy_crash_are_errors_that_left_nothing(reason):
+    """Neither says anything about the model, so neither is partial nor cacheable."""
+    for status in oc.STATUSES:
+        assert (reason in oc.REASONS_BY_STATUS[status]) is (status == oc.ERROR)
+    outcome = oc.make("ivy_verify", oc.ERROR, reason=reason, detail="why")
+    oc.validate(outcome)
+
+    assert outcome["partial"] is False
+    assert oc.is_partial(reason) is False
+    assert oc.is_cacheable(outcome) is False
+
+
 def test_no_stored_index_is_an_error_neither_partial_nor_cacheable():
-    """Nothing ran and was cut off, and a missing stored index is no fact of the bytes."""
+    """Nothing ran and was cut off; a missing stored index is no fact of the bytes."""
     assert "no_stored_index" in oc.REASONS_BY_STATUS[oc.ERROR]
     outcome = oc.make("ivy_readback", oc.ERROR, reason="no_stored_index")
     oc.validate(outcome)
@@ -165,7 +168,6 @@ def test_staging_failed_is_an_error_neither_partial_nor_cacheable():
     outcome = oc.make("ivy_compile", oc.ERROR, reason="staging_failed")
     oc.validate(outcome)
 
-    assert oc.next_action(oc.ERROR) == "fix_environment"
     assert outcome["partial"] is False
     assert oc.is_partial("staging_failed") is False
     assert oc.is_cacheable(outcome) is False

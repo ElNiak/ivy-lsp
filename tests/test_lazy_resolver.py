@@ -33,7 +33,7 @@ def test_include_resolver_lazy_from_server_ref():
     mock_indexer = MagicMock()
     mock_indexer.resolver = mock_resolver
     mock_server = MagicMock()
-    mock_server._indexer = mock_indexer
+    mock_server.indexer = mock_indexer
 
     ctx._lsp_server_ref = mock_server
     assert ctx.include_resolver is mock_resolver
@@ -46,7 +46,7 @@ def test_include_resolver_lazy_none_when_indexer_not_ready():
     ctx = ToolContext(root="/tmp", staging_dir=None)
 
     mock_server = MagicMock()
-    mock_server._indexer = None
+    mock_server.indexer = None
 
     ctx._lsp_server_ref = mock_server
     assert ctx.include_resolver is None
@@ -63,7 +63,7 @@ def test_include_resolver_direct_takes_precedence_over_lazy():
     mock_indexer = MagicMock()
     mock_indexer.resolver = lazy_resolver
     mock_server = MagicMock()
-    mock_server._indexer = mock_indexer
+    mock_server.indexer = mock_indexer
 
     ctx._lsp_server_ref = mock_server
     ctx.include_resolver = direct_resolver
@@ -78,7 +78,7 @@ def test_include_resolver_lazy_picks_up_late_indexer():
     ctx = ToolContext(root="/tmp", staging_dir=None)
 
     mock_server = MagicMock()
-    mock_server._indexer = None
+    mock_server.indexer = None
     ctx._lsp_server_ref = mock_server
 
     assert ctx.include_resolver is None
@@ -86,7 +86,7 @@ def test_include_resolver_lazy_picks_up_late_indexer():
     late_resolver = MagicMock(name="late")
     mock_indexer = MagicMock()
     mock_indexer.resolver = late_resolver
-    mock_server._indexer = mock_indexer
+    mock_server.indexer = mock_indexer
 
     assert ctx.include_resolver is late_resolver
 
@@ -96,9 +96,9 @@ def test_from_lsp_server_stores_server_ref():
     from ivy_lsp.mcp.context import ToolContext
 
     mock_server = MagicMock()
-    mock_server._indexer = None
-    mock_server._semantic_model = None
-    mock_server._initializing = False
+    mock_server.indexer = None
+    mock_server.semantic_model = None
+    mock_server.initializing = False
 
     ctx = ToolContext.from_lsp_server(mock_server)
     assert ctx._lsp_server_ref is mock_server
@@ -109,20 +109,20 @@ def test_from_lsp_server_lazy_resolver_with_late_indexer():
     from ivy_lsp.mcp.context import ToolContext
 
     mock_server = MagicMock()
-    mock_server._indexer = None
-    mock_server._semantic_model = None
-    mock_server._initializing = False
+    mock_server.indexer = None
+    mock_server.semantic_model = None
+    mock_server.initializing = False
 
     ctx = ToolContext.from_lsp_server(mock_server)
 
     assert ctx.include_resolver is None
 
     late_resolver = MagicMock(name="late_resolver")
-    late_resolver._staging_dir = "/tmp/staging"
-    late_resolver._exclude_paths = []
+    late_resolver.staging_dir = "/tmp/staging"
+    late_resolver.exclude_paths = ()
     mock_indexer = MagicMock()
     mock_indexer.resolver = late_resolver
-    mock_server._indexer = mock_indexer
+    mock_server.indexer = mock_indexer
 
     assert ctx.include_resolver is late_resolver
 
@@ -130,10 +130,10 @@ def test_from_lsp_server_lazy_resolver_with_late_indexer():
 def _make_uninit_server():
     """Create a mock LSP server with no indexer (simulates early sidecar start)."""
     mock_server = MagicMock()
-    mock_server._indexer = None
-    mock_server._semantic_model = None
-    mock_server._initializing = False
-    mock_server._workspace_context = None
+    mock_server.indexer = None
+    mock_server.semantic_model = None
+    mock_server.initializing = False
+    mock_server.workspace_context = None
     return mock_server
 
 
@@ -141,9 +141,9 @@ def _attach_late_indexer(mock_server, ws_root, resolver):
     """Simulate late indexer initialization on a mock server."""
     mock_indexer = MagicMock()
     mock_indexer.resolver = resolver
-    mock_indexer._workspace_root = ws_root
+    mock_indexer.workspace_root = ws_root
     mock_indexer.requirement_graph = None
-    mock_server._indexer = mock_indexer
+    mock_server.indexer = mock_indexer
 
 
 def test_from_lsp_server_resolve_callback_is_read_per_call(tmp_path):
@@ -164,7 +164,7 @@ def test_from_lsp_server_resolve_callback_is_read_per_call(tmp_path):
     resolver = IncludeResolver(str(tmp_path))
     mock_indexer = MagicMock()
     mock_indexer.resolver = resolver
-    mock_server._indexer = mock_indexer
+    mock_server.indexer = mock_indexer
 
     # After the indexer, on the SAME context: the resolver's own bound resolve.
     cb = ctx.make_resolve_callback()

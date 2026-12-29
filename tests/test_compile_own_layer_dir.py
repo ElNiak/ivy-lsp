@@ -40,100 +40,36 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
-from _silent_handlers import find_silent_broad_handlers
-from test_bulk_t3_summary import _FakeConn, _FakeProcess
-from test_compile_worker_scratch import _assert_compile_succeeded, _run_worker
-from test_cross_layer_deps import _build_chain, _make_layer_workspace
 
 import ivy_lsp
 from ivy_lsp.core import verification
 from ivy_lsp.core.compilation import compiler_manager as cm
-from ivy_lsp.core.compilation.compiler_manager import CompilerManager
 from ivy_lsp.core.compilation.ir import CompiledModuleIR
 from ivy_lsp.core.indexer.include_resolver import IncludeResolver
-from ivy_lsp.infra.utils.async_subprocess import SubprocessResult
+from ivy_lsp.core.ivy_run import IvyRunner, RunWorkspace
+from tests.helpers.fake_compile_process import FakeConn, FakeProcess
+from tests.helpers.layered_workspace import (
+    QUIC_TEST,
+    clash_workspace,
+    lonely_test,
+    make_layer_workspace,
+)
+from tests.helpers.real_compiles import (
+    assert_compile_succeeded,
+    manager_over,
+    only_record,
+    run_worker,
+    spied_records,
+)
+from tests.helpers.scripted_interpreter import ScriptedInterpreter
 
 pytestmark = pytest.mark.unit
-
-_PKG = os.path.join(os.path.dirname(__file__), "..", "ivy_lsp")
-_REAL_COMPILE_TIMEOUT_S = 60.0
-
-# Each layer's shared.ivy defines a different symbol, and each layer's test
-# defines the symbol the OTHER layer's copy defines: a test compiles only
-# against its own layer's copy.
-_APT_SHARED = "#lang ivy1.7\ntype byte\n"
-_QUIC_SHARED = "#lang ivy1.7\ntype quic_t\n"
-_APT_TEST = "#lang ivy1.7\ninclude shared\ntype quic_t\n"
-_QUIC_TEST = "#lang ivy1.7\ninclude shared\ntype byte\n"
-# A file in no layer: a sibling include, plus a stdlib include that nothing
-# stages into its directory (ruling 4's conditional). In a layered workspace
-# the flat root stages only the layers' files, so the old flat fallback fired
-# for a file in no layer only when a layered file shares its basename: this
-# one shares the quic test's.
-_LONELY_NAME = "quic_test.ivy"
-_LONELY_SHARED = "#lang ivy1.7\ntype lonely_t\n"
-_LONELY_TEST = "#lang ivy1.7\ninclude order\ninclude shared\ntype byte\n"
-
-
-def _lonely_test(ws):
-    """Return the path of the clash workspace's file in no layer."""
-    return ws / "protocol-testing" / "lonely" / _LONELY_NAME
-
-
-def _clash_workspace(tmp_path):
-    """Build two layers sharing ``shared.ivy`` with clashing definitions.
-
-    ``_build_chain`` builds the apt and quic layers with a real
-    ``IncludeResolver`` and layered staging; this then writes the clashing
-    contents (the staged symlinks point at these files) and adds
-    ``protocol-testing/lonely/``, under no layer's include paths.
-
-    Args:
-        tmp_path: The test's temporary directory.
-
-    Returns:
-        ``(ws, resolver)``; the caller calls ``resolver.cleanup_staging()``.
-        On any failure here the staging is removed before the error
-        propagates, since the caller never received the resolver.
-    """
-    ws, resolver = _build_chain(
-        tmp_path,
-        {
-            "apt": ([], ["shared.ivy", "apt_test.ivy"]),
-            "quic": ([], ["shared.ivy", "quic_test.ivy"]),
-        },
-    )
-    try:
-        proto = ws / "protocol-testing"
-        (proto / "apt" / "shared.ivy").write_text(_APT_SHARED)
-        (proto / "apt" / "apt_test.ivy").write_text(_APT_TEST)
-        (proto / "quic" / "shared.ivy").write_text(_QUIC_SHARED)
-        (proto / "quic" / "quic_test.ivy").write_text(_QUIC_TEST)
-        lonely = _lonely_test(ws)
-        lonely.parent.mkdir()
-        (lonely.parent / "shared.ivy").write_text(_LONELY_SHARED)
-        lonely.write_text(_LONELY_TEST)
-
-        # What these tests rely on: a layered workspace whose flat root stages
-        # the lonely file's basename (so the old fallback would fire for it)
-        # and hands out apt's shared.ivy (which defines byte).
-        flat = resolver._staging_dir
-        assert resolver._file_to_layer
-        assert os.path.realpath(lonely) not in resolver._file_to_layer
-        assert os.path.exists(os.path.join(flat, _LONELY_NAME))
-        assert os.path.realpath(os.path.join(flat, "shared.ivy")) == os.path.realpath(
-            proto / "apt" / "shared.ivy"
-        )
-    except BaseException:
-        resolver.cleanup_staging()
-        raise
-    return ws, resolver
 
 
 @pytest.fixture
 def clash(tmp_path):
     """Yield ``(ws, resolver)`` over the clash workspace, then unstage it."""
-    ws, resolver = _clash_workspace(tmp_path)
+    ws, resolver = clash_workspace(tmp_path)
     try:
         yield ws, resolver
     finally:
@@ -144,58 +80,31 @@ def clash(tmp_path):
 def case(request, tmp_path):
     """Yield one file per staging label, with the CWD it must compile in."""
     if request.param == "flat":
-        ws = _make_layer_workspace(tmp_path)
+        ws = make_layer_workspace(tmp_path)
         resolver = IncludeResolver(str(ws))  # unlayered
         resolver.create_staging_directory()
     else:
-        ws, resolver = _clash_workspace(tmp_path)
+        ws, resolver = clash_workspace(tmp_path)
     try:
         if request.param == "flat":
             path = ws / "protocol-testing" / "apt" / "apt_model.ivy"
-            label, cwd = "flat", resolver._staging_dir
+            label, cwd = "flat", resolver.staging_dir
         elif request.param == "layer":
             path = ws / "protocol-testing" / "quic" / "quic_test.ivy"
-            label, cwd = "layer:quic", resolver._partition_staging["quic"]
+            label, cwd = "layer:quic", resolver.partition_staging["quic"]
         else:
-            path = _lonely_test(ws)
+            path = lonely_test(ws)
             label, cwd = "source_dir", os.path.dirname(os.path.realpath(path))
         yield SimpleNamespace(resolver=resolver, path=str(path), label=label, cwd=cwd)
     finally:
         resolver.cleanup_staging()
 
 
-def _manager(resolver, timeout=_REAL_COMPILE_TIMEOUT_S):
-    """Return a ``CompilerManager`` over *resolver*'s flat root and layers."""
-    return CompilerManager(
-        staging_dir=resolver._staging_dir, resolver=resolver, timeout=timeout
-    )
-
-
-@contextmanager
-def _spied_records():
-    """Collect every ``log_phase`` call ``compiler_manager`` makes."""
-    records = []
-    real = cm.log_phase
-
-    def spy(logger, **kwargs):
-        records.append(kwargs)
-        return real(logger, **kwargs)
-
-    with patch.object(cm, "log_phase", side_effect=spy):
-        yield records
-
-
-def _only(records, message):
-    """Return the one record whose message is or starts with *message*."""
-    (rec,) = [r for r in records if r["message"].startswith(message)]
-    return rec
-
-
 def _compile_real(resolver, path):
     """Compile *path* in a real spawned child; return ``(ir, records)``."""
-    mgr = _manager(resolver)
+    mgr = manager_over(resolver)
     try:
-        with _spied_records() as records:
+        with spied_records() as records:
             ir = mgr.compile_sync(Path(path).read_text(), path)
     finally:
         mgr.shutdown()
@@ -205,18 +114,18 @@ def _compile_real(resolver, path):
 @contextmanager
 def _faked_spawn(case, *, payload=None, ready=True):
     """Yield ``(manager, records, spawn args)`` over *case*, the child faked."""
-    mgr = _manager(case.resolver, timeout=5.0)
+    mgr = manager_over(case.resolver, timeout=5.0)
     spawned = []
 
-    class _Process(_FakeProcess):
+    class _Process(FakeProcess):
         def __init__(self, *args, **kwargs):
             super().__init__()
             spawned.append(kwargs["args"])
 
     try:
-        with patch.object(cm, "multiprocessing") as mp, _spied_records() as records:
+        with patch.object(cm, "multiprocessing") as mp, spied_records() as records:
             ctx = mp.get_context.return_value
-            ctx.Pipe = lambda duplex=False: (_FakeConn(ready, payload), _FakeConn())
+            ctx.Pipe = lambda duplex=False: (FakeConn(ready, payload), FakeConn())
             ctx.Process = _Process
             yield mgr, records, spawned
     finally:
@@ -241,7 +150,7 @@ class TestTwoLayersSameBasename:
         scratch = tmp_path / "scratch"
         scratch.mkdir()
 
-        ir = _run_worker(_QUIC_TEST, str(path), resolver._staging_dir, str(scratch))
+        ir = run_worker(QUIC_TEST, str(path), resolver.staging_dir, str(scratch))
 
         assert ir.success is False
         assert "redefining byte (from shared.ivy" in "\n".join(ir.errors)
@@ -255,10 +164,10 @@ class TestTwoLayersSameBasename:
 
         ir, records = _compile_real(resolver, path)
 
-        _assert_compile_succeeded(ir)
+        assert_compile_succeeded(ir)
         assert not any("redefining" in e for e in ir.errors)
-        prepared = _only(records, "Compilation process prepared")["data"]
-        assert prepared["cwd"] == resolver._partition_staging[layer]
+        prepared = only_record(records, "Compilation process prepared")["data"]
+        assert prepared["cwd"] == resolver.partition_staging[layer]
         assert prepared["staging"] == f"layer:{layer}"
 
 
@@ -268,16 +177,16 @@ class TestTwoLayersSameBasename:
 def test_file_in_no_layer_compiles_in_its_own_directory(clash):
     """Ruling 4 and its conditional: own directory, stdlib with no symlink."""
     ws, resolver = clash
-    lonely = _lonely_test(ws).parent
+    lonely = lonely_test(ws).parent
     before = sorted(os.listdir(lonely))
     assert "order.ivy" not in before  # nothing staged the stdlib here
 
-    ir, records = _compile_real(resolver, str(_lonely_test(ws)))
+    ir, records = _compile_real(resolver, str(lonely_test(ws)))
 
     # Its include of `order` resolved through Ivy's own stdlib fallback, and
     # its `shared` was its sibling (the flat root's is apt's, defining byte).
-    _assert_compile_succeeded(ir)
-    prepared = _only(records, "Compilation process prepared")["data"]
+    assert_compile_succeeded(ir)
+    prepared = only_record(records, "Compilation process prepared")["data"]
     assert prepared["cwd"] == os.path.realpath(lonely)
     assert prepared["staging"] == "source_dir"
     assert sorted(os.listdir(lonely)) == before
@@ -290,7 +199,7 @@ def test_symlink_to_a_file_in_no_layer_compiles_in_the_real_directory(clash):
     directory has the sibling the test includes.
     """
     ws, resolver = clash
-    real = os.path.realpath(_lonely_test(ws))
+    real = os.path.realpath(lonely_test(ws))
     links = ws / "links"
     links.mkdir()
     link = links / "via_link.ivy"
@@ -298,13 +207,13 @@ def test_symlink_to_a_file_in_no_layer_compiles_in_the_real_directory(clash):
     assert os.path.dirname(real) != os.path.realpath(links)
 
     assert verification.staging_target_for(
-        str(link), resolver._staging_dir, resolver
+        str(link), resolver.staging_dir, resolver
     ) == (real, "source_dir")
 
     ir, records = _compile_real(resolver, str(link))
 
-    _assert_compile_succeeded(ir)
-    prepared = _only(records, "Compilation process prepared")["data"]
+    assert_compile_succeeded(ir)
+    prepared = only_record(records, "Compilation process prepared")["data"]
     assert prepared["cwd"] == os.path.dirname(real)
     assert prepared["staging"] == "source_dir"
 
@@ -314,7 +223,7 @@ def test_symlink_to_a_file_in_no_layer_compiles_in_the_real_directory(clash):
 
 def test_unlayered_workspace_compiles_in_the_flat_root(tmp_path):
     """apt_model includes files from two other directories: only flat has both."""
-    ws = _make_layer_workspace(tmp_path)
+    ws = make_layer_workspace(tmp_path)
     resolver = IncludeResolver(str(ws))
     flat = resolver.create_staging_directory()
     try:
@@ -324,8 +233,8 @@ def test_unlayered_workspace_compiles_in_the_flat_root(tmp_path):
     finally:
         resolver.cleanup_staging()
 
-    _assert_compile_succeeded(ir)
-    prepared = _only(records, "Compilation process prepared")["data"]
+    assert_compile_succeeded(ir)
+    prepared = only_record(records, "Compilation process prepared")["data"]
     assert prepared["cwd"] == flat
     assert prepared["staging"] == "flat"
 
@@ -338,7 +247,7 @@ def test_prepared_record_carries_cwd_and_staging(case):
     with _faked_spawn(case, payload=ok) as (mgr, records, _):
         _compile_faked(mgr, case.path)
 
-    prepared = _only(records, "Compilation process prepared")
+    prepared = only_record(records, "Compilation process prepared")
     assert prepared["data"] == {
         "filepath": case.path,
         "cwd": case.cwd,
@@ -351,7 +260,7 @@ def test_completed_record_on_success_names_the_staging(case):
     with _faked_spawn(case, payload=ok) as (mgr, records, _):
         _compile_faked(mgr, case.path)
 
-    rec = _only(records, "Compilation completed")
+    rec = only_record(records, "Compilation completed")
     assert rec["message"] == f"Compilation completed: staging={case.label}"
     assert rec["data"] == {
         "filepath": case.path,
@@ -368,7 +277,7 @@ def test_completed_record_on_compile_error_appends_the_staging(case):
     with _faked_spawn(case, payload=child) as (mgr, records, _):
         _compile_faked(mgr, case.path)
 
-    rec = _only(records, "Compilation completed")
+    rec = only_record(records, "Compilation completed")
     assert rec["message"] == (
         f"Compilation completed: cause=compile_error reason={reason} "
         f"staging={case.label}"
@@ -386,7 +295,7 @@ def test_timed_out_record_names_the_staging(case):
     with _faked_spawn(case, ready=False) as (mgr, records, _):
         _compile_faked(mgr, case.path)
 
-    rec = _only(records, "Compilation timed out")
+    rec = only_record(records, "Compilation timed out")
     assert rec["message"] == f"Compilation timed out: staging={case.label}"
     assert rec["data"] == {
         "filepath": case.path,
@@ -399,29 +308,22 @@ def test_timed_out_record_names_the_staging(case):
 
 
 async def test_the_three_compilers_share_one_folder(case):
-    staging_dir = case.resolver._staging_dir
+    staging_dir = case.resolver.staging_dir
     started: list[tuple[str, dict[str, str]]] = []
 
-    async def run(cmd, *, cwd, **_kwargs):
+    def read_the_folder(call):
         # Read while the run is in place: a compile folder is gone after it.
         entries = {
             e.name: os.path.realpath(e.path)
-            for e in os.scandir(cwd)
+            for e in os.scandir(call.cwd)
             if e.name not in ("build", "compile")
         }
-        started.append((cwd, entries))
-        return SubprocessResult(success=True, message="OK", output_lines=[])
+        started.append((call.cwd, entries))
 
-    with patch.object(verification, "run_ivy_subprocess", run):
-        await verification.run_ivy_check(
-            case.path, staging_dir=staging_dir, resolver=case.resolver
-        )
-        await verification.run_ivy_compile(
-            case.path,
-            target="test",
-            staging_dir=staging_dir,
-            resolver=case.resolver,
-        )
+    interpreter = ScriptedInterpreter(during_run=read_the_folder)
+    runner = IvyRunner(interpreter, lambda: RunWorkspace(case.resolver, staging_dir))
+    await runner.check(case.path)
+    await runner.compile(case.path, target="test")
     (check_cwd, _), (ivyc_cwd, ivyc_entries) = started
 
     ok = CompiledModuleIR(success=True, source_file=case.path)
@@ -454,9 +356,9 @@ def test_layer_lookup_keys_by_realpath(clash, tmp_path):
     assert os.path.abspath(via_alias) != os.path.realpath(via_alias)
 
     assert verification.staging_target_for(
-        via_alias, resolver._staging_dir, resolver
+        via_alias, resolver.staging_dir, resolver
     ) == (
-        os.path.join(resolver._partition_staging["quic"], "quic_test.ivy"),
+        os.path.join(resolver.partition_staging["quic"], "quic_test.ivy"),
         "layer:quic",
     )
 
@@ -489,8 +391,8 @@ def test_mapped_file_without_a_staged_copy_uses_its_own_directory(
     empty = tmp_path / "staging" / "layer_quic"
     empty.mkdir()
     resolver = SimpleNamespace(
-        _file_to_layer={str(src.resolve()): "quic"},
-        _partition_staging={"quic": str(empty)} if has_layer_dir else {},
+        file_to_layer={str(src.resolve()): "quic"},
+        partition_staging={"quic": str(empty)} if has_layer_dir else {},
     )
     real = os.path.realpath(src)
 
@@ -507,8 +409,8 @@ def test_layered_workspace_file_in_no_layer_skips_the_flat_root(tmp_path):
     flat = _flat_with(tmp_path, src)
     other = str(tmp_path / "workspace" / "apt" / "other.ivy")
     resolver = SimpleNamespace(
-        _file_to_layer={other: "apt"},
-        _partition_staging={"apt": str(tmp_path / "staging")},
+        file_to_layer={other: "apt"},
+        partition_staging={"apt": str(tmp_path / "staging")},
     )
     real = os.path.realpath(src)
 
@@ -521,7 +423,7 @@ def test_layered_workspace_file_in_no_layer_skips_the_flat_root(tmp_path):
 
 @pytest.mark.parametrize(
     "resolver",
-    [None, SimpleNamespace(_file_to_layer={}, _partition_staging={})],
+    [None, SimpleNamespace(file_to_layer={}, partition_staging={})],
     ids=["no-resolver", "unlayered-resolver"],
 )
 def test_unlayered_or_no_resolver_labels_flat_then_source_dir(tmp_path, resolver):
@@ -541,7 +443,7 @@ def test_unlayered_or_no_resolver_labels_flat_then_source_dir(tmp_path, resolver
 
 
 class _RecordingLock:
-    """A ``_staging_lock`` stand-in that records when it is held."""
+    """A ``staging_lock`` stand-in that records when it is held."""
 
     def __init__(self):
         self.held = False
@@ -596,7 +498,7 @@ def test_lookup_reads_the_maps_under_the_staging_lock(tmp_path):
     file_to_layer = _LockCheckedMap(lock, {str(src.resolve()): "quic"})
     partition = _LockCheckedMap(lock, {"quic": str(layer_dir)})
     resolver = SimpleNamespace(
-        _staging_lock=lock, _file_to_layer=file_to_layer, _partition_staging=partition
+        staging_lock=lock, file_to_layer=file_to_layer, partition_staging=partition
     )
 
     assert verification.staging_target_for(str(src), None, resolver) == (
@@ -614,8 +516,8 @@ def test_lookup_works_without_a_staging_lock(tmp_path):
     layer_dir.mkdir()
     (layer_dir / "model.ivy").symlink_to(src)
     resolver = SimpleNamespace(
-        _file_to_layer={str(src.resolve()): "quic"},
-        _partition_staging={"quic": str(layer_dir)},
+        file_to_layer={str(src.resolve()): "quic"},
+        partition_staging={"quic": str(layer_dir)},
     )
 
     assert verification.staging_target_for(str(src), None, resolver) == (
@@ -626,9 +528,10 @@ def test_lookup_works_without_a_staging_lock(tmp_path):
 
 # -- hazards -----------------------------------------------------------------
 
-# Spawned compile children import compiler_manager from the working tree;
-# both of these import the environment module, so only compile_async (the
-# parent side) may import them.
+# Spawned compile children import compiler_manager from the working tree, and
+# that import must not load the environment module, which imports the config (the
+# worker imports it itself, once it runs). The verification module imports
+# neither: it is kept out because only the parent does the staging lookup.
 _PARENT_ONLY_MODULES = ("ivy_lsp.core.environment", "ivy_lsp.core.verification")
 
 _IMPORT_PROBE = f"""
@@ -663,17 +566,3 @@ def test_importing_compiler_manager_loads_neither_parent_only_module():
     origin, loaded = proc.stdout.splitlines()[-2:]
     assert origin == ivy_lsp.__file__  # the child imported this working tree
     assert loaded == "[]"
-
-
-@pytest.mark.parametrize(
-    "relative",
-    [
-        "core/verification.py",
-        "core/compilation/compiler_manager.py",
-        "core/compilation/worker.py",
-        "lsp/server_setup.py",
-    ],
-)
-def test_no_silent_broad_handler(relative):
-    """Ticket 16 ruling 1, for every file this task touches."""
-    assert find_silent_broad_handlers(os.path.join(_PKG, relative)) == []

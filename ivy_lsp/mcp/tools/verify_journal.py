@@ -12,17 +12,19 @@ producer. Every word it writes is the one
 so the journal and the tool result cannot describe one run differently. An
 isolate is PASS only when at least one of its checks was evaluated. A run
 that reached no per-isolate verdict is journalled once, under the requested
-isolate or under :data:`ALL_ISOLATES` when none was requested.
+isolate or under :data:`ALL_ISOLATES` when none was requested. A cancelled call
+has no result to derive a word from: :func:`journal_cancelled_verify` writes the
+INCOMPLETE ``cancelled`` that the call itself answers.
 """
 
 from __future__ import annotations
 
-import logging
 import os
 from datetime import datetime, timezone
 from typing import Any
 from uuid import uuid4
 
+from ivy_lsp.infra.observability import get_logger
 from ivy_lsp.mcp.outcome import ERROR, FAIL, INCOMPLETE, PASS, VACUOUS
 from ivy_lsp.mcp.outcome import check_evaluated as _evaluated
 from ivy_lsp.mcp.outcome import compute_verify_outcome as _verify_outcome
@@ -35,7 +37,7 @@ from ivy_lsp.mcp.tools.workflow_state import (
     _state_dir,
 )
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 EVENT_TYPE = "verify_result"
 
@@ -65,16 +67,16 @@ def _has_no_isolate_verdicts(status: str | None, reason: str | None) -> bool:
     isolate instead.
 
     ERROR is no longer only defensive (Engine Landing 22, controller Ruling 9).
-    ``compute_verify_outcome`` derives exactly one ERROR, ``unknown_action``:
-    an action-scoped run whose output carries Ivy's own "X is not an exported
-    action of any isolate". So the journal writes that run's one word as the
-    tool reports it. ``model_unavailable`` is built by the tool and never
-    derived from a result. The ``unknown_action`` row is always written under
-    the requested isolate, never :data:`ALL_ISOLATES`, because
-    ``compute_verify_outcome`` refuses an action without an isolate. So no
-    ``*`` event ever carries ERROR. The PROJECT.md renderer's ``verify_result``
-    enum lists no ERROR, and ``render-project-md.py`` reads such a row as
-    NOT_RUN with a warning.
+    ``compute_verify_outcome`` derives three, and the journal writes that run's
+    one word as the tool reports it. ``unknown_action`` is an action-scoped run
+    whose output carries Ivy's own "X is not an exported action of any
+    isolate", and ``invalid_argument`` is a requested isolate that Ivy refused:
+    both are written under that isolate. ``ivy_crashed`` is a run that Ivy ended
+    on a Python exception: with no isolate requested, its row is written under
+    :data:`ALL_ISOLATES`. ``model_unavailable`` is built by the tool and never
+    derived from a result. The PROJECT.md renderer's ``verify_result``
+    enum lists no ERROR, and ``render-project-md.py`` passes over such a row,
+    so the last real verdict stays.
 
     Args:
         status: The outcome's status.
@@ -119,8 +121,8 @@ def verify_result_events(
     """Derive ``verify_result`` payloads from an ``ivy_verify`` result dict.
 
     Args:
-        result: The dict ``ivy_verify`` returns before formatting
-            (``ivy_lsp/core/verification.py::run_ivy_check`` shape).
+        result: The dict ``ivy_verify`` returns before formatting: what its
+            reply keeps of an ``ivy_lsp/core/ivy_run.py::IvyRunner.check`` run.
         requested_isolate: The run's ``isolate=`` argument, if any.
         action: Keyword-only. The run's bare ``action=`` name, or None for a
             whole-isolate run. Every event of an action-scoped run carries
@@ -231,7 +233,8 @@ def journal_verify_result(
     Args:
         ctx: The MCP ToolContext (``root``, ``active_workspace``,
             ``workspace_context``).
-        relative_path: The verified file, workspace-relative.
+        relative_path: The verified file, workspace-relative. The log line
+            that reports the appended events names it.
         requested_isolate: The run's ``isolate=`` argument, if any.
         result: The dict ``ivy_verify`` is about to return.
         protocol: The home to file the rows in -- the protocol of the
@@ -276,6 +279,82 @@ def journal_verify_result(
     return warnings
 
 
+def journal_cancelled_verify(ctx: Any, call: dict, result: dict) -> list[str]:
+    """Append the one ``verify_result`` event of a cancelled ``ivy_verify`` call.
+
+    INCOMPLETE ``cancelled`` under the requested isolate, or under
+    :data:`ALL_ISOLATES`, for a fan-out over the isolates too: the verdicts it had
+    reached are dropped with the rest of the run's output. The row goes where a
+    finished run's would, so a call that named no ``protocol`` writes none. A
+    fan-out over one isolate's actions writes none either: its rows are its
+    actions', and one under the isolate would speak for the isolate as a whole.
+
+    Args:
+        ctx: The MCP ToolContext.
+        call: The call's arguments, the tool's defaults filled in.
+        result: What the cancelled call answers. The written row's id and home
+            are put on it, as on a finished run's result.
+
+    Returns:
+        Warnings explaining why nothing was journalled; empty when the event was
+        written. Never raises.
+    """
+    warnings: list[str] = []
+    if call.get("fan_out") and call.get("isolate"):
+        return [f"{_NOT_JOURNALLED}the per-action fan-out was cancelled"]
+    action = call.get("action")
+    payload = _payload(
+        INCOMPLETE,
+        call.get("isolate") or ALL_ISOLATES,
+        "cancelled",
+        action.removeprefix("ext:") if isinstance(action, str) else None,
+        call.get("seed"),
+    )
+    try:
+        _append_events(
+            ctx,
+            str(call.get("relative_path")),
+            [payload],
+            result,
+            warnings,
+            call.get("protocol"),
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "%s%s: %s", _NOT_JOURNALLED, type(exc).__name__, exc, exc_info=True
+        )
+        warnings.append(f"{_NOT_JOURNALLED}{type(exc).__name__}: {exc}")
+    return warnings
+
+
+def drop_run_journal(result: dict) -> None:
+    """Remove, in place, what a verify result says about its own run's rows.
+
+    The ids of the ``verify_result`` rows the run wrote, the home it wrote
+    them in, and the warnings saying what it did not journal. A recovered
+    answer read by a call that does not own the run carries none of them:
+    those rows are its caller's, filed under its ``protocol``. The
+    ``warnings`` key goes only when this removed every warning it held; any
+    other warning, or an empty list, stays as it was.
+
+    Args:
+        result: A copy of the run's result.
+    """
+    result.pop("journal_event_ids", None)
+    result.pop("journal_protocol_dir", None)
+    warnings = result.get("warnings")
+    if not isinstance(warnings, list):
+        return
+    kept = [w for w in warnings if not str(w).startswith(_NOT_JOURNALLED)]
+    if len(kept) == len(warnings):
+        # Nothing of the run's journal: the key stays exactly as it was.
+        return
+    if kept:
+        result["warnings"] = kept
+    else:
+        result.pop("warnings")
+
+
 def _journal(
     ctx: Any,
     relative_path: str,
@@ -313,7 +392,18 @@ def _journal(
         if not _isolate_summary(result):
             warnings.append(f"{_NOT_JOURNALLED}isolate_summary is empty")
         return
+    _append_events(ctx, relative_path, events, result, warnings, protocol)
 
+
+def _append_events(
+    ctx: Any,
+    relative_path: str,
+    events: list[dict],
+    result: dict,
+    warnings: list[str],
+    protocol: str | None,
+) -> None:
+    """Append *events* to the workflow journal of the home *protocol* names."""
     # The destination is the caller's workflow, named by `protocol` -- never
     # the verified file's own protocol (journal map ticket 06, ruling 6). Until
     # 2026-09-22 this resolved from the path, so a minip workflow verifying a
@@ -372,5 +462,8 @@ def _journal(
     result.setdefault("journal_event_ids", []).extend(e["event_id"] for e in entries)
     result["journal_protocol_dir"] = protocol_dir
     logger.info(
-        "verify_result: %d event(s) appended for %s", len(entries), protocol_dir
+        "verify_result: %d event(s) appended for %s, verified file %s",
+        len(entries),
+        protocol_dir,
+        relative_path,
     )

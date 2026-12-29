@@ -1,10 +1,11 @@
 """The deep index, the bulk pass's steps and the builds each write a phase row.
 
 ivy-lsp-performance 14 (its ticket 04's R4, and the plan-time ruling P2): the deep index
-writes a phase row whose status is complete or interrupted, with files done and total, and
-its log line agrees; the bulk Tier 3 compile, the model build and the graph build are timed
-phases; a bulk pass's per-file Tier 2 row carries its handed parse's time and lock wait; the
-bulk pool's threads carry the pass's call id; the start-up rows name the workspace selection.
+writes a phase row whose status is complete or interrupted, with files done and total,
+and its log line agrees; the bulk Tier 3 compile, the model build and the graph build
+are timed phases; a bulk pass's per-file Tier 2 row carries its handed parse's time and
+lock wait; the bulk pool's threads carry the pass's call id; the start-up rows name the
+workspace selection.
 """
 
 from __future__ import annotations
@@ -20,7 +21,6 @@ from ivy_lsp.core.adapters.null_adapter import (
     NullAstEnrichmentAdapter,
     NullCompilerAdapter,
 )
-from ivy_lsp.core.analysis.test_scope import ExportImportInfo
 from ivy_lsp.core.compilation.ir import CompiledModuleIR
 from ivy_lsp.core.indexer.workspace_indexer import WorkspaceIndexer
 from ivy_lsp.core.parsing.parser_session import ParseResult, ParserSession
@@ -30,6 +30,7 @@ from ivy_lsp.core.semantic.model_builder import build_semantic_model
 from ivy_lsp.infra.config import reset_config
 from ivy_lsp.infra.observability import reset_session_logger, reset_session_pin
 from ivy_lsp.mcp.model_builder import build_mcp_model, build_requirement_graph
+from tests.helpers.deep_index import index_to_the_end
 from tests.helpers.mcp_helpers import get_mcp_app
 from tests.helpers.null_parser import NullParserAdapter
 from tests.helpers.session_rows import enable_session_rows, read_rows, rows_of
@@ -43,7 +44,7 @@ def _fresh_session_logger():
 
 
 def _indexer_over(tmp_path, names: list[str]) -> WorkspaceIndexer:
-    """An indexer whose test scopes are *names*, each a parsed test file."""
+    """An indexer over *names*, each a file with an export: a test scope."""
     files = []
     for name in names:
         path = tmp_path / name
@@ -54,27 +55,21 @@ def _indexer_over(tmp_path, names: list[str]) -> WorkspaceIndexer:
     resolver = MagicMock()
     resolver.find_all_ivy_files.return_value = files
     resolver.resolve.return_value = None
-    indexer = WorkspaceIndexer(str(tmp_path), parser, resolver)
-    for path in files:
-        indexer._file_export_imports[path] = ExportImportInfo(
-            file=path, exports=["foo"]
-        )
-    indexer._compute_test_scopes()
-    return indexer
+    return WorkspaceIndexer(str(tmp_path), parser, resolver)
 
 
 def test_a_deep_index_that_ends_writes_a_complete_phase_row(
-    monkeypatch, tmp_path, caplog
+    monkeypatch, tmp_path, caplog, parse_workers
 ):
     events = enable_session_rows(monkeypatch, tmp_path)
-    monkeypatch.setenv("IVY_LSP_PARSE_WORKERS", "1")
+    parse_workers(1)
     indexer = _indexer_over(tmp_path, ["a_test.ivy"])
 
     with (
         caplog.at_level(logging.INFO),
         patch("ivy_lsp.core.parsing.ast_to_symbols.ast_to_symbols", return_value=[]),
     ):
-        indexer._deep_index_from_tests()
+        index_to_the_end(indexer)
 
     rows = read_rows(events)
     (end,) = [r for r in rows_of(rows, "phase", "deep_index") if r["status"] != "start"]
@@ -84,17 +79,20 @@ def test_a_deep_index_that_ends_writes_a_complete_phase_row(
     assert any(
         "Deep index complete for 1 test files" in r.getMessage() for r in caplog.records
     )
+    # The graph is wired after the first scan, and again when the deep index ends.
     assert [r["status"] for r in rows_of(rows, "phase", "wire_requirement_graph")] == [
+        "start",
+        "ok",
         "start",
         "ok",
     ]
 
 
 def test_a_deep_index_stopped_part_way_writes_an_interrupted_row_and_says_so(
-    monkeypatch, tmp_path, caplog
+    monkeypatch, tmp_path, caplog, parse_workers
 ):
     events = enable_session_rows(monkeypatch, tmp_path)
-    monkeypatch.setenv("IVY_LSP_PARSE_WORKERS", "1")
+    parse_workers(1)
     indexer = _indexer_over(tmp_path, ["a_test.ivy", "b_test.ivy"])
 
     def stop_after_the_first(*args, **kwargs):
@@ -108,7 +106,7 @@ def test_a_deep_index_stopped_part_way_writes_an_interrupted_row_and_says_so(
             side_effect=stop_after_the_first,
         ),
     ):
-        indexer._deep_index_from_tests()
+        index_to_the_end(indexer)
 
     (end,) = [
         r
@@ -225,7 +223,7 @@ class _HeldManager:
     def get_cached(self, filepath):
         return None
 
-    def cached_count(self, filepaths):
+    def cached_count(self, filepaths, cancelled=None):
         return 0
 
     def get_stats(self):
@@ -286,7 +284,7 @@ def test_the_mcp_model_and_graph_builds_are_timed_phases(monkeypatch, tmp_path):
     resolver = MagicMock()
     resolver.find_all_ivy_files.return_value = []
 
-    build_mcp_model(None, str(tmp_path), [], frozenset(), resolver, lambda root: [])
+    build_mcp_model(None, str(tmp_path), frozenset(), resolver, lambda root: [])
     build_requirement_graph(str(tmp_path), [], resolver, [], frozenset())
 
     rows = read_rows(events)

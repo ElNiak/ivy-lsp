@@ -1,5 +1,7 @@
 """Tests for RFC annotation parsing and manifest loading."""
 
+import builtins
+import logging
 import os
 import re
 import tempfile
@@ -10,17 +12,23 @@ from ivy_lsp.core.analysis.lexer_requirement_extractor import extract_requiremen
 from ivy_lsp.core.analysis.requirement_graph import RequirementGraph
 from ivy_lsp.core.semantic.nodes import RfcAnnotation, RfcRequirement
 from ivy_lsp.core.semantic.rfc_annotations import (
-    CoverageStats,
     compute_coverage,
     exact_manifest_id,
     find_manifests,
     load_manifest_with_metadata,
+    load_manifests,
     load_requirement_manifest,
     normalize_tag_to_manifest_ids,
     parse_file_rfc_annotations,
     parse_rfc_tags,
 )
-from ivy_lsp.mcp.tools._helpers import infer_protocol_from_path
+from ivy_lsp.mcp.tools._helpers import (
+    infer_protocol_from_path,
+    resolve_effective_protocol,
+)
+from tests.helpers.access_denied import deny_listing
+from tests.helpers.diagnostics_tool import standalone_context
+from tests.helpers.unreadable_yaml import UNREADABLE_VALUES, kind_said
 
 
 class TestParseRfcTags:
@@ -309,7 +317,10 @@ class TestRfcShapedTagAnywhereOnLine:
 
     def test_code_line_inline_comment_tag_then_trailing_note(self):
         """bgp_fsm.ivy:234 -- inline comment, tag then a '-- note'."""
-        line = "        require true; # [rfc4271:8.2.2:holdtimer] -- state check via bgp_time.ivy:61"
+        line = (
+            "        require true; # [rfc4271:8.2.2:holdtimer] "
+            "-- state check via bgp_time.ivy:61"
+        )
         assert parse_rfc_tags(line) == ["rfc4271:8.2.2:holdtimer"]
 
     def test_code_line_inline_comment_tag_then_word(self):
@@ -403,10 +414,13 @@ class TestRfcShapedTagAnywhereOnLine:
         bracket -- not just once for the whole line.
         """
         lines = [
-            "#   - require as_values.end > 0   # [rfc4271:5.1.2] non-empty AS_SEQUENCE segment",
-            "#   - require transitive          # [rfc4271:5] well-known MUST be transitive",
+            "#   - require as_values.end > 0   # [rfc4271:5.1.2] "
+            "non-empty AS_SEQUENCE segment",
+            "#   - require transitive          # [rfc4271:5] "
+            "well-known MUST be transitive",
             "#   - require ~optional           # [rfc4271:5] well-known = not optional",
-            "#   - require ~partial            # [rfc4271:5] MUST NOT be partial for well-known",
+            "#   - require ~partial            # [rfc4271:5] "
+            "MUST NOT be partial for well-known",
         ]
         for line in lines:
             assert parse_rfc_tags(line) == [], line
@@ -574,13 +588,48 @@ class TestInferProtocolFromPath:
         assert infer_protocol_from_path(".hidden/something") is None
 
 
+@pytest.mark.parametrize(
+    ("name", "protocol"),
+    [
+        ("protocol-testing/mqtt/mqtt_tests/t.ivy", "mqtt"),
+        ("mqtt/mqtt_tests/t.ivy", "mqtt"),
+        ("./mqtt/mqtt_tests/t.ivy", "mqtt"),
+        ("specs/coap_src/coap_tests/t.ivy", "coap"),
+        ("coap/coap_tests/t.ivy", "coap"),
+        ("mqtt", "mqtt"),
+        ("./mqtt/", "mqtt"),
+        ("protocol-testing/mqtt", "mqtt"),
+        ("coap", "coap"),
+        ("mqtt/of_coap.ivy", "mqtt"),
+        ("protocol-testing/loose.ivy", None),
+        ("protocol-testing", None),
+        ("loose.ivy", None),
+        ("tools/t.ivy", None),
+    ],
+)
+def test_a_test_gives_its_protocol_however_it_is_named(tmp_path, name, protocol):
+    """The protocol is the folder that holds the file, by a link's name for a link."""
+    protocols = tmp_path / "protocol-testing"
+    for folder in (
+        protocols / "mqtt" / "mqtt_tests",
+        tmp_path / "specs" / "coap_src" / "coap_tests",
+        tmp_path / "tools",
+    ):
+        folder.mkdir(parents=True)
+        (folder / "t.ivy").write_text("#lang ivy1.7\n")
+    (protocols / "loose.ivy").write_text("#lang ivy1.7\n")
+    (protocols / "coap").symlink_to(tmp_path / "specs" / "coap_src")
+    (protocols / "mqtt" / "of_coap.ivy").symlink_to(
+        tmp_path / "specs" / "coap_src" / "coap_tests" / "t.ivy"
+    )
+    _state, ctx = standalone_context(tmp_path)
+
+    assert resolve_effective_protocol(ctx, None, name) == protocol
+    assert resolve_effective_protocol(ctx, "bgp", name) == "bgp"
+
+
 class TestLoadRequirementManifest:
     def test_load_valid_manifest(self):
-        try:
-            import yaml
-        except ImportError:
-            return  # skip if PyYAML not installed
-
         content = """\
 rfc: "RFC9000"
 requirements:
@@ -612,8 +661,6 @@ requirements:
 
     def test_a_sentence_with_no_keyword_loads_as_level_none(self):
         """``NONE`` is a sixth level: the sentence carries no BCP 14 keyword."""
-        pytest.importorskip("yaml")
-
         content = """\
 rfc: "RFC4271"
 requirements:
@@ -642,7 +689,6 @@ requirements:
 
         The loader stores a level as its canonical BCP 14 keyword.
         """
-        pytest.importorskip("yaml")
         path = tmp_path / "x_requirements.yaml"
         path.write_text(
             'rfc: "RFC9000"\n'
@@ -661,6 +707,161 @@ requirements:
         reqs = load_requirement_manifest("/nonexistent/path.yaml")
         assert reqs == {}
 
+    @UNREADABLE_VALUES
+    def test_a_manifest_yaml_cannot_build_loads_as_none(self, tmp_path, caplog, value):
+        path = tmp_path / "x_requirements.yaml"
+        path.write_bytes(b"rfc: RFC9000\nrequirements: " + value)
+        assert load_requirement_manifest(str(path)) == {}
+        assert f"Failed to load manifest {path}" in caplog.text
+        loaded = load_manifest_with_metadata(str(path))
+        assert loaded.requirements == {}
+        [warning] = loaded.warnings
+        assert warning.startswith(f"Failed to load: {kind_said(value)}")
+
+
+_LISTS_ONE = (
+    "rfc: X\nrequirements:\n  x:1:\n    text: t\n    section: '1'\n    level: MUST\n"
+)
+_ROOT = "Manifest root is not a mapping"
+_REQUIREMENTS = "'requirements' field is not a mapping"
+
+
+@pytest.fixture
+def opened(monkeypatch) -> list[str]:
+    """Every manifest that is opened from here on, in order."""
+    met: list[str] = []
+    real = builtins.open
+
+    def noted(file, *args, **kwargs):
+        if str(file).endswith("_requirements.yaml"):
+            met.append(str(file))
+        return real(file, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", noted)
+    return met
+
+
+class TestAManifestIsReadOnce:
+    """What a load says of a manifest is said of the text its requirements are from."""
+
+    @pytest.fixture
+    def path(self, tmp_path):
+        return tmp_path / "x_requirements.yaml"
+
+    def test_the_requirements_and_the_rest_come_from_one_read(self, path, opened):
+        path.write_text(_LISTS_ONE + "metadata:\n  source: s\n")
+
+        loaded = load_manifest_with_metadata(str(path))
+
+        assert opened == [str(path)]
+        assert list(loaded.requirements) == ["x:1"]
+        assert loaded.metadata is not None and loaded.metadata.source == "s"
+        assert (loaded.warnings, loaded.cause, loaded.unread) == ([], None, False)
+
+    def test_a_failure_keeps_its_cause(self, path):
+        loaded = load_manifest_with_metadata(str(path))
+
+        assert loaded.unread
+        assert isinstance(loaded.cause, FileNotFoundError)
+        assert loaded.warnings == [f"Failed to load: {loaded.cause}"]
+
+    @pytest.mark.parametrize(
+        ("text", "said"),
+        [
+            ("", _ROOT),
+            ("- a\n- b\n", _ROOT),
+            ("rfc: X\nrequirements: [a, b]\n", _REQUIREMENTS),
+            ("rfc: X\nrequirements: soon\n", _REQUIREMENTS),
+        ],
+        ids=["empty", "list", "requirements a list", "requirements a text"],
+    )
+    def test_one_of_another_shape_is_not_read(self, path, text, said):
+        path.write_text(text)
+
+        loaded = load_manifest_with_metadata(str(path))
+
+        assert loaded.unread
+        assert str(loaded.cause) == said
+        assert loaded.warnings == [said]
+        assert loaded.requirements == {}
+
+    @pytest.mark.parametrize("held", ["", "requirements:\n", "requirements: {}\n"])
+    def test_one_that_lists_none_is_read(self, path, held):
+        path.write_text("rfc: X\n" + held)
+
+        loaded = load_manifest_with_metadata(str(path))
+
+        assert (loaded.unread, loaded.cause, loaded.requirements) == (False, None, {})
+
+    def test_an_entry_that_is_no_mapping_is_left_out_alone(self, path):
+        path.write_text(_LISTS_ONE + "  x:2: only a text\n  3:\n")
+
+        loaded = load_manifest_with_metadata(str(path))
+
+        assert not loaded.unread
+        assert list(loaded.requirements) == ["x:1"]
+        assert loaded.left_out == ["x:2", "3"]
+
+    def test_the_log_names_what_a_load_met(self, path, caplog):
+        path.write_text("requirements: [")
+        with caplog.at_level(logging.WARNING):
+            assert load_requirement_manifest(str(path)) == {}
+        assert f"Failed to load manifest {path}" in caplog.text
+
+        caplog.clear()
+        path.write_text(_LISTS_ONE.replace("rfc: X\n", ""))
+        with caplog.at_level(logging.WARNING):
+            assert list(load_requirement_manifest(str(path))) == ["x:1"]
+        assert f"Manifest {path}: Missing or empty 'rfc' field" in caplog.text
+
+
+class TestLoadManifests:
+    @pytest.fixture
+    def folder(self, tmp_path):
+        """Protocol p with a broken manifest and one that lists a requirement."""
+        folder = tmp_path / "protocol-testing/p"
+        folder.mkdir(parents=True)
+        (folder / "a_requirements.yaml").write_text("requirements: [")
+        (folder / "b_requirements.yaml").write_text(_LISTS_ONE)
+        other = tmp_path / "protocol-testing/q"
+        other.mkdir()
+        (other / "c_requirements.yaml").write_text(_LISTS_ONE.replace("x:1", "y:1"))
+        return folder
+
+    def test_each_manifest_comes_with_what_its_load_met(self, tmp_path, folder, opened):
+        found = load_manifests(str(tmp_path), "p", exclude_paths=())
+
+        assert [
+            (os.path.basename(m.path), m.unread, list(m.requirements)) for m in found
+        ] == [
+            ("a_requirements.yaml", True, []),
+            ("b_requirements.yaml", False, ["x:1"]),
+        ]
+        assert opened == [m.path for m in found]
+
+    def test_with_no_protocol_it_loads_every_protocols(self, tmp_path, folder):
+        found = load_manifests(str(tmp_path), exclude_paths=())
+
+        assert [rid for m in found for rid in m.requirements] == ["x:1", "y:1"]
+
+    def test_an_excluded_folder_is_left_out(self, tmp_path, folder):
+        found = load_manifests(
+            str(tmp_path), exclude_paths=("protocol-testing/p",), unread=[]
+        )
+
+        assert [rid for m in found for rid in m.requirements] == ["y:1"]
+
+    def test_a_folder_that_cannot_be_listed_is_given_back(
+        self, tmp_path, folder, monkeypatch
+    ):
+        deny_listing(monkeypatch, folder)
+        unread: list[OSError] = []
+
+        found = load_manifests(str(tmp_path), exclude_paths=(), unread=unread)
+
+        assert [os.path.basename(m.path) for m in found] == ["c_requirements.yaml"]
+        assert [exc.filename for exc in unread] == [str(folder)]
+
 
 class TestFindManifests:
     def test_finds_manifests_in_protocol_testing(self):
@@ -670,13 +871,13 @@ class TestFindManifests:
             manifest = os.path.join(pt, "quic_requirements.yaml")
             with open(manifest, "w") as f:
                 f.write("rfc: test\n")
-            results = find_manifests(tmpdir)
+            results = find_manifests(tmpdir, exclude_paths=())
             assert len(results) == 1
             assert results[0] == manifest
 
     def test_no_protocol_testing_dir(self):
         with tempfile.TemporaryDirectory() as tmpdir:
-            assert find_manifests(tmpdir) == []
+            assert find_manifests(tmpdir, exclude_paths=()) == []
 
     def test_finds_manifests_in_protocol_dir_directly(self):
         """IndexBuilder passes protocol_dir (e.g. protocol-testing/quic).
@@ -688,7 +889,7 @@ class TestFindManifests:
             manifest = os.path.join(tmpdir, "rfc9000_requirements.yaml")
             with open(manifest, "w") as f:
                 f.write("rfc: RFC9000\nrequirements: {}\n")
-            results = find_manifests(tmpdir)
+            results = find_manifests(tmpdir, exclude_paths=())
             assert len(results) == 1
             assert results[0] == manifest
 
@@ -870,14 +1071,14 @@ def _naive_is_annotation(line: str) -> bool:
 # mechanism: the next genuine parser-only exclusion belongs here, with a
 # comment saying why it is not a real annotation.
 #
-# bgp_stack/bgp_fsm.ivy:115, 116 and 121 (1-indexed) are tag-leading lines in
-# the comment block at :113-126, which a blank line closes before any code: a
-# section header, so the tags annotate nothing (ticket 24). The naive scan reads one line at a time
-# and cannot see the blank line that decides it.
+# bgp_stack/bgp_fsm.ivy:217, 218 and 231 (1-indexed) are tag-leading lines in
+# the comment block at :215-233, which a blank line closes before any code: a
+# section header, so the tags annotate nothing (ticket 24). The naive scan reads one
+# line at a time and cannot see the blank line that decides it.
 _KNOWN_EXCLUDED_LINES: set[tuple[str, int]] = {
-    ("bgp_stack/bgp_fsm.ivy", 114),
-    ("bgp_stack/bgp_fsm.ivy", 115),
-    ("bgp_stack/bgp_fsm.ivy", 120),
+    ("bgp_stack/bgp_fsm.ivy", 216),
+    ("bgp_stack/bgp_fsm.ivy", 217),
+    ("bgp_stack/bgp_fsm.ivy", 230),
 }
 
 
@@ -896,7 +1097,6 @@ class TestRfcAnnotationParserParity:
 
     def test_parser_sees_every_naive_rfc_tag_line(self, bgp_protocol_dir):
         missed: list[str] = []
-        excluded_but_still_missing: list[str] = []
         seen_excluded: set[tuple[str, int]] = set()
 
         for dirpath, _dirs, filenames in os.walk(bgp_protocol_dir):

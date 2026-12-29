@@ -9,20 +9,10 @@ Delete an entry in the commit that deletes or starts using its code.
 from __future__ import annotations
 
 WHITELISTED: dict[str, tuple[tuple[str, str, str], ...]] = {
-    "Removal ruled: the landing that deletes the code deletes the entry": (
-        ("ivy_lsp/core/analysis/test_scope.py", "method", "get_compilation_result"),
-        ("ivy_lsp/core/analysis/test_scope.py", "method", "set_compilation_result"),
-        ("ivy_lsp/infra/utils/async_subprocess.py", "function", "get_active_pids"),
-    ),
-    "Built and not yet wired in: the landing that calls it deletes the entry": (
-        ("ivy_lsp/infra/config.py", "variable", "cancel_grace"),
-        ("ivy_lsp/infra/config.py", "variable", "iut_cancel_grace"),
-        ("ivy_lsp/infra/config.py", "variable", "progress_retention"),
-        ("ivy_lsp/mcp/client.py", "function", "connect_to_sidecar"),
-    ),
     "A parameter a Python protocol requires": (
         ("ivy_lsp/core/parsing/parser_session.py", "variable", "exc_tb"),
         ("ivy_lsp/core/parsing/parser_session.py", "variable", "exc_val"),
+        ("ivy_lsp/mcp/context.py", "variable", "objtype"),
         ("ivy_lsp/mcp/context.py", "variable", "objtype"),
         ("ivy_lsp/mcp/context.py", "variable", "objtype"),
     ),
@@ -30,9 +20,20 @@ WHITELISTED: dict[str, tuple[tuple[str, str, str], ...]] = {
         ("ivy_lsp/core/compilation/worker.py", "attribute", "with_args"),
         ("ivy_lsp/core/indexer/file_cache.py", "attribute", "row_factory"),
         ("ivy_lsp/core/public_action_probe.py", "attribute", "test_bottom"),
+        ("ivy_lsp/core/rfc/fetcher.py", "variable", "http_error_301"),
+        ("ivy_lsp/core/rfc/fetcher.py", "variable", "http_error_303"),
+        ("ivy_lsp/core/rfc/fetcher.py", "variable", "http_error_307"),
+        ("ivy_lsp/core/rfc/fetcher.py", "variable", "http_error_308"),
         ("ivy_lsp/lsp/server.py", "attribute", "_thread_pool"),
         ("ivy_lsp/mcp/sidecar.py", "attribute", "should_exit"),
+        ("tests/helpers/http_host.py", "attribute", "should_exit"),
+        ("tests/test_progress_recovery.py", "attribute", "should_exit"),
         ("tests/test_session_slot.py", "attribute", "should_exit"),
+    ),
+    "A format stamp read back by its key from the pickled state (`__setstate__` reads "
+    '`state.get("_format")`)': (
+        ("ivy_lsp/core/analysis/requirement_graph.py", "attribute", "_format"),
+        ("ivy_lsp/core/semantic/model.py", "attribute", "_format"),
     ),
     "Reported dead, not yet ruled on": (
         ("ivy_lsp/core/analysis/impl_block_parser.py", "variable", "end_offset"),
@@ -45,9 +46,6 @@ WHITELISTED: dict[str, tuple[tuple[str, str, str], ...]] = {
         ("ivy_lsp/core/parsing/parser_session.py", "attribute", "_ip"),
         ("ivy_lsp/core/parsing/parser_session.py", "attribute", "_iu"),
         ("ivy_lsp/core/rfc/types.py", "variable", "source_section"),
-        ("ivy_lsp/core/semantic/edges.py", "variable", "EXPORTS"),
-        ("ivy_lsp/core/semantic/edges.py", "variable", "HAS_TYPE"),
-        ("ivy_lsp/core/semantic/edges.py", "variable", "IMPORTS"),
         ("ivy_lsp/core/semantic/nodes.py", "variable", "draft_name"),
         ("ivy_lsp/core/semantic/nodes.py", "variable", "draft_version"),
         ("ivy_lsp/core/semantic/nodes.py", "variable", "is_draft"),
@@ -58,7 +56,8 @@ WHITELISTED: dict[str, tuple[tuple[str, str, str], ...]] = {
         ("ivy_lsp/infra/observability/session.py", "attribute", "_drop_count"),
         ("ivy_lsp/infra/observability/session.py", "attribute", "_drop_count"),
     ),
-    "A parameter pytest supplies that the test does not read: a fixture used for its effect, or a parametrize value": (
+    "A parameter pytest supplies that the test does not read: a fixture used for its "
+    "effect, or a parametrize value": (
         ("tests/test_builder_degradation_records.py", "variable", "parser_on"),
         ("tests/test_builder_degradation_records.py", "variable", "parser_on"),
         ("tests/test_builder_degradation_records.py", "variable", "parser_on"),
@@ -101,7 +100,6 @@ WHITELISTED: dict[str, tuple[tuple[str, str, str], ...]] = {
         ("tests/test_progress_heartbeat.py", "variable", "fast_beat"),
         ("tests/test_progress_heartbeat.py", "variable", "fast_beat"),
         ("tests/test_progress_heartbeat.py", "variable", "fast_beat"),
-        ("tests/test_progress_heartbeat.py", "variable", "fast_beat"),
         ("tests/test_tool_executor.py", "variable", "mock_env"),
         ("tests/test_tool_executor.py", "variable", "mock_env"),
     ),
@@ -113,7 +111,7 @@ WHITELISTED: dict[str, tuple[tuple[str, str, str], ...]] = {
         ("tests/test_compilation_extractor.py", "attribute", "_is_constructor"),
         ("tests/test_compilation_extractor.py", "attribute", "_is_destructor"),
         ("tests/test_compile_own_layer_dir.py", "variable", "duplex"),
-        ("tests/test_compile_queue_manager.py", "variable", "duplex"),
+        ("tests/helpers/compile_queue.py", "variable", "duplex"),
         ("tests/test_compiler_manager.py", "variable", "duplex"),
         ("tests/test_compiler_manager.py", "variable", "duplex"),
         ("tests/test_full_output.py", "attribute", "should_exit"),
@@ -141,6 +139,5 @@ WHITELISTED: dict[str, tuple[tuple[str, str, str], ...]] = {
     "Reported dead in a test, not yet ruled on": (
         ("tests/helpers/lsp_helpers.py", "function", "parse_to_symbols"),
         ("tests/test_compile_queue_manager.py", "variable", "lvl"),
-        ("tests/test_rfc_annotations.py", "variable", "excluded_but_still_missing"),
     ),
 }

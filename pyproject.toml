@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ivy-lsp"
-version = "0.12.0"
+version = "0.13.0"
 description = "Language Server Protocol implementation for the Ivy formal specification language"
 readme = "README.md"
 license = {text = "MIT"}
@@ -29,15 +29,22 @@ dependencies = [
     "z3-solver==5.1.0.0",
     "pyyaml>=6.0",
     # A process's footprint rows: current memory and its descendants
-    # (ivy-lsp-performance 04, R3 and R14). PANTHER's own pin.
-    "psutil>=5.9.0,<6.0",
+    # (ivy-lsp-performance 04, R3 and R14). PANTHER pins <6, Serena 7.0.0.
+    "psutil>=5.9.0,<8",
 ]
 
 [project.optional-dependencies]
 full = []
 # mcp 2 removed mcp.server.fastmcp, which the engine imports. Keep the upper
 # bound until the engine uses mcp 2's interface.
-mcp = ["mcp>=1.26.0,<2", "anyio>=4.13.0", "docker>=7.0", "pyyaml>=6.0", "uvicorn>=0.30"]
+mcp = [
+    "mcp>=1.26.0,<2",
+    "anyio>=4.13.0",
+    "docker>=7.0",
+    "httpx>=0.27.1",
+    "pyyaml>=6.0",
+    "uvicorn>=0.30",
+]
 # The tools IVY_LSP_PROFILE starts in a profiled run (ivy-lsp-performance
 # tickets 05 and 13): the record of the pins. Lab-only: never installed into
 # .venv-3.11; a lab run installs these with --no-deps into a folder it puts on
@@ -68,6 +75,27 @@ ivy_lsp = "ivy_lsp.__main__:main"
 Homepage = "https://github.com/ElNiak/ivy-lsp"
 Repository = "https://github.com/ElNiak/ivy-lsp"
 Issues = "https://github.com/ElNiak/ivy-lsp/issues"
+
+# The two environments of the commit guard (see README.md), as exact pins.
+# `guard` is what .venv-guard holds: the format tools, at the versions that
+# .pre-commit-config.yaml gives the CI. `suite` is what the tests need in
+# .venv-3.11 beside the package and its `mcp` extra.
+[dependency-groups]
+guard = [
+    "black==24.10.0",
+    "isort==5.13.2",
+    "ruff==0.8.6",
+    "bandit==1.9.4",
+    "flake8==7.1.2",
+]
+suite = [
+    "pytest==9.0.2",
+    "pytest-asyncio==1.3.0",
+    "pytest-cov==7.1.0",
+    "pytest-timeout==2.4.0",
+    "pytest-xdist==3.8.0",
+    "vulture==2.16",
+]
 
 [tool.setuptools.packages.find]
 include = ["ivy_lsp*"]
@@ -100,6 +128,7 @@ ignore_names = ["pytestmark", "pytest_*"]
 testpaths = ["tests"]
 pythonpath = ["tests"]
 asyncio_mode = "auto"
+xfail_strict = true
 addopts = [
     "-ra",
     "--strict-markers",

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import atexit
-import logging
 import math
 import os
 import threading
@@ -29,9 +28,14 @@ from ivy_lsp.core.indexer.scope_manager import (
 )
 from ivy_lsp.core.parsing.symbols import IncludeGraph, IvySymbol, SymbolTable
 from ivy_lsp.infra.config import get_config
-from ivy_lsp.infra.observability import LogCategory, LogEvent, StructuredLogAdapter
+from ivy_lsp.infra.observability import (
+    LogCategory,
+    LogEvent,
+    StructuredLogAdapter,
+    get_logger,
+)
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 slog = StructuredLogAdapter(logger, {})
 
 #: Phase 1's progress sentinel: ``[INDEX-PROGRESS] <phase> k/N`` lines in the LSP
@@ -67,7 +71,7 @@ class _ScanProgress:
         self._done = 0
 
     def advance(self) -> None:
-        """Count one more file through this phase, logging at each step and at the end."""
+        """Count one more file through this phase; log at each step and at the end."""
         self._done += 1
         if self._done % self._step == 0 or self._done == self._total:
             logger.info(
@@ -173,8 +177,8 @@ class DeepIndexWindow:
     """A run of the deep index as the graph's readers see it.
 
     The window is open from the run's start until its thread ends, by its end,
-    an exception, a refused process pool or a stop. While it is open a search
-    and a reading of the test scopes answer that they are still computing.
+    an exception, the interpreter's end or a stop. While it is open a search and
+    a reading of the test scopes answer that they are still computing.
 
     Attributes:
         run: The run's number.
@@ -240,7 +244,8 @@ class WorkspaceIndexer(DeepIndexMixin, ScopeManagerMixin):
         cache_dir: Optional[str] = None,
     ) -> None:
         """Initialize indexer with parser, resolver, and empty indices."""
-        self._workspace_root = os.path.abspath(workspace_root)
+        # Its files are known by their real paths, as the resolver's walk lists them.
+        self._workspace_root = os.path.realpath(workspace_root)
         self._parser = parser
         self._resolver = resolver
         self._progress_callback = progress_callback
@@ -264,6 +269,16 @@ class WorkspaceIndexer(DeepIndexMixin, ScopeManagerMixin):
         self._deep_index_progress = DeepIndexProgress()
         self._deep_index_runs = 0  # the last run's number; 0 before the first
         self._progress_lock = threading.Lock()
+        # Rows of files parsed for navigation alone, kept apart from the symbol
+        # table (``parse_for_navigation``): a file's rows, or None where there
+        # is nothing to keep (its parse failed, or the index holds its parse).
+        # One lock per file, made under the guard, keeps a file's check, parse
+        # and record together; a file's count of rewrites by the index tells a
+        # parse that its rows are of a text the index replaced.
+        self._navigation_rows: Dict[str, Optional[List[IvySymbol]]] = {}
+        self._navigation_locks: Dict[str, threading.Lock] = {}
+        self._navigation_writes: Dict[str, int] = {}
+        self._navigation_guard = threading.Lock()
         self._stop_requested = threading.Event()
         # Use weakref to avoid preventing GC of the indexer.
         # atexit.register(self._stop_requested.set) retains a strong
@@ -404,6 +419,11 @@ class WorkspaceIndexer(DeepIndexMixin, ScopeManagerMixin):
         """Inject the analysis pipeline for inline T1/T2 during deep indexing."""
         self._analysis_pipeline = pipeline
 
+    @property
+    def analysis_pipeline(self) -> Optional[Any]:
+        """The analysis pipeline :meth:`set_analysis_pipeline` handed in, or None."""
+        return self._analysis_pipeline
+
     def replace_requirement_graph(self, graph: ScopedRequirementModel) -> None:
         """Make *graph* the requirement graph, carrying every test's compile set.
 
@@ -442,7 +462,7 @@ class WorkspaceIndexer(DeepIndexMixin, ScopeManagerMixin):
         try:
             with open(filepath) as f:
                 content = f.read()
-        except OSError:
+        except (OSError, UnicodeDecodeError):
             return None
 
         with self._source_cache_lock:
@@ -493,6 +513,10 @@ class WorkspaceIndexer(DeepIndexMixin, ScopeManagerMixin):
         with self._progress_lock:
             self._deep_index_progress = DeepIndexProgress()
             self._deep_index_running = False
+        # The rows kept for navigation were this index's files': a fresh record,
+        # as for the statuses.
+        with self._navigation_guard:
+            self._navigation_rows = {}
 
         # Phase 1: fast lexer-only scan (no lock needed)
         self._fast_index_all_files()
@@ -600,11 +624,12 @@ class WorkspaceIndexer(DeepIndexMixin, ScopeManagerMixin):
             progress.advance()
 
     def _fast_index_file(self, filepath: str, fallback_scan: Any) -> None:
-        """Fast-index one file for the sequential path: from the cache, else a lexer scan."""
+        """Fast-index one file, sequentially: from the cache, else a lexer scan."""
         cached = self._cache.get(filepath)
         if cached is not None:
             for sym in cached.symbols:
-                self._symbol_table.add_symbol(sym)
+                if sym.detail != "include":
+                    self._symbol_table.add_symbol(sym)
             for inc_name in cached.includes:
                 resolved = self._resolver.resolve(inc_name, filepath)
                 if resolved:
@@ -866,7 +891,7 @@ class WorkspaceIndexer(DeepIndexMixin, ScopeManagerMixin):
         try:
             with open(filepath) as f:
                 return f.read()
-        except OSError:
+        except (OSError, UnicodeDecodeError):
             logger.warning("Cannot read %s; file will not be indexed", filepath)
             return None
 
@@ -917,6 +942,10 @@ class WorkspaceIndexer(DeepIndexMixin, ScopeManagerMixin):
                 the file is forgotten.
         """
         self._remove_file_symbols(filepath)
+        # Rows kept for navigation were of the file's earlier text.
+        self._forget_navigation_rows(
+            filepath, parsed=parsed is not None and bool(parsed.result.success)
+        )
         if parsed is None:
             self._cache.invalidate(filepath)
             return

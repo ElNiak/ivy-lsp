@@ -6,12 +6,13 @@ not have reads ERROR ``environment_missing``: Ivy's front end and C++
 generation passed, and this host cannot build the test binary. A compile that
 hit its timeout reads INCOMPLETE ``timeout``; one that failed with no error
 diagnostic INCOMPLETE ``aborted``, quoting how the process ended. A clean one
-reads PASS. ``run_ivy_compile`` keeps ``timed_out`` and the process's exit
-message, which those INCOMPLETE readings need.
+reads PASS. The reply keeps ``timed_out`` and the process's exit message, which
+those INCOMPLETE readings need. The run is cut at
+``compile_timeout``, so that key raises the budget a timeout hits.
 
 The handler is driven through the real app with the compile mocked; each
-compile result is built from a raw output by the parsers ``run_ivy_compile``
-itself uses, so the diagnostics are the shape a real run produces.
+compile result is built from a raw output by the parsers the runner
+uses, so the diagnostics are the shape a real run produces.
 """
 
 from __future__ import annotations
@@ -21,23 +22,27 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from ivy_lsp.core.verification import run_ivy_compile
-from ivy_lsp.infra.utils.async_subprocess import SubprocessResult
+from ivy_lsp.core.ivy_run import IvyRunner, RunResult, RunWorkspace
+from ivy_lsp.infra.config import reset_config
 from ivy_lsp.infra.utils.ivy_output import extract_error_summary, parse_ivy_output
 from ivy_lsp.mcp import outcome as oc
 from ivy_lsp.mcp.tools.verification_cache import INDEX_DIR_NAME, load_fingerprints
+from tests.helpers.bgp_workspace import BGP_TEST, bgp_workspace
 from tests.helpers.mcp_helpers import extract_text, get_mcp_app
-from tests.test_full_output import (  # noqa: F401  (caller is a fixture)
-    _REL,
-    _bgp_workspace,
-    caller,
-)
+from tests.helpers.run_result import run_result
+from tests.helpers.scripted_interpreter import ScriptedInterpreter
 
 pytestmark = pytest.mark.unit
 
-_COMPILE_PATCH = "ivy_lsp.mcp.tools.verification.shared_ivy_compile"
-_COMPILE_IMPORTABLE = "ivy_lsp.mcp.tools.verification.ivy_entry_importable"
-_SUBPROCESS_PATCH = "ivy_lsp.core.verification.run_ivy_subprocess"
+
+@pytest.fixture(autouse=True)
+def caller(output_caller):
+    """The session every test here runs as; gives the root of its files."""
+    return output_caller
+
+
+_COMPILE_PATCH = "ivy_lsp.core.ivy_run.IvyRunner.compile"
+_COMPILE_IMPORTABLE = "ivy_lsp.core.ivy_run.ServerInterpreter.importable"
 
 #: The line ivyc prints before it runs the host's C++ build.
 _BUILD_CMD = (
@@ -79,30 +84,32 @@ _IVY_REJECTS = "\n".join(
 
 
 def _compiled(raw: str, *, success: bool, **extra) -> dict:
-    """A ``run_ivy_compile`` result for *raw*, parsed as the real run parses it."""
+    """One compile's result for *raw*, parsed as the real run parses it."""
     diagnostics = parse_ivy_output(raw)
-    return {
-        "success": success and not any(d["severity"] == "error" for d in diagnostics),
-        "diagnostics": diagnostics,
-        "diagnostic_count": len(diagnostics),
-        "error_summary": extract_error_summary(raw, diagnostics),
-        "raw_output": raw,
-        "target": "test",
-        "duration_seconds": 1.5,
-        **extra,
-    }
+    return run_result(
+        **{
+            "success": success
+            and not any(d["severity"] == "error" for d in diagnostics),
+            "diagnostics": diagnostics,
+            "error_summary": extract_error_summary(raw, diagnostics),
+            "raw_output": raw,
+            "target": "test",
+            "duration_seconds": 1.5,
+            **extra,
+        }
+    )
 
 
 async def _compile(tmp_path, result: dict) -> dict:
     """Run the real ``ivy_compile`` handler on a compile that returns *result*."""
-    _bgp_workspace(tmp_path)
+    bgp_workspace(tmp_path)
     mcp = get_mcp_app(workspace_root=str(tmp_path))
     with (
         patch(_COMPILE_PATCH, AsyncMock(return_value=dict(result))),
         patch(_COMPILE_IMPORTABLE, return_value=True),
     ):
         reply = await mcp.call_tool(
-            "ivy_compile", {"relative_path": _REL, "protocol": "bgp"}
+            "ivy_compile", {"relative_path": BGP_TEST, "protocol": "bgp"}
         )
     return json.loads(extract_text(reply))
 
@@ -131,6 +138,19 @@ async def test_an_ivy_front_end_error_reads_fail_diagnostic_error(tmp_path):
     assert ev["subjects"] == ["bgp_t.ivy", "bgp_types.ivy"]
     assert out["detail"] == result["error_summary"]
     assert out["partial"] is False
+
+
+async def test_a_repeated_declaration_reads_fail_diagnostic_error(tmp_path):
+    """Ivy prints this error with its line in brackets; it is graded no differently."""
+    result = _compiled(
+        "dup.ivy(4): error: redefining r (from dup.ivy: line 3)",
+        success=False,
+        exit_message="Exit code 1",
+    )
+    out = _outcome_of(await _compile(tmp_path, result))
+
+    assert (out["status"], out["reason"]) == (oc.FAIL, "diagnostic_error")
+    assert out["evidence"]["subjects"] == ["dup.ivy"]
 
 
 @pytest.mark.parametrize(
@@ -216,6 +236,23 @@ async def test_a_timed_out_compile_reads_incomplete_timeout(tmp_path):
     assert out["partial"] is True
 
 
+async def test_the_run_is_cut_at_compile_timeout(tmp_path, monkeypatch):
+    # The key that raises the budget a timeout hits; the default 300 s would
+    # read the same as the runner's own default, so another value is set.
+    monkeypatch.setenv("IVY_LSP_COMPILE_TIMEOUT", "77")
+    reset_config()
+    bgp_workspace(tmp_path)
+    mcp = get_mcp_app(workspace_root=str(tmp_path))
+    run = AsyncMock(return_value=_compiled("", success=True, exit_message="OK"))
+    with patch(_COMPILE_PATCH, run), patch(_COMPILE_IMPORTABLE, return_value=True):
+        await mcp.call_tool(
+            "ivy_compile", {"relative_path": BGP_TEST, "protocol": "bgp"}
+        )
+
+    run.assert_awaited_once()
+    assert run.await_args.kwargs["timeout"] == 77.0
+
+
 async def test_a_failed_run_with_no_error_diagnostic_reads_incomplete_aborted(
     tmp_path,
 ):
@@ -237,13 +274,10 @@ async def test_a_failed_run_with_no_error_diagnostic_reads_incomplete_aborted(
 async def test_a_failed_run_carrying_no_exit_message_reads_incomplete_aborted(
     tmp_path,
 ):
-    # The shape older mocks return: no diagnostics, no exit message, no summary.
-    result = {
-        "success": False,
-        "diagnostics": [],
-        "raw_output": "ivyc: line 1\n",
-        "executable_path": None,
-    }
+    # Nothing to quote: no diagnostics, no exit message, no summary.
+    result = run_result(
+        success=False, raw_output="ivyc: line 1\n", target="test", exit_message=""
+    )
     out = _outcome_of(await _compile(tmp_path, result))
 
     assert (out["status"], out["reason"]) == (oc.INCOMPLETE, "aborted")
@@ -287,26 +321,25 @@ async def test_the_ledger_dates_a_compile_success_or_failure(
 
 
 # ---------------------------------------------------------------------------
-# run_ivy_compile keeps how the process ended
+# A compile keeps how the process ended
 # ---------------------------------------------------------------------------
 
 
-async def _run_compile(tmp_path, sub: SubprocessResult) -> dict:
+async def _run_compile(tmp_path, interpreter: ScriptedInterpreter) -> RunResult:
     (tmp_path / "model.ivy").write_text("#lang ivy1.7\n")
-    with patch(_SUBPROCESS_PATCH, new_callable=AsyncMock, return_value=sub):
-        return await run_ivy_compile(filepath=str(tmp_path / "model.ivy"))
+    runner = IvyRunner(interpreter, lambda: RunWorkspace(None, None))
+    return await runner.compile(str(tmp_path / "model.ivy"))
 
 
-async def test_run_ivy_compile_keeps_timed_out_and_the_message_on_a_timeout(
-    tmp_path,
-):
+async def test_a_compile_keeps_timed_out_and_the_message_on_a_timeout(tmp_path):
     result = await _run_compile(
         tmp_path,
-        SubprocessResult(
-            success=False,
+        ScriptedInterpreter(
+            "Compiling isolate this...",
+            ok=False,
             message="Timed out after 300.0s",
-            output_lines=["Compiling isolate this..."],
             duration=300.0,
+            timed_out=True,
         ),
     )
     assert result["timed_out"] is True
@@ -314,19 +347,15 @@ async def test_run_ivy_compile_keeps_timed_out_and_the_message_on_a_timeout(
     assert result["success"] is False
 
 
-async def test_run_ivy_compile_keeps_the_message_on_a_crash(tmp_path):
+async def test_a_compile_keeps_the_message_on_a_crash(tmp_path):
     result = await _run_compile(
         tmp_path,
-        SubprocessResult(
-            success=False,
-            message="Exit code -11",
-            output_lines=[_BUILD_CMD],
-            duration=4.0,
-            returncode=-11,
+        ScriptedInterpreter(
+            _BUILD_CMD, ok=False, message="Exit code -11", duration=4.0
         ),
     )
     assert result["exit_message"] == "Exit code -11"
-    assert "timed_out" not in result
+    assert result["timed_out"] is False
     assert result["success"] is False
 
 
@@ -343,7 +372,7 @@ _STAGING_DETAIL = (
 async def test_a_staging_failure_reads_error_staging_failed(tmp_path):
     """Read before every other branch: a failed run with no diagnostic is not aborted.
 
-    ``run_ivy_compile`` returns ``staging_failed`` when the compile folder could
+    The compile returns ``staging_failed`` when the compile folder could
     not be prepared, and the compiler never ran.
     """
     data = await _compile(
@@ -356,6 +385,8 @@ async def test_a_staging_failure_reads_error_staging_failed(tmp_path):
             "raw_output": "",
             "target": "test",
             "duration_seconds": 0.0,
+            "timed_out": False,
+            "cannot_run": False,
             "exit_message": "",
             "staging_failed": _STAGING_DETAIL,
         },
@@ -368,3 +399,23 @@ async def test_a_staging_failure_reads_error_staging_failed(tmp_path):
         f"{_STAGING_DETAIL}"
     )
     assert out["partial"] is False
+
+
+@pytest.mark.parametrize(
+    "printed, verdict",
+    [
+        ("eof.ivy: error: unexpected end of input", (oc.FAIL, "diagnostic_error")),
+        (
+            "clang: error: linker command failed with exit code 1",
+            (oc.INCOMPLETE, "aborted"),
+        ),
+    ],
+    ids=["on-a-model", "from-the-linker"],
+)
+async def test_an_error_with_no_line_fails_a_compile_when_it_is_on_a_model(
+    tmp_path, printed, verdict
+):
+    result = _compiled(printed, success=False, exit_message="Exit code 1")
+    out = _outcome_of(await _compile(tmp_path, result))
+
+    assert (out["status"], out["reason"]) == verdict

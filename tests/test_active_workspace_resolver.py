@@ -1,7 +1,7 @@
 """Tests for set_active_workspace() on IncludeResolver.
 
 Verifies:
-- Thread-safety attributes (_staging_lock, _active_layers)
+- Thread-safety attributes (staging_lock, active_layers)
 - Layer filtering during workspace switch
 - Stale dict cleanup after workspace switch
 - Invariant 3: pre-indexing no-op guard
@@ -21,13 +21,13 @@ class TestSetActiveWorkspaceAttributes:
 
     def test_has_staging_lock(self):
         resolver = IncludeResolver(workspace_root="/tmp")
-        assert hasattr(resolver, "_staging_lock")
-        assert isinstance(resolver._staging_lock, type(threading.Lock()))
+        assert hasattr(resolver, "staging_lock")
+        assert isinstance(resolver.staging_lock, type(threading.Lock()))
 
     def test_has_active_layers(self):
         resolver = IncludeResolver(workspace_root="/tmp")
-        assert hasattr(resolver, "_active_layers")
-        assert resolver._active_layers == set()
+        assert hasattr(resolver, "active_layers")
+        assert resolver.active_layers == set()
 
 
 class TestSetActiveWorkspace:
@@ -98,7 +98,7 @@ class TestSetActiveWorkspace:
         """set_active_workspace works even before indexing — it's just a filter."""
         resolver = IncludeResolver(workspace_root="/tmp")
         resolver.set_active_workspace({"quic"})  # should not crash
-        assert resolver._active_layers == {"quic"}  # filter is set
+        assert resolver.active_layers == {"quic"}  # filter is set
 
     def test_filter_only_no_dict_mutation(self, tmp_path):
         """set_active_workspace is filter-only — staging dicts remain intact."""
@@ -127,32 +127,32 @@ class TestSetActiveWorkspace:
         resolver.create_staging_directory()
         resolver.build_layered_staging()
 
-        # All layers in _file_to_layer before switch
-        all_layers_before = set(resolver._file_to_layer.values())
+        # All layers in file_to_layer before switch
+        all_layers_before = set(resolver.file_to_layer.values())
         assert "apt_core" in all_layers_before
 
         # Switch to quic only — dicts stay intact (filter-only)
         resolver.set_active_workspace({"quic"})
-        all_layers_after = set(resolver._file_to_layer.values())
+        all_layers_after = set(resolver.file_to_layer.values())
         assert "apt_core" in all_layers_after  # Still there — not cleared
 
         # But resolve() should NOT find apt files
         resolver.resolve("apt_time", str(apt_dir / "dummy.ivy"))
         # apt_time is in apt_core layer staging, but resolve() filters it out
         # (it may still find it via same-dir or workspace-root fallback though)
-        assert resolver._active_layers == {"quic"}
+        assert resolver.active_layers == {"quic"}
 
     def test_skip_unchanged_layers(self):
         """Calling set_active_workspace with same layers is a no-op."""
         resolver = IncludeResolver(workspace_root="/tmp")
         resolver.set_active_workspace({"quic"})
-        assert resolver._active_layers == {"quic"}
+        assert resolver.active_layers == {"quic"}
         # Second call with same layers — should be instant (no-op)
         resolver.set_active_workspace({"quic"})
-        assert resolver._active_layers == {"quic"}
+        assert resolver.active_layers == {"quic"}
 
     def test_resolve_thread_safety(self, tmp_path):
-        """resolve() acquires _staging_lock -- verify it doesn't deadlock."""
+        """resolve() acquires staging_lock -- verify it doesn't deadlock."""
         quic_dir = tmp_path / "protocol-testing" / "quic" / "quic_stack"
         quic_dir.mkdir(parents=True)
         (quic_dir / "quic_types.ivy").write_text("#lang ivy1.7\n")
@@ -219,5 +219,5 @@ class TestSetActiveWorkspace:
         resolver.build_layered_staging(layers=[layers[0]])
 
         # Only quic should be in partition_staging
-        assert "quic" in resolver._partition_staging
-        assert "apt_core" not in resolver._partition_staging
+        assert "quic" in resolver.partition_staging
+        assert "apt_core" not in resolver.partition_staging

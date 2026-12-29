@@ -1,4 +1,4 @@
-"""Vulture finds no dead code the whitelist does not hold, and the whitelist holds nothing stale.
+"""The whitelist holds all the dead code vulture finds, and no stale entry.
 
 The scan reads ``[tool.vulture]`` from the engine's ``pyproject.toml`` through
 vulture's own configuration loader, so ``vulture`` run from the repository root

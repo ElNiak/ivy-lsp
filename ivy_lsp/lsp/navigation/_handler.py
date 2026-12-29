@@ -3,17 +3,18 @@
 from __future__ import annotations
 
 import asyncio
-import logging
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
 from lsprotocol import types as lsp
 
+from ivy_lsp.infra.observability import get_logger
 from ivy_lsp.infra.utils import uri_to_path
 from ivy_lsp.infra.utils.position_utils import make_range
+from ivy_lsp.lsp.client_address import at_client_addresses
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 def scoped_lookup_to_location(sl) -> lsp.Location:
@@ -52,11 +53,13 @@ async def run_navigation_handler(
 ):
     """Common async wrapper: setup -> executor dispatch -> error handling.
 
+    The files the answer names are given at the client's addresses.
+
     Returns None if indexer is unavailable or compute_fn raises.
     """
     uri = params.text_document.uri
     if track_active_uri:
-        server._last_active_uri = uri
+        server.last_active_uri = uri
     doc = server.workspace.get_text_document(uri)
     if server.indexer is None:
         return None
@@ -74,7 +77,9 @@ async def run_navigation_handler(
     )
     loop = asyncio.get_running_loop()
     try:
-        return await loop.run_in_executor(None, compute_fn, ctx)
+        return await loop.run_in_executor(
+            None, lambda: at_client_addresses(server, compute_fn(ctx), uri)
+        )
     except Exception:
         logger.warning(
             "Error in %s for %s",

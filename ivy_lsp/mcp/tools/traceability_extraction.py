@@ -10,26 +10,33 @@ Tools registered here:
 
 from __future__ import annotations
 
-import logging
 import os
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
 from ivy_lsp.core.rfc.analyzer import RfcAnalyzer
-from ivy_lsp.core.rfc.parser import RfcSection, parse_rfc_text
-from ivy_lsp.core.rfc.service import RfcOfflineError
-from ivy_lsp.core.semantic.rfc_annotations import canonical_level
-from ivy_lsp.infra.observability import ToolTraceContext
+from ivy_lsp.core.rfc.parser import RfcSection
+from ivy_lsp.core.rfc.service import RfcOfflineError, RfcService
+from ivy_lsp.core.semantic.rfc_annotations import ManifestLoadResult, canonical_level
+from ivy_lsp.infra.observability import ToolTraceContext, get_logger
 from ivy_lsp.mcp import outcome as _outcome
-from ivy_lsp.mcp.tools import error_response, safe_tool
+from ivy_lsp.mcp.tools import error_response, invalid_argument, safe_tool
 from ivy_lsp.mcp.tools._helpers import (
     _typed,
+    excluded_folders,
+    folder_not_searched,
+    found_manifests,
+    listed_protocol,
+    manifest_fault,
     protocol_folder,
+    rfc_fetch_refusal,
     rfc_offline_refusal,
+    unread_folder_notes,
     validated_identifier_or_error,
+    why_unread,
 )
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 # ---------------------------------------------------------------------------
 # Extraction / manifest logic (no ctx dependency)
@@ -43,7 +50,7 @@ def _sections_for_text(rfc_text: str, base_section: str) -> list[RfcSection]:
     no section headers can be detected -- e.g. a bare snippet with no
     "N.  Title" structure.
     """
-    parsed = parse_rfc_text(rfc_text)
+    parsed = RfcService.parse_text(rfc_text)
     if parsed.sections:
         return parsed.sections
     return [RfcSection(number=base_section, title="", start_line=0, text=rfc_text)]
@@ -144,8 +151,8 @@ async def _ivy_generate_manifest(
         manifest_lines.append(f"    text: '{escaped_text}'")
         manifest_lines.append(f"    section: '{req['section']}'")
         manifest_lines.append(f"    level: {req['level']}")
-        manifest_lines.append(f"    layer: ''")
-        manifest_lines.append(f"    testable: true")
+        manifest_lines.append("    layer: ''")
+        manifest_lines.append("    testable: true")
 
     yaml_content = "\n".join(manifest_lines) + "\n"
     # Write target is deliberately distinct from the hand-curated
@@ -170,6 +177,10 @@ async def _ivy_generate_manifest(
 # ---------------------------------------------------------------------------
 
 _MANIFEST_TOOL = "ivy_manifest"
+_EXTRACT_TOOL = "ivy_extract_requirements"
+
+#: What ``rfc_source`` takes, as a refusal says it.
+_SOURCE_TAKES = "an RFC number, a draft's name, a URL or a local file path"
 _REFUTED = "refuted"
 _DISCHARGED = "discharged"
 _UNEVALUATED = "unevaluated"
@@ -178,14 +189,16 @@ _NO_OBLIGATIONS = _outcome.WITNESS_NO_OBLIGATIONS
 
 @dataclass(frozen=True)
 class _ManifestReading:
-    """What one call read of one matched manifest, for the reply's outcome.
+    """What one call read of a matched manifest or a closed folder, for its outcome.
 
     Attributes:
-        path: The manifest as its result or report names it.
+        path: The manifest as its result or report names it, or the folder.
         verdict: ``refuted`` (validate: a warning), ``discharged`` (validate:
             every applicable check ran and found nothing; staleness: measured),
-            ``unevaluated`` (a check that could not run), or ``no_obligations``
-            (staleness: the manifest records nothing to measure).
+            ``unevaluated`` (a check that could not run; staleness: also a
+            manifest that could not be read or holds no mapping), or
+            ``no_obligations`` (staleness: the manifest records nothing to
+            measure). A folder that could not be searched is ``unevaluated``.
         cause: Why an unevaluated manifest went unchecked.
         stale: Staleness only: a measured manifest found stale.
     """
@@ -202,16 +215,20 @@ def _validated(out: dict) -> dict:
     return out
 
 
-def _no_manifest_outcome(root: str, protocol: str) -> dict:
+def _no_manifest_outcome(ctx: Any, protocol: str) -> dict:
     """VACUOUS for a call that matched no manifest.
 
     A filter that names no folder directly under ``protocol-testing/`` is an
     empty scope; a known protocol, or the whole workspace, with no manifest
-    has no obligations.
+    has no obligations. A protocol whose folder is not searched is said to be so.
     """
-    if protocol and protocol_folder(root, protocol) is None:
+    left_out = protocol and folder_not_searched(ctx, f"protocol-testing/{protocol}")
+    if protocol and protocol_folder(ctx.root, protocol) is None:
         reason = "empty_scope"
         detail = f"No protocol folder protocol-testing/{protocol}/"
+    elif left_out:
+        reason = "no_obligations"
+        detail = f"No requirements manifest is read: {left_out}"
     else:
         reason = "no_obligations"
         detail = (
@@ -231,7 +248,7 @@ def _no_manifest_outcome(root: str, protocol: str) -> dict:
 
 
 def _validate_outcome(
-    readings: list[_ManifestReading], root: str, protocol: str
+    readings: list[_ManifestReading], ctx: Any, protocol: str
 ) -> dict:
     """Build ``ivy_manifest(mode="validate")``'s outcome, counting manifests.
 
@@ -241,17 +258,18 @@ def _validate_outcome(
     could not run is unevaluated, never discharged.
 
     Args:
-        readings: One reading per matched manifest, in the reply's order.
-        root: The workspace root.
+        readings: One reading per matched manifest, in the reply's order, then
+            one per folder that could not be searched.
+        ctx: The tool context.
         protocol: The call's protocol filter, or "".
 
     Returns:
         A validated outcome: FAIL ``check_failed`` when a manifest was refuted,
         PASS when one was discharged, ERROR ``environment_missing`` when none
-        could be checked, VACUOUS when none matched.
+        could be checked, VACUOUS when there is no reading.
     """
     if not readings:
-        return _no_manifest_outcome(root, protocol)
+        return _no_manifest_outcome(ctx, protocol)
     refuted = [r.path for r in readings if r.verdict == _REFUTED]
     discharged = [r.path for r in readings if r.verdict == _DISCHARGED]
     unchecked = [r for r in readings if r.verdict == _UNEVALUATED]
@@ -295,8 +313,41 @@ def _validate_outcome(
     return _validated(out)
 
 
+def _load_failure(exc: Exception) -> str:
+    """Why a manifest file could not be loaded."""
+    return f"Failed to load: {why_unread(exc)}"
+
+
+def _concerns(folder: str, root: str, protocol: str) -> bool:
+    """Whether *folder* is in *protocol*'s folder, or the way to it."""
+    own = f"protocol-testing/{protocol}/"
+    path = os.path.join(folder, "")
+    return own in path or os.path.join(root, own).startswith(path)
+
+
+def _not_searched(unread: list[OSError], root: str) -> list[_ManifestReading]:
+    """Read each folder that could not be searched as one unevaluated subject."""
+    return [
+        _ManifestReading(
+            os.path.relpath(exc.filename, root),
+            _UNEVALUATED,
+            unread_folder_notes([exc])[0],
+        )
+        for exc in unread
+    ]
+
+
+def _load_errors(loaded: ManifestLoadResult) -> list[str]:
+    """Why nothing could be read from a manifest, as a list of one; else empty.
+
+    The file could not be read, or it holds no mapping of requirements.
+    """
+    fault = manifest_fault(loaded)
+    return [] if fault is None else [fault]
+
+
 def _staleness_outcome(
-    readings: list[_ManifestReading], root: str, protocol: str
+    readings: list[_ManifestReading], ctx: Any, protocol: str
 ) -> dict:
     """Build ``ivy_manifest(mode="staleness")``'s outcome: a report, never a FAIL.
 
@@ -304,21 +355,23 @@ def _staleness_outcome(
     Editor answered about its RFC; measured manifests are discharged whatever
     they say, the stale ones named in ``witness.stale``. A manifest that
     records nothing to measure is named in ``witness.no_obligations``; one
-    whose measurement could not be made is unevaluated.
+    that could not be read, holds no mapping, or whose measurement could not be
+    made, is unevaluated.
 
     Args:
-        readings: One reading per matched manifest, in the reply's order.
-        root: The workspace root.
+        readings: One reading per matched manifest, in the reply's order, then
+            one per folder that could not be searched.
+        ctx: The tool context.
         protocol: The call's protocol filter, or "".
 
     Returns:
         A validated outcome: PASS when a manifest was measured, VACUOUS
         ``no_obligations`` when none records anything to measure, ERROR
         ``environment_missing`` when nothing could be measured, VACUOUS when
-        none matched.
+        there is no reading.
     """
     if not readings:
-        return _no_manifest_outcome(root, protocol)
+        return _no_manifest_outcome(ctx, protocol)
     measured = [r for r in readings if r.verdict == _DISCHARGED]
     unmeasured = [r for r in readings if r.verdict == _UNEVALUATED]
     nothing = [r.path for r in readings if r.verdict == _NO_OBLIGATIONS]
@@ -362,6 +415,9 @@ def _staleness_outcome(
 # ---------------------------------------------------------------------------
 
 
+_ManifestMode = Literal["info", "validate", "staleness", "refresh"]
+
+
 def register_extraction_tools(mcp: Any, ctx: Any) -> None:
     """Register ivy_extract_requirements and ivy_manifest on *mcp*."""
 
@@ -379,10 +435,14 @@ def register_extraction_tools(mcp: Any, ctx: Any) -> None:
         """Parses RFC text to extract MUST/SHOULD/MAY requirements.
 
         Modes:
-        - structured: parsed requirement objects -> {requirements: [{id, keyword, text, section, level}], count, total, by_level}
-        - manifest: YAML manifest ready for traceability tools -> {yaml: str, rfc_name, requirement_count}
+        - structured: parsed requirement objects -> {requirements: [{id, keyword, \
+text, section, level}], count, total, by_level}
+        - manifest: YAML manifest ready for traceability tools -> {yaml: str, \
+rfc_name, requirement_count}
 
-        It writes nothing: save a manifest's YAML in the protocol directory for ivy_coverage to read it. Provide rfc_text directly or use rfc_source to fetch automatically.
+        It writes nothing: save a manifest's YAML in the protocol directory for \
+ivy_coverage to read it. Provide rfc_text directly or use rfc_source to fetch \
+automatically.
 
         Args:
             rfc_text: Raw RFC text to parse for normative requirements.
@@ -433,7 +493,7 @@ def register_extraction_tools(mcp: Any, ctx: Any) -> None:
         # protocol only feeds mode="manifest"'s suggested_path, but it is a path
         # component wherever it is given.
         if protocol:
-            refusal = validated_identifier_or_error("protocol", protocol)
+            refusal = validated_identifier_or_error("protocol", protocol, _EXTRACT_TOOL)
             if refusal is not None:
                 return _tc.finish(refusal)
 
@@ -443,10 +503,8 @@ def register_extraction_tools(mcp: Any, ctx: Any) -> None:
             if ctx.rfc_service is None:
                 return _tc.finish(error_response("RFC service not initialized."))
             try:
-                from ivy_lsp.core.rfc.parser import get_section_text
-
                 fetch_result = await ctx.rfc_service.fetch_source(rfc_source)
-                parsed = parse_rfc_text(fetch_result.text)
+                parsed = RfcService.parse_text(fetch_result.text)
 
                 # Auto-detect rfc_name if not provided
                 if not rfc_name and parsed.rfc_number:
@@ -455,7 +513,7 @@ def register_extraction_tools(mcp: Any, ctx: Any) -> None:
                 # Filter by sections if specified
                 if sections:
                     section_list = [s.strip() for s in sections.split(",") if s.strip()]
-                    rfc_text = get_section_text(parsed, section_list)
+                    rfc_text = RfcService.section_text(parsed, section_list)
                 else:
                     rfc_text = fetch_result.text
 
@@ -467,17 +525,38 @@ def register_extraction_tools(mcp: Any, ctx: Any) -> None:
                     rfc_source,
                     exc,
                 )
-                return _tc.finish(error_response(f"Failed to fetch RFC: {exc}"))
+                return _tc.finish(
+                    rfc_fetch_refusal(
+                        exc,
+                        _EXTRACT_TOOL,
+                        f"Failed to fetch RFC: {exc}",
+                        "rfc_source",
+                        _SOURCE_TAKES,
+                    )
+                )
 
         if not rfc_text:
+            if fetch_result is not None and sections:
+                return _tc.finish(
+                    invalid_argument(
+                        _EXTRACT_TOOL,
+                        f"Invalid 'sections' {sections!r}: {rfc_source} has none of "
+                        "them. It takes comma-separated section numbers, such as "
+                        "'4,5,7.1'.",
+                    )
+                )
             return _tc.finish(
-                error_response("Either rfc_text or rfc_source must be provided")
+                invalid_argument(
+                    _EXTRACT_TOOL, "Either rfc_text or rfc_source must be provided"
+                )
             )
 
         if mode == "manifest":
             if not rfc_name:
                 return _tc.finish(
-                    error_response("rfc_name is required for mode='manifest'")
+                    invalid_argument(
+                        _EXTRACT_TOOL, "rfc_name is required for mode='manifest'"
+                    )
                 )
             result_data = await _ivy_generate_manifest(
                 rfc_name, rfc_text, protocol, base_section
@@ -506,7 +585,7 @@ def register_extraction_tools(mcp: Any, ctx: Any) -> None:
     @mcp.tool()
     @safe_tool(ctx=ctx)
     async def ivy_manifest(
-        mode: Literal["info", "validate", "staleness", "refresh"] = "info",
+        mode: _ManifestMode = "info",
         protocol: str = "",
         rfc_source: str = "",
         check_online: bool = False,
@@ -521,9 +600,16 @@ def register_extraction_tools(mcp: Any, ctx: Any) -> None:
           info[]}], all_valid}
         - staleness: check if manifests are outdated -> {reports[{path, is_stale,
           reasons[], info[], content_hash_match, obsoleted_by, updated_by}]}; a
-          manifest with no metadata reads {path, status: "no_metadata", info[]}
+          manifest with no metadata reads {path, status: "no_metadata", info[]},
+          one that cannot be read or holds no mapping the same, "unreadable"
         - refresh: re-extract requirements from RFC source -> {rfc_source,
-          new_requirements_found, current_manifest_ids, by_level, source_hash}
+          new_requirements_found, current_manifest_ids, by_level, source_hash,
+          warnings[]?}; a warning names a manifest that cannot be read or
+          holds no mapping, and the entries left out of the others
+
+        Every mode adds warnings[] when a folder could not be searched for
+        manifests, or the asked protocol's is excluded or skipped by its name:
+        it names the folder and the cause.
 
         Use info to check manifest state before running ivy_coverage.
 
@@ -544,20 +630,48 @@ def register_extraction_tools(mcp: Any, ctx: Any) -> None:
             {"mode": mode, "protocol": protocol, "rfc_source": rfc_source},
         )
 
+        if protocol:
+            refusal = validated_identifier_or_error(
+                "protocol", protocol, _MANIFEST_TOOL
+            )
+            if refusal is not None:
+                return _tc.finish(refusal)
+            protocol = listed_protocol(ctx.root, protocol)
+
         from ivy_lsp.core.semantic.rfc_annotations import (
             find_manifests,
             level_notes,
             load_manifest_with_metadata,
             validate_manifest,
         )
+        from ivy_lsp.core.workspace.context import protocol_directories
 
         workspace_root = ctx.root
-        all_manifests = find_manifests(workspace_root)
+        unread: list[OSError] = []
+        all_manifests = find_manifests(
+            workspace_root, exclude_paths=excluded_folders(ctx), unread=unread
+        )
+        every_unread = [exc.filename for exc in unread]
+        searched_manifests = all_manifests
 
         # Filter by protocol if specified
         if protocol:
             prot_filter = f"protocol-testing/{protocol}/"
             all_manifests = [m for m in all_manifests if prot_filter in m]
+            unread = [
+                exc
+                for exc in unread
+                if _concerns(exc.filename, workspace_root, protocol)
+            ]
+        not_searched = _not_searched(unread, workspace_root)
+        warned: dict[str, Any] = {}
+        if not_searched:
+            # One line for a closed folder that several subfolders lie below.
+            warned["warnings"] = list(dict.fromkeys(r.cause for r in not_searched))
+        elif protocol:
+            left_out = folder_not_searched(ctx, f"protocol-testing/{protocol}")
+            if left_out:
+                warned["warnings"] = [left_out]
 
         if mode == "info":
             summaries = []
@@ -582,23 +696,23 @@ def register_extraction_tools(mcp: Any, ctx: Any) -> None:
                     }
                 )
 
-            # Detect protocols without manifests
-            pt_dir = os.path.join(workspace_root, "protocol-testing")
-            protocols_with_manifests = {
-                s["protocol"] for s in summaries if s["protocol"]
-            }
-            protocols_without = []
-            if os.path.isdir(pt_dir):
-                for entry in os.listdir(pt_dir):
-                    if os.path.isdir(os.path.join(pt_dir, entry)):
-                        if entry not in protocols_with_manifests:
-                            protocols_without.append(entry)
+            # A folder that no search reads, or not whole, may hold one.
+            protocols_without = [
+                name
+                for name in map(os.path.basename, protocol_directories(workspace_root))
+                if folder_not_searched(ctx, f"protocol-testing/{name}") is None
+                and not any(
+                    _concerns(folder, workspace_root, name)
+                    for folder in [*every_unread, *searched_manifests]
+                )
+            ]
 
             return _tc.finish(
                 {
                     "manifests": summaries,
                     "total_manifests": len(summaries),
                     "protocols_without_manifests": protocols_without,
+                    **warned,
                 }
             )
 
@@ -623,7 +737,7 @@ def register_extraction_tools(mcp: Any, ctx: Any) -> None:
                     results.append(
                         {
                             "path": mpath,
-                            "warnings": [f"Failed to load: {exc}"],
+                            "warnings": [_load_failure(exc)],
                             "info": [],
                             "valid": False,
                         }
@@ -682,7 +796,10 @@ def register_extraction_tools(mcp: Any, ctx: Any) -> None:
                     "results": results,
                     "total_manifests": len(results),
                     "all_valid": all(r.get("valid", False) for r in results),
-                    "outcome": _validate_outcome(readings, workspace_root, protocol),
+                    "outcome": _validate_outcome(
+                        readings + not_searched, ctx, protocol
+                    ),
+                    **warned,
                 }
             )
 
@@ -708,6 +825,16 @@ def register_extraction_tools(mcp: Any, ctx: Any) -> None:
                     os.path.relpath(mpath, workspace_root) if workspace_root else mpath
                 )
 
+                load_errors = _load_errors(result)
+                if load_errors:
+                    reports.append(
+                        {"path": rel, "status": "unreadable", "info": load_errors}
+                    )
+                    stale_readings.append(
+                        _ManifestReading(rel, _UNEVALUATED, load_errors[0])
+                    )
+                    continue
+
                 if result.metadata is None:
                     reports.append(
                         {
@@ -720,33 +847,8 @@ def register_extraction_tools(mcp: Any, ctx: Any) -> None:
                     continue
 
                 meta = result.metadata
-                rfc_num = ""
-                rfc_field = ""
-                # Try to extract RFC number from the rfc field
-                for rpath in all_manifests:
-                    if rpath == mpath:
-                        try:
-                            with open(rpath, encoding="utf-8") as f:
-                                import yaml
-
-                                rdata = yaml.safe_load(f)
-                            rfc_field = (
-                                str(rdata.get("rfc", ""))
-                                if isinstance(rdata, dict)
-                                else ""
-                            )
-                        except Exception as exc:
-                            # Keep the fallback (no rfc field read); say why.
-                            logger.warning(
-                                "[ivy_manifest] staleness: could not read the rfc "
-                                "field of %s (%s)",
-                                rpath,
-                                type(exc).__name__,
-                            )
-                        break
-
                 # A document that is not an RFC gets no RFC Editor query.
-                rfc_num = rfc_number(rfc_field) or ""
+                rfc_num = rfc_number(result.rfc) or ""
 
                 report = await check_staleness(
                     manifest_source=meta.source,
@@ -789,15 +891,18 @@ def register_extraction_tools(mcp: Any, ctx: Any) -> None:
                 {
                     "reports": reports,
                     "outcome": _staleness_outcome(
-                        stale_readings, workspace_root, protocol
+                        stale_readings + not_searched, ctx, protocol
                     ),
+                    **warned,
                 }
             )
 
         elif mode == "refresh":
             if not rfc_source:
                 return _tc.finish(
-                    error_response("rfc_source is required for mode='refresh'")
+                    invalid_argument(
+                        _MANIFEST_TOOL, "rfc_source is required for mode='refresh'"
+                    )
                 )
 
             if ctx.rfc_service is None:
@@ -815,22 +920,44 @@ def register_extraction_tools(mcp: Any, ctx: Any) -> None:
                 logger.warning(
                     "[ivy_manifest] failed to fetch/parse %r: %s", rfc_source, exc
                 )
-                return _tc.finish(error_response(f"Failed to fetch/parse: {exc}"))
+                return _tc.finish(
+                    rfc_fetch_refusal(
+                        exc,
+                        _MANIFEST_TOOL,
+                        f"Failed to fetch/parse: {exc}",
+                        "rfc_source",
+                        _SOURCE_TAKES,
+                    )
+                )
 
             # Load current manifest requirements
-            current_ids: set[str] = set()
-            for mpath in all_manifests:
-                result = load_manifest_with_metadata(mpath)
-                current_ids.update(result.requirements.keys())
-
-            return _tc.finish(
-                {
-                    "rfc_source": rfc_source,
-                    "new_requirements_found": new_reqs.get("total", 0),
-                    "current_manifest_ids": len(current_ids),
-                    "by_level": new_reqs.get("by_level", {}),
-                    "source_hash": (fetch_result.content_hash if fetch_result else ""),
-                }
+            current = found_manifests(
+                workspace_root, map(load_manifest_with_metadata, all_manifests), ()
             )
+            left_out = [
+                *warned.get("warnings", []),
+                *(
+                    f"manifest left out, {name}: {' '.join(error.split())}"
+                    for name, loaded in current.loaded
+                    for error in _load_errors(loaded)
+                ),
+                *current.entries_not_read,
+            ]
 
-        return _tc.finish(error_response(f"Unknown mode '{mode}'"))
+            refreshed: dict[str, Any] = {
+                "rfc_source": rfc_source,
+                "new_requirements_found": new_reqs.get("total", 0),
+                "current_manifest_ids": len({r.id for r in current.requirements}),
+                "by_level": new_reqs.get("by_level", {}),
+                "source_hash": (fetch_result.content_hash if fetch_result else ""),
+            }
+            if left_out:
+                refreshed["warnings"] = left_out
+            return _tc.finish(refreshed)
+
+        return _tc.finish(
+            invalid_argument(
+                _MANIFEST_TOOL,
+                f"Unknown mode '{mode}'. Valid: {', '.join(get_args(_ManifestMode))}.",
+            )
+        )

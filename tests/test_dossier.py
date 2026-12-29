@@ -21,7 +21,9 @@ import yaml
 from ivy_lsp.mcp.tools import dossier
 from ivy_lsp.mcp.tools import pointer_resolver as pr
 from tests import record_fixtures as fx
-from tests.test_tool_workflow_state import MockToolContext, _register_and_capture
+from tests.helpers.access_denied import CLOSED_STORES
+from tests.helpers.broken_folder import broken_folder
+from tests.helpers.workflow_state_tool import MockToolContext, registered_workflow_state
 
 
 @pytest.fixture
@@ -29,7 +31,7 @@ def tool(tmp_path, monkeypatch):
     monkeypatch.delenv("CLAUDE_PLUGIN_ROOT", raising=False)
     for home in ("bgp", "quic"):
         (tmp_path / "protocol-testing" / home).mkdir(parents=True)
-    return _register_and_capture(MockToolContext(root=str(tmp_path))), tmp_path
+    return registered_workflow_state(MockToolContext(root=str(tmp_path))), tmp_path
 
 
 async def _dossier(fn, protocol="bgp", **kw):
@@ -122,6 +124,14 @@ async def test_an_unknown_effort_is_refused_and_writes_nothing(tool):
     result = await fn(action="dossier", protocol="bgp", effort_id="e-0000000000ff")
     assert result.get("success") is not True
     assert not (fx.state(root) / "dossiers").exists()
+
+
+async def test_a_broken_state_folder_is_named_before_an_unknown_effort(tool):
+    fn, root = tool
+    broken_folder(fx.state(root), "a file")
+    result = await fn(action="dossier", protocol="bgp", effort_id="e-0000000000ff")
+    assert result["success"] is False, result
+    assert result["message"].startswith(f"{fx.state(root)} is not a folder, ")
 
 
 # ---------------------------------------------------------------------------
@@ -589,7 +599,83 @@ async def test_the_limitations_block_carries_the_fixed_cannot_see_list_and_store
     assert "Store: " in limitations
 
 
+@pytest.mark.parametrize(
+    "records, folders, said",
+    [
+        (2, [], "2"),
+        (0, ["tickets"], "every ticket"),
+        (1, ["efforts", "determinations"], "1 · every determination · every effort"),
+    ],
+)
+async def test_the_kept_dossier_tells_an_unreadable_folder_from_one_record(
+    tool, records, folders, said
+):
+    fn, root = tool
+    fx.state(root).mkdir()
+    for n in range(records):
+        fx.ticket(root, f"t-00000000000{n}")
+        (fx.state(root) / "tickets" / f"t-00000000000{n}.yaml").write_text("[bad\n")
+    for folder in folders:
+        (fx.state(root) / folder).symlink_to(root / "gone")
+    _, text = await _dossier(fn)
+    assert f"Records left out as unreadable: {said}\n" in text
+
+
 def test_payload_bytes_round_trips_into_a_block():
     payload = {"b": [1, 2], "a": "x"}
     text = dossier.block("Source: j", pr.payload_bytes(payload).decode())
     assert dossier.check_blocks(text, [pr.payload_bytes(payload)]) == (1, 1, [])
+
+
+# ---------------------------------------------------------------------------
+# A folder that cannot be used
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "shape, fault, remedy",
+    [
+        ("a file", "is not a folder", "Move or remove it"),
+        (
+            "a link to nothing",
+            "is a link that leads nowhere",
+            "Repair or remove the link",
+        ),
+    ],
+)
+async def test_a_dossier_is_not_written_where_none_can_be_exported(
+    tool, shape, fault, remedy
+):
+    fn, root = tool
+    folder = fx.state(root) / "dossiers"
+    folder.parent.mkdir()
+    broken_folder(folder, shape)
+    before = sorted(root.rglob("*"))
+
+    result = await fn(action="dossier", protocol="bgp")
+
+    assert result["success"] is False, result
+    assert result["message"] == (
+        f"{folder} {fault}, so no dossier can be exported in the home of protocol "
+        f"'bgp'. {remedy}. Nothing was written."
+    )
+    assert sorted(root.rglob("*")) == before
+
+
+@CLOSED_STORES
+async def test_a_dossier_says_that_the_store_was_not_counted(
+    tool, monkeypatch, deny, closed
+):
+    fn, root = tool
+    _preserve(root, "ai_output", b"the model's text")
+    deny(monkeypatch, fx.state(root) / closed)
+
+    result, text = await _dossier(fn)
+
+    [line] = [line for line in text.splitlines() if line.startswith("Store: ")]
+    why = (
+        f"not counted, {fx.state(root) / closed} cannot be read or entered. "
+        "Change its permissions."
+    )
+    assert line == f"Store: {why}"
+    assert f"store {why}" in result["warnings"]

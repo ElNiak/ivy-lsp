@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import enum
 import hashlib
-import logging
 import os
 import re
 from dataclasses import dataclass
@@ -30,7 +29,9 @@ from ivy_lsp.core.analysis.test_scope import (
     scope_kind,
 )
 from ivy_lsp.core.parsing.symbols import IvySymbol
+from ivy_lsp.infra.observability import get_logger
 from ivy_lsp.infra.observability.core import timed_calls
+from ivy_lsp.infra.utils.linked_folders import Links, linked_folder_of
 
 if TYPE_CHECKING:
     from ivy_lsp.core.indexer._protocols import WorkspaceIndexerHost
@@ -39,7 +40,7 @@ if TYPE_CHECKING:
 else:
     _ScopeManagerBase = object
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 def content_hash(text: str) -> str:
@@ -95,25 +96,33 @@ def protocol_root(
 
 
 def protocol_of_file(
-    workspace_root: str, filepath: str, real_protocol_dirs: List[str]
+    workspace_root: str,
+    filepath: str,
+    real_protocol_dirs: List[str],
+    links: Links,
 ) -> str:
     """Return the protocol *filepath* belongs to.
 
     The protocol is the directory directly under ``protocol-testing/`` that
     holds the file, so a system model under ``apt/apt_protocols/`` belongs to
     apt; a file under no protocol directory belongs to the workspace root's
-    own name (:func:`protocol_root`).
+    own name (:func:`protocol_root`). A directory that is a link gives the
+    link's name, not that of the folder it leads to.
 
     Args:
         workspace_root: The workspace root.
         filepath: A file path.
         real_protocol_dirs: The workspace's protocol directories, each
             symlink-resolved.
+        links: What :func:`~ivy_lsp.infra.utils.linked_folders.linked_protocol_folders`
+            lists for the root.
 
     Returns:
         The protocol's name.
     """
-    return os.path.basename(protocol_root(workspace_root, filepath, real_protocol_dirs))
+    root = protocol_root(workspace_root, filepath, real_protocol_dirs)
+    linked = linked_folder_of(root, workspace_root, links)
+    return os.path.basename(root if linked is None else linked[1])
 
 
 def path_below_protocol_root(
@@ -355,10 +364,24 @@ class ScopeManagerMixin(_ScopeManagerBase):
     def reindex_own_file(self, filepath: str, generation: int) -> ReindexPass:
         """Re-index the file an event named, and nothing that includes it.
 
-        Invalidates the compile cache of the file and of every file that
-        includes it, re-indexes the file, then wires the requirement graph and
+        Invalidates the compile cache of the file and of the files that include
+        it directly, re-indexes the file, then wires the requirement graph and
         recomputes the test scopes, so the index is whole for this file when
-        the call returns. :meth:`reindex_includers` does the rest.
+        the call returns. :meth:`reindex_includers` does the rest. An indirect
+        includer keeps its compile record, which the manager serves only while
+        no file of its include closure has changed.
+
+        Unless it reads the content the index last read from the file, the call
+        also takes the file's direct includers out of the file cache. It does so
+        too when another pass has already written a later read of the file, whose
+        content it does not compare. Each of them then has no cached parse until
+        it is next written, by :meth:`reindex_includers` as a rule; its symbol
+        and requirement rows stay. In that time :meth:`indexed_parse` and
+        :meth:`check_unchanged_open` have no parse of it to give: the language
+        server leaves its open document out when it publishes includers again,
+        and an open of it takes the full path. A listing that reads only cached
+        files passes it by. An includer pass that stops before it reaches the
+        file leaves the entry absent, so the caller owes another.
 
         Args:
             filepath: The file the event named.
@@ -376,15 +399,20 @@ class ScopeManagerMixin(_ScopeManagerBase):
         if not self.is_current_generation(abs_path, generation):
             return ReindexPass(superseded=True)
 
-        # Invalidate compiler cache for all dirty files
+        # Invalidate the compiler cache of the file and its direct includers
         compiler_mgr = self._get_compiler_manager()
         if compiler_mgr is not None:
-            for f in (abs_path, *self._transitive_includers(abs_path)):
-                compiler_mgr.invalidate(f)
+            compiler_mgr.invalidate_dependents(abs_path, self._include_graph)
 
         outcome = self._reindex_one(abs_path, abs_path, generation)
         if outcome is _FileOutcome.SUPERSEDED:
             return ReindexPass(superseded=True)
+        if outcome is not _FileOutcome.WRITTEN_UNCHANGED:
+            # Not for unchanged content: unless an earlier pass is still owed,
+            # the language server skips the includer pass of such a file, and
+            # that pass is what fills these again.
+            self._cache.invalidate_dependents(abs_path, self._include_graph)
+            self._requirement_graph.invalidate_file(abs_path)
 
         self._wire_requirement_graph()
         self._compute_test_scopes(dirty_files={abs_path})
@@ -461,7 +489,8 @@ class ScopeManagerMixin(_ScopeManagerBase):
         Read from each workspace file's text on disk, not from the include
         graph, which holds no edge into a file that did not exist when its
         includers were read. It reads every workspace file, so it runs only
-        when a file arrives.
+        when a file arrives, and again until a pass over what it found has
+        completed.
 
         Args:
             filepath: A workspace file.
@@ -728,35 +757,12 @@ class ScopeManagerMixin(_ScopeManagerBase):
     def _wire_requirement_graph(self) -> None:
         """Wire requirement graph: populate nodes, then rebuild the wiring edges.
 
-        The READS, DEPENDS_ON and PROPAGATED_FROM edges are rebuilt in one hold
-        of the graph's lock (``rewire``), so a reader never sees them cleared.
+        Both are done in one hold of the graph's lock (``wire_symbols``), so a
+        reader never sees the edges cleared.
         """
-        from lsprotocol.types import SymbolKind
-
-        all_symbols = self._symbol_table.all_symbols()
-        graph = self._requirement_graph
-
-        # Populate ActionNodes from symbol table + requirement references
-        graph.populate_actions_from_symbols(all_symbols)
-
-        # Each protocol's known vars: its existing state vars + the names its
-        # own files' symbols declare
-        known_vars = graph.state_var_names_by_protocol()
-        for sym in all_symbols:
-            if sym.kind in (
-                SymbolKind.Variable,
-                SymbolKind.Function,
-                SymbolKind.Method,
-            ):
-                protocol = graph.protocol_of(sym.file_path or "")
-                known_vars.setdefault(protocol, set()).add(sym.name)
-
-        # Populate StateVarNodes
-        graph.populate_state_vars(known_vars, all_symbols)
-
-        # Clear the stale wiring edges and wire them again, cross-file
-        # propagation included, in one hold of the graph's lock
-        graph.rewire(known_vars, self._include_graph)
+        self._requirement_graph.wire_symbols(
+            self._symbol_table.all_symbols(), self._include_graph
+        )
 
     def _load_requirement_manifests(self) -> None:
         """Load RFC requirement manifests from the workspace and add to the graph."""
@@ -765,7 +771,9 @@ class ScopeManagerMixin(_ScopeManagerBase):
             load_requirement_manifest,
         )
 
-        for path in find_manifests(self._workspace_root):
+        for path in find_manifests(
+            self._workspace_root, exclude_paths=self._resolver.exclude_paths
+        ):
             for req in load_requirement_manifest(path).values():
                 self._requirement_graph.add_rfc_requirement(req)
 

@@ -7,52 +7,46 @@ analysis, and orphan detection.
 
 from __future__ import annotations
 
-import logging
 import os
 import threading
-from collections import defaultdict
-from dataclasses import dataclass, field
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import (
     TYPE_CHECKING,
     Any,
+    Callable,
     Dict,
     FrozenSet,
     Iterable,
+    Iterator,
     List,
     Mapping,
+    NamedTuple,
     Optional,
     Set,
     Tuple,
+    TypeVar,
 )
 
+from ivy_lsp.core.parsing.symbols import (
+    MONITOR_KEYWORDS,
+    is_action,
+    is_state_variable,
+    iter_qualified_rows,
+)
 from ivy_lsp.core.patterns import MIXER_NAME_RE
+from ivy_lsp.infra.observability import get_logger
+from ivy_lsp.infra.utils.linked_folders import Links, linked_protocol_folders
 from ivy_lsp.infra.utils.name_utils import get_last_component
+from ivy_lsp.infra.utils.path_normalize import remap_node_id
+from ivy_lsp.infra.utils.serialization import StalePickleFormat
 
 if TYPE_CHECKING:
+    from ivy_lsp.core.parsing.symbols import IvySymbol
     from ivy_lsp.core.semantic.nodes import RfcRequirement
 
-logger = logging.getLogger(__name__)
-
-# The first word of the detail a monitor's or an ``implement`` block's own symbol
-# carries, named by its target: ``after init`` from Ivy's parser, ``after init {``
-# from the lexer scan (which also writes an ``around`` as ``around``, where the
-# parser's symbol reads ``before``).
-_TARGET_SYMBOL_KEYWORDS = frozenset({"before", "after", "around", "implement"})
-
-
-def _is_target_symbol(sym: Any) -> bool:
-    """Whether *sym* is a monitor's or an ``implement`` block's own symbol.
-
-    Args:
-        sym: A ``Method`` symbol.
-
-    Returns:
-        True when its detail's first word is ``before``, ``after``, ``around``
-        or ``implement``; an action's declaration carries its signature there.
-    """
-    words = (getattr(sym, "detail", None) or "").split(maxsplit=1)
-    return bool(words) and words[0] in _TARGET_SYMBOL_KEYWORDS
+logger = get_logger(__name__)
 
 
 def _covered_exact_ids(requirements: Any, rfc_keys: Set[str]) -> Set[str]:
@@ -95,32 +89,6 @@ def _covered_exact_ids(requirements: Any, rfc_keys: Set[str]) -> Set[str]:
 # ---------------------------------------------------------------------------
 
 
-def write_site_file(source_id: str) -> Optional[str]:
-    """Read the file out of a WRITES edge's source id.
-
-    The id is ``"<file>:<line>:write:<var>"``, as
-    ``RequirementGraph.add_file_requirements`` builds it.
-
-    Args:
-        source_id: A WRITES edge's source id.
-
-    Returns:
-        The file part of the id, or None for an id with no ``:write:`` marker.
-    """
-    # Source format: "filepath:line:write:var_name"
-    write_marker = ":write:"
-    marker_idx = source_id.find(write_marker)
-    if marker_idx < 0:
-        return None
-    # Everything before ":line:write:" is the filepath
-    prefix = source_id[:marker_idx]
-    # Remove the trailing ":line" to get the filepath
-    last_colon = prefix.rfind(":")
-    if last_colon > 0:
-        return prefix[:last_colon]
-    return prefix
-
-
 def node_id(protocol: str, qualified_name: str) -> str:
     """Return the id of an action or a state-variable node.
 
@@ -145,6 +113,8 @@ class GraphSnapshot:
     All query methods operate on the frozen data without needing locks.
     ``compile_found_ids`` names the actions in ``actions`` that only a
     compile found, which a reader answering for one file leaves out.
+    ``write_sites`` and ``dropped_writes`` are the graph's own tables
+    (:class:`RequirementGraph`).
     """
 
     actions: Dict[str, "ActionNode"]
@@ -156,6 +126,10 @@ class GraphSnapshot:
     outgoing: Dict[str, List[Tuple["EdgeType", str]]]
     incoming: Dict[str, List[Tuple["EdgeType", str]]]
     compile_found_ids: FrozenSet[str] = frozenset()
+    write_sites: Dict[Tuple[str, str], List[Tuple[str, int]]] = field(
+        default_factory=dict
+    )
+    dropped_writes: Dict[str, int] = field(default_factory=dict)
 
     def _query_edges(
         self,
@@ -205,6 +179,21 @@ class GraphSnapshot:
             action_name, "incoming", EdgeType.CONSTRAINS, self.requirements
         )
 
+    def get_requirement_counts_for_action(self, action_name: str) -> Dict[str, int]:
+        """Count the requirements constraining an action, by kind.
+
+        Args:
+            action_name: The action's node id.
+
+        Returns:
+            Each requirement kind (``require``, ``ensure``, ...) and how many of
+            the action's requirements have it.
+        """
+        counts: Dict[str, int] = defaultdict(int)
+        for req in self.get_requirements_for_action(action_name):
+            counts[req.kind] += 1
+        return dict(counts)
+
     def get_state_vars_read_by(self, requirement_id: str) -> List["StateVarNode"]:
         """Return state variables read by a requirement."""
         return self._query_edges(
@@ -227,25 +216,6 @@ class GraphSnapshot:
             r for r_id, r in self.rfc_requirements.items() if r_id not in covered_ids
         ]
 
-    def get_coverage_stats(self) -> Dict[str, int]:
-        """Compute covered/uncovered/total RFC requirement counts.
-
-        Counts exact tag matches only (see ``exact_manifest_id``) -- a tag
-        that only resolves via prefix/section expansion (e.g. a bracket
-        tag ``[rfc4271:6]`` matching every ``rfc4271:6.*`` entry) does not
-        count as covering any of them, and a requirement whose every exact
-        witness asserts nothing (``require true``) is demoted. This mirrors
-        ``compute_coverage()`` in ``rfc_annotations.py`` so the two surfaces
-        agree on numbers.
-        """
-        rfc_keys = set(self.rfc_requirements.keys())
-        covered_ids = _covered_exact_ids(self.requirements.values(), rfc_keys)
-        return {
-            "total": len(self.rfc_requirements),
-            "covered": len(covered_ids),
-            "uncovered": len(self.rfc_requirements) - len(covered_ids),
-        }
-
     def get_requirements_sharing_state_var(
         self, var_name: str
     ) -> List["RequirementNode"]:
@@ -255,32 +225,17 @@ class GraphSnapshot:
         )
 
     def get_state_vars_written_by_action(self, action_id: str) -> List["StateVarNode"]:
-        """Return state vars written within the same files as an action's monitors.
+        """Return the state variables an action's body and its monitors assign.
 
-        Correlates WRITES edge source IDs (``filepath:line:write:var``) with
-        the files containing requirements that CONSTRAIN this action.
+        Args:
+            action_id: The action's node id.
+
+        Returns:
+            Each state variable one of its WRITES edges reaches.
         """
-        # Collect files that have requirements for this action
-        action_files: Set[str] = set()
-        for etype, source_id in self.incoming.get(action_id, []):
-            if etype == EdgeType.CONSTRAINS and source_id in self.requirements:
-                action_files.add(self.requirements[source_id].file)
-
-        if not action_files:
-            return []
-
-        # Find WRITES edges whose source ID starts with one of those files
-        written_vars: Set[str] = set()
-        for src, etype, dst in self.edges:
-            if etype != EdgeType.WRITES:
-                continue
-            filepath = write_site_file(src)
-            if filepath is None:
-                continue
-            if filepath in action_files:
-                written_vars.add(dst)
-
-        return [self.state_vars[v] for v in written_vars if v in self.state_vars]
+        return self._query_edges(
+            action_id, "outgoing", EdgeType.WRITES, self.state_vars
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -290,13 +245,13 @@ class GraphSnapshot:
 
 @dataclass
 class RequirementNode:
-    """A require/ensure/assume/assert statement extracted from a monitor body."""
+    """A require/ensure/assume/assert statement, as written in a body of a file."""
 
-    id: str  # "filepath:line" unique key
+    id: str  # "filepath:line:n" unique key, as number_requirements gives it
     kind: str  # "require" | "ensure" | "assume" | "assert"
     formula_text: str
     line: int  # 0-based
-    col: int  # 0-based
+    start_col: int  # 0-based
     file: str  # absolute filepath
     monitor_action: str  # action being monitored (mixee)
     mixin_kind: str  # "before" | "after" | "around" | "implement" | "direct"
@@ -311,6 +266,21 @@ class RequirementNode:
     # instead of silently defaulting to "".
     extraction_tier: str = ""  # "ast" | "lexer" | "regex"
     end_col: int = 0  # 0-based; 0 falls through to _DEFAULT_END_COLUMN at to_lsp()
+    # The ``if``, ``else`` and ``while`` tests around the statement, outermost first,
+    # each {"kind": "if" | "else" | "while", "text": the test as the tier writes a
+    # formula}. An ``else`` holds its ``if``'s test; an ``else if`` is two entries.
+    # None: the tier did not record them.
+    conditions: Optional[List[Dict[str, str]]] = None
+    # What they and the formula's own antecedent demand of ``_generating``, by the
+    # names in generating_sense. None: not recorded.
+    generating_sense: Optional[str] = None
+    # Whether the statement asserts nothing, as is_trivial_formula reads its kind and
+    # its text: only the text ``true`` does so far. Ivy's parser prints ``(true)`` so
+    # too, and the light tiers keep the brackets.
+    trivial: bool = False
+    # The predicate in the normal form its triviality is decided on. None: it was not
+    # reduced to one, as no tier does yet.
+    assertion_expr: Optional[str] = None
 
     def to_dict(self) -> dict:
         """Serialize to a plain dictionary for cross-process transfer."""
@@ -319,13 +289,17 @@ class RequirementNode:
             "kind": self.kind,
             "formula_text": self.formula_text,
             "line": self.line,
-            "col": self.col,
+            "start_col": self.start_col,
             "file": self.file,
             "monitor_action": self.monitor_action,
             "mixin_kind": self.mixin_kind,
             "bracket_tags": list(self.bracket_tags),
             "extraction_tier": self.extraction_tier,
             "end_col": self.end_col,
+            "conditions": self.conditions,
+            "generating_sense": self.generating_sense,
+            "trivial": self.trivial,
+            "assertion_expr": self.assertion_expr,
         }
 
     @classmethod
@@ -336,7 +310,12 @@ class RequirementNode:
         default) so a pre-stamp dict from a stale ``requirements.json``
         raises ``KeyError`` instead of silently defaulting to ``""`` --
         defaulting would fabricate provenance the extractor never recorded
-        and defeat the point of the tier stamp. ``col``, ``bracket_tags``,
+        and defeat the point of the tier stamp. ``conditions``,
+        ``generating_sense`` and ``assertion_expr`` are read strictly too:
+        None says that the tier did not record them, which a dict without the
+        key does not. So is ``trivial``: False says that the statement
+        asserts something. ``start_col`` is required like every key named so
+        far: a row that still calls it ``col`` is refused. ``bracket_tags``
         and ``end_col`` fall back to their dataclass defaults since those
         were already optional/absent in the pre-Task-2 wire format.
         """
@@ -345,19 +324,87 @@ class RequirementNode:
             kind=d["kind"],
             formula_text=d["formula_text"],
             line=d["line"],
-            col=d.get("col", 0),
+            start_col=d["start_col"],
             file=d["file"],
             monitor_action=d["monitor_action"],
             mixin_kind=d["mixin_kind"],
             bracket_tags=list(d.get("bracket_tags", [])),
             extraction_tier=d["extraction_tier"],
             end_col=d.get("end_col", 0),
+            conditions=d["conditions"],
+            generating_sense=d["generating_sense"],
+            trivial=d["trivial"],
+            assertion_expr=d["assertion_expr"],
         )
+
+
+def number_requirements(nodes: List[RequirementNode]) -> List[RequirementNode]:
+    """Give one file's requirements their ids, ``file:line:n``, in place.
+
+    *n* counts, from 0, the requirement statements that start on the line, so two
+    on one line have two ids and an extraction tier that reads both gives each the
+    id every other tier does.
+
+    Args:
+        nodes: The file's requirements, those of one line in source order.
+
+    Returns:
+        *nodes*.
+    """
+    started: Counter = Counter()
+    for node in nodes:
+        node.id = f"{node.file}:{node.line}:{started[node.line]}"
+        started[node.line] += 1
+    return nodes
+
+
+@dataclass(frozen=True)
+class StateWrite:
+    """An assignment, as written in a body of a file.
+
+    Attributes:
+        var: The name it assigns to, as its extraction tier writes a name; whether
+            that is a state variable is the graph's to say.
+        file: The file.
+        line: Its 0-based line.
+        action: The action the body around it belongs to, as a requirement in that
+            body names its ``monitor_action``; ``""`` when it stands in no body.
+    """
+
+    var: str
+    file: str
+    line: int
+    action: str
+
+    def to_dict(self) -> dict:
+        """Return the write as a stored index holds it, under its file's name."""
+        return {"var": self.var, "line": self.line, "action": self.action}
+
+    @classmethod
+    def from_dict(cls, d: dict, file: str) -> "StateWrite":
+        """Read a stored write back; a row without one of the keys raises.
+
+        Args:
+            d: The row :meth:`to_dict` made.
+            file: The file it was stored under.
+
+        Returns:
+            The write.
+        """
+        return cls(var=d["var"], file=file, line=d["line"], action=d["action"])
+
+
+# Why a build counts a write apart (RequirementGraph.dropped_writes).
+OUTSIDE_ACTION = "outside_action"
+NOT_STATE = "not_state"
 
 
 @dataclass
 class StateVarNode:
-    """A state variable (relation, function, individual) in the workspace."""
+    """A state variable: a relation, function, individual, var or parameter.
+
+    :meth:`RequirementGraph.populate_state_vars` says which declarations are.
+    """
 
     id: str  # node_id(protocol, qualified_name)
     name: str  # e.g. "sent_pkt"
@@ -368,14 +415,15 @@ class StateVarNode:
     params: Optional[str] = None  # e.g. "(C:cid, L:quic_packet_type)"
     start_col: int = 0  # 0-based; 0 falls through to line-start
     end_col: int = 0  # 0-based; 0 falls through to _DEFAULT_END_COLUMN at to_lsp()
+    expansion: bool = False  # its row's: the variable is an instance expansion
     protocol: str = field(kw_only=True)  # the protocol the node is named within
 
 
 @dataclass
 class ActionNode:
-    """An action in the workspace: a declared action or a monitor's target.
+    """An action in the workspace: a declared action or a requirement's target.
 
-    Never a mixer action, a relation, a function or a definition
+    Never a monitor's own row, a relation, a function or a definition
     (:meth:`RequirementGraph.populate_actions_from_symbols`).
     """
 
@@ -386,6 +434,7 @@ class ActionNode:
     line: int
     start_col: int = 0  # 0-based; 0 falls through to line-start
     end_col: int = 0  # 0-based; 0 falls through to _DEFAULT_END_COLUMN at to_lsp()
+    expansion: bool = False  # its row's: the action is an instance expansion
     protocol: str = field(kw_only=True)  # the protocol the node is named within
 
 
@@ -403,6 +452,31 @@ class PropertyNode:
     end_col: int = 0  # 0-based; 0 falls through to _DEFAULT_END_COLUMN at to_lsp()
 
 
+_Node = TypeVar("_Node", ActionNode, StateVarNode)
+
+
+class _Spot(NamedTuple):
+    """Where a node's name is declared, or is named by a monitor or a statement."""
+
+    name: str
+    file: str
+    line: int
+    start_col: int = 0
+    end_col: int = 0
+    expansion: bool = False
+
+
+def _declarations(
+    symbols: Iterable["IvySymbol"], admits: Callable[["IvySymbol"], bool]
+) -> Iterator[_Spot]:
+    """Give the spot of each row, at any depth, that *admits* accepts."""
+    for name, row in iter_qualified_rows(symbols):
+        if admits(row):
+            line, start_col, _end_line, end_col = row.range
+            file = row.file_path or ""
+            yield _Spot(name, file, line, start_col, end_col, row.expansion)
+
+
 # ---------------------------------------------------------------------------
 # Edge types
 # ---------------------------------------------------------------------------
@@ -412,7 +486,7 @@ class EdgeType(Enum):
     """Edge types in the requirement dependency graph."""
 
     READS = "reads"  # requirement/property -> state var
-    WRITES = "writes"  # assignment in body -> state var
+    WRITES = "writes"  # action whose body or monitor assigns -> state var
     CONSTRAINS = "constrains"  # requirement -> action (before/after)
     DEPENDS_ON = "depends_on"  # invariant -> axiom (shared state vars)
     PROPAGATED_FROM = "propagated_from"  # cross-file via include chain
@@ -425,9 +499,33 @@ class EdgeType(Enum):
 
 # Bumped whenever RequirementGraph's pickled shape changes incompatibly.
 # __setstate__ rejects any pickle stamped with a different value instead of
-# silently upgrading it -- a stale graph predates the extraction_tier stamp
-# on RequirementNode and must be treated as a fresh index, not patched in.
-REQUIREMENT_GRAPH_FORMAT = 2
+# silently upgrading it -- a stale graph lacks what this engine reads in it
+# (each note below says what) and must be built again, not patched in.
+#
+# 3: a requirement is a statement as written, with the id ``file:line:n``; a graph
+# pickled at 2 names it by its line alone, so two on one line are one, and holds a row
+# for each instance of a module's statement, on the ``instance`` line. A row says which
+# tests enclose the statement and what it demands of ``_generating``.
+#
+# 4: a row says whether its statement asserts nothing, and has a place for the
+# predicate's normal form; one pickled at 3 says neither.
+#
+# 5: a requirement's column is ``start_col``, as on the graph's other nodes; a row
+# pickled at 4 has it as ``col``, so the attribute every reader asks for is missing.
+#
+# 6: a write is an edge from the action whose body holds the assignment, with its places
+# in ``write_sites``; one pickled at 5 has neither, and no action and no state variable.
+#
+# 7: an action and a state variable each say whether they are an instance expansion;
+# none pickled at 6 does, so an expansion would draw the hints that pass over it.
+#
+# 8: an assignment to a map's element or from a call is a WRITES edge on every
+# extraction tier. On the light tiers one to an enclosing object's state is too, and one
+# to a local or a parameter with the name of a state variable is none, each where the
+# same file declares the name. A graph pickled at 7 can lack such edges and hold false
+# ones. The id of an action or a state variable opens with the link's name when its
+# protocol's folder is a link; at 7 with that of the folder the link leads to.
+REQUIREMENT_GRAPH_FORMAT = 8
 
 
 class RequirementGraph:
@@ -457,7 +555,24 @@ class RequirementGraph:
     several files of one protocol declare is one node, which shows the first
     declaration by real path, then the lowest line. The workspace root is
     never pickled: whoever holds the graph gives it one.
+
+    A WRITES edge goes from the action whose body, or whose monitor's body, makes
+    the assignment to the state variable it assigns (:meth:`wire_write_edges`).
+    ``write_sites`` holds where: each edge's two ids and the file and 0-based line
+    of every assignment behind it. An assignment in no body has the id
+    ``file:line:write:variable`` for an action.
+
+    Where the holding process built the graph from is ``built_from``: the stored
+    indexes' merge marks its graph ``"stored_indexes"``, and the light build
+    marks its graph ``"light_build"``. The light build names in
+    ``skipped_protocols`` the protocols whose stored index the merge could not
+    take, and the merge names there each protocol whose folder cannot be read. An
+    unmarked graph's build is not known (``None``). Like the workspace root, both
+    belong to the process that holds the graph and are never pickled.
     """
+
+    built_from: Optional[str] = None
+    skipped_protocols: Tuple[str, ...] = ()
 
     def __init__(self, workspace_root: Optional[str] = None) -> None:
         """Initialize empty graph with lock and adjacency indices.
@@ -476,15 +591,19 @@ class RequirementGraph:
         self.properties: Dict[str, PropertyNode] = {}
         self.rfc_requirements: Dict[str, RfcRequirement] = {}
 
+        self.write_sites: Dict[Tuple[str, str], List[Tuple[str, int]]] = {}
+        # Each file's assignments as read, and how many of them the last wiring
+        # counted apart, by reason.
+        self._writes: Dict[str, List[StateWrite]] = {}
+        self._dropped: Dict[str, Dict[str, int]] = {}
+
         self.edges: List[Tuple[str, EdgeType, str]] = []
         self._edge_set: Set[Tuple[str, EdgeType, str]] = set()
         self._outgoing: Dict[str, List[Tuple[EdgeType, str]]] = defaultdict(list)
         self._incoming: Dict[str, List[Tuple[EdgeType, str]]] = defaultdict(list)
 
-        # Version-stamped cache for get_active_requirements_for_file.
-        # Keyed by (filepath, version); invalidated on any graph mutation.
+        # Counts the graph's mutations (see ``version``).
         self._version: int = 0
-        self._active_reqs_cache: Dict[Tuple[str, int], List[RequirementNode]] = {}
 
         # Versioned snapshot cache – avoids rebuilding identical snapshots
         # when no mutations have occurred between consecutive reads.
@@ -508,8 +627,8 @@ class RequirementGraph:
         Compile-found actions belong to the compile results of the server
         that holds the graph, so a stored graph holds the parsed actions only;
         the cached snapshot, which holds the union, is not stored either. Nor
-        is the workspace root and what was read from it: they belong to the
-        process that holds the graph.
+        is the workspace root and what was read from it, nor where the graph
+        was built from: they belong to the process that holds the graph.
         """
         state = self.__dict__.copy()
         del state["_lock"]
@@ -522,6 +641,8 @@ class RequirementGraph:
             "_compile_found",
             "_compile_ids",
             "_successor",
+            "built_from",
+            "skipped_protocols",
             *self._PROTOCOL_READING,
         ):
             state.pop(name, None)
@@ -533,15 +654,19 @@ class RequirementGraph:
         """Rebuild the RLock after deserialization.
 
         Rejects a state stamped with a stale ``_format`` instead of
-        silently accepting it: an old-format pickle predates the
-        extraction_tier stamp on RequirementNode and must be treated as
-        a fresh index, not upgraded in place (no backward-compat shim).
+        silently accepting it: an old-format pickle lacks what this engine
+        reads in it and must be built again, not upgraded in place (no
+        backward-compat shim).
         The caller (``_load_pickle`` in ``workspace/context.py``) already
         catches broad ``Exception`` and returns ``None``, so raising here
         is sufficient to make a stale pickle behave like a missing one.
+
+        Raises:
+            StalePickleFormat: If the state's format stamp is missing or
+                different; the loader names the pickle ``stale`` by this type.
         """
         if state.get("_format") != REQUIREMENT_GRAPH_FORMAT:
-            raise ValueError(
+            raise StalePickleFormat(
                 "Stale RequirementGraph pickle format: expected "
                 f"{REQUIREMENT_GRAPH_FORMAT!r}, got {state.get('_format')!r}"
             )
@@ -557,14 +682,16 @@ class RequirementGraph:
     # The attributes _set_protocol_reading sets: never pickled.
     _PROTOCOL_READING = (
         "_naming_root",
-        "_protocol_dirs",
+        "_protocol_folders",
         "_protocol_by_path",
         "_real_paths",
     )
 
     def _set_protocol_reading(self, workspace_root: Optional[str]) -> None:
         self._naming_root: Optional[str] = workspace_root
-        self._protocol_dirs: Optional[List[str]] = None
+        # The protocols' real folders and the links among them, None until read. One
+        # value: a reader without the lock never meets the one without the other.
+        self._protocol_folders: Optional[Tuple[List[str], Links]] = None
         self._protocol_by_path: Dict[str, str] = {}
         self._real_paths: Dict[str, str] = {}
 
@@ -581,13 +708,20 @@ class RequirementGraph:
         with self._lock:
             self._set_protocol_reading(workspace_root)
 
+    @property
+    def version(self) -> int:
+        """Monotonic version counter; incremented on every mutation."""
+        with self._lock:
+            return self._version
+
     def protocol_of(self, path: str) -> str:
         """Return the protocol a file belongs to.
 
         The protocol directory under ``protocol-testing/`` that holds the
-        file, else the workspace root's own name (``protocol_of_file``); ``""``
-        when the graph has no workspace root. The protocol directories are
-        listed once per root, and each path is read once.
+        file, by its name there when it is a link, else the workspace root's own
+        name (``protocol_of_file``); ``""`` when the graph has no workspace root.
+        The protocol directories and the links among them are listed once per
+        root, and each path is read once.
 
         Args:
             path: The file's path.
@@ -605,9 +739,13 @@ class RequirementGraph:
                 real_protocol_directories,
             )
 
-            if self._protocol_dirs is None:
-                self._protocol_dirs = real_protocol_directories(self._naming_root)
-            protocol = protocol_of_file(self._naming_root, path, self._protocol_dirs)
+            folders = self._protocol_folders
+            if folders is None:
+                folders = self._protocol_folders = (
+                    real_protocol_directories(self._naming_root),
+                    linked_protocol_folders(self._naming_root),
+                )
+            protocol = protocol_of_file(self._naming_root, path, *folders)
             self._protocol_by_path[path] = protocol
         return protocol
 
@@ -650,11 +788,81 @@ class RequirementGraph:
             self._real_paths[path] = real
         return (real, line, col)
 
+    def make_relative(self, base_dir: str) -> None:
+        """Name every file by its path from *base_dir*, as a stored index does.
+
+        An action's and a state variable's id names no file, so it stays. The
+        reader of the index puts the files back in place
+        (:meth:`~ivy_lsp.core.analysis.test_scope.ScopedRequirementModel.remap_paths`).
+
+        Args:
+            base_dir: The protocol's folder, named as the graph's files name it.
+        """
+        with self._lock:
+            self._rename_files(lambda path: os.path.relpath(path, base_dir))
+
+    def _rename_files(self, name_of: Callable[[str], str]) -> None:
+        """Rename the file of every node, write and edge; caller holds the lock."""
+        # An edge end or a writer says no file, so each is looked up by its old id.
+        ids: Dict[str, str] = {}
+
+        def rename(old_id: str, file: str) -> str:
+            ids[old_id] = remap_node_id(old_id, file, name_of(file))
+            return ids[old_id]
+
+        # Node IDs open with the file: "filepath:line:n", "filepath:line"
+        for collection in (self.requirements, self.properties):
+            nodes = list(collection.values())
+            collection.clear()
+            for node in nodes:
+                node.id = rename(node.id, node.file)
+                node.file = name_of(node.file)
+                collection[node.id] = node
+
+        for named in (self.actions, self.state_vars):
+            for named_node in named.values():
+                if named_node.file:
+                    named_node.file = name_of(named_node.file)
+
+        self._writes = {
+            name_of(file): [replace(write, file=name_of(file)) for write in writes]
+            for file, writes in self._writes.items()
+        }
+        self._dropped = {name_of(file): n for file, n in self._dropped.items()}
+        # A writer that is no action is a place in the file of its sites.
+        self.write_sites = {
+            (rename(writer, sites[0][0]), var): [
+                (name_of(file), line) for file, line in sites
+            ]
+            for (writer, var), sites in self.write_sites.items()
+        }
+        self.edges = [
+            (ids.get(src, src), etype, ids.get(tgt, tgt))
+            for src, etype, tgt in self.edges
+        ]
+        self._edge_set = set(self.edges)
+        self._rebuild_adjacency()
+        self._version += 1
+
     # -- Mutation -----------------------------------------------------------
 
     def add_requirement(self, node: RequirementNode) -> None:
-        """Add a requirement node to the graph."""
+        """Add a requirement node to the graph, unless its id is already there.
+
+        An id names one written statement, so a second node of an id is a
+        producer's fault: the first is kept and a warning names the id. A file read
+        again is removed first (:meth:`remove_file`).
+
+        Args:
+            node: The requirement.
+        """
         with self._lock:
+            if node.id in self.requirements:
+                logger.warning(
+                    "Requirement %s is already in the graph; the first is kept",
+                    node.id,
+                )
+                return
             self.requirements[node.id] = node
             self._version += 1
 
@@ -670,18 +878,6 @@ class RequirementGraph:
             self.actions[node.id] = node
             self._compile_ids.discard(node.id)
             self._version += 1
-
-    def add_action_if_absent(self, node: ActionNode) -> None:
-        """Add a parsed action unless a parsed action of its id is present.
-
-        A compile-found action of that id gives way to it (atomic
-        check-and-write).
-        """
-        with self._lock:
-            if node.id not in self.actions or node.id in self._compile_ids:
-                self.actions[node.id] = node
-                self._compile_ids.discard(node.id)
-                self._version += 1
 
     def add_property(self, node: PropertyNode) -> None:
         """Add a property node to the graph."""
@@ -715,14 +911,16 @@ class RequirementGraph:
         a single protocol's graph, which silently hides every other
         protocol's requirements.
 
-        Requirement ids are ``filepath:line`` and an action's or a state
+        Requirement ids are ``filepath:line:n`` and an action's or a state
         variable's id names its protocol (``node_id``), so two protocols that
         declare one qualified name keep both nodes; an id both graphs hold is
-        one protocol's node, and the last merge wins, matching ``add_*``
-        replace semantics.
+        one protocol's node, and the last merge wins, except a requirement's: the
+        first is kept, with a warning when the two differ
+        (:meth:`add_requirement`).
         Edges are deduplicated, so merging the same graph twice is safe.
         Only *other*'s parsed actions are merged: its compile-found actions
-        belong to its own compile results.
+        belong to its own compile results. A file's assignments and what the wiring
+        of *other* made of them come along whole.
 
         Args:
             other: Graph to merge in. Its lock is deliberately NOT acquired --
@@ -730,7 +928,9 @@ class RequirementGraph:
                 which holds for a deserialized offline graph.
         """
         with self._lock:
-            self.requirements.update(other.requirements)
+            for rid, req in other.requirements.items():
+                if self.requirements.get(rid) != req:
+                    self.add_requirement(req)
             self.state_vars.update(other.state_vars)
             for aid, node in other.actions.items():
                 if aid not in other._compile_ids:
@@ -738,6 +938,11 @@ class RequirementGraph:
                     self._compile_ids.discard(aid)
             self.properties.update(other.properties)
             self.rfc_requirements.update(other.rfc_requirements)
+            self._writes.update(other._writes)
+            self._dropped.update(other._dropped)
+            for pair, sites in other.write_sites.items():
+                held = self.write_sites.setdefault(pair, [])
+                held.extend(site for site in sites if site not in held)
             for edge in other.edges:
                 if edge in self._edge_set:
                     continue
@@ -756,6 +961,9 @@ class RequirementGraph:
         places the node again under the same id with its edges in place; one
         into a node the file no longer declares stays until its own file is
         re-indexed.
+
+        A WRITES edge goes with its last assignment instead: one from an action
+        declared here stays while another file's monitor of it assigns the variable.
 
         A compile-found action filed under the file stays: it belongs to the
         test's latest compile, not to its parse. A parsed action removed here
@@ -784,21 +992,40 @@ class RequirementGraph:
                     removed_ids.add(vid)
                     del self.state_vars[vid]
 
-            # Also collect synthetic write-edge source IDs for this file.
-            # Write edges use IDs like "filepath:line:write:var" that aren't
-            # stored as nodes, so they must be identified from the edge list.
-            prefix = target_filepath + ":"
-            for s, etype, _d in self.edges:
-                if etype == EdgeType.WRITES and s.startswith(prefix):
-                    removed_ids.add(s)
+            unwritten = self._forget_writes(target_filepath)
 
-            if not removed_ids:
+            if not removed_ids and not unwritten:
                 return
 
-            self.edges = [(s, t, d) for s, t, d in self.edges if s not in removed_ids]
+            def stays(edge: Tuple[str, EdgeType, str]) -> bool:
+                source, edge_type, target = edge
+                if edge_type == EdgeType.WRITES:
+                    if (source, target) in self.write_sites:
+                        return True
+                    if (source, target) in unwritten:
+                        return False
+                return source not in removed_ids
+
+            self.edges = [edge for edge in self.edges if stays(edge)]
             self._edge_set = set(self.edges)
             self._rebuild_adjacency()
             self._version += 1
+
+    def _forget_writes(self, filepath: str) -> Set[Tuple[str, str]]:
+        """Drop one file's assignments; return the pairs that hold none any more."""
+        self._dropped.pop(filepath, None)
+        if not self._writes.pop(filepath, None):
+            return set()
+        gone: Set[Tuple[str, str]] = set()
+        for pair, sites in self.write_sites.items():
+            kept = [site for site in sites if site[0] != filepath]
+            if kept:
+                sites[:] = kept
+            else:
+                gone.add(pair)
+        for pair in gone:
+            del self.write_sites[pair]
+        return gone
 
     # -- Compile-found actions ----------------------------------------------
 
@@ -889,7 +1116,7 @@ class RequirementGraph:
     def _put_compile_set(
         self, test_file: str, order: Optional[int], nodes: Dict[str, ActionNode]
     ) -> bool:
-        """Store one test's set unless the stored one is newer; caller holds the lock."""
+        """Store one test's set unless a newer one is stored; caller holds the lock."""
         current = self._compile_found.get(test_file)
         if (
             current is not None
@@ -929,19 +1156,29 @@ class RequirementGraph:
         self,
         filepath: str,
         reqs: List[RequirementNode],
-        writes: Optional[List[Tuple[str, str, int]]] = None,
+        writes: Optional[List[StateWrite]] = None,
     ) -> None:
         """Bulk-add requirements from a single file and wire their edges.
 
-        A requirement's CONSTRAINS edge reaches its own protocol's action, and
-        a write's WRITES edge its own file's protocol's state variable. Once
+        A requirement's CONSTRAINS edge reaches its own protocol's action. Once
         manifests are loaded, the file's requirements also get their COVERS
-        edges (:meth:`wire_coverage_edges`), and no other requirement does.
+        edges (:meth:`wire_coverage_edges`), and no other requirement does. The
+        writes get their edges to the state variables the graph has now; the next
+        wiring places them all again (:meth:`wire_write_edges`).
+
+        Args:
+            filepath: The file; what the graph held of it goes first.
+            reqs: Its requirements.
+            writes: Its assignments.
         """
         with self._lock:
             # Clear stale nodes/edges from previous index of this file.
             # remove_file() also acquires self._lock (RLock), safe re-entrantly.
+            # The state variables on the file stay until the next wiring reads
+            # which ones are declared (populate_state_vars).
+            on_file = {v.id: v for v in self.state_vars.values() if v.file == filepath}
             self.remove_file(filepath)
+            self.state_vars.update(on_file)
 
             for req in reqs:
                 self.add_requirement(req)
@@ -955,13 +1192,69 @@ class RequirementGraph:
                 self.wire_coverage_edges(reqs)
 
             if writes:
-                for var_name, filepath_w, line in writes:
-                    write_id = f"{filepath_w}:{line}:write:{var_name}"
-                    self.add_edge(
-                        write_id,
-                        EdgeType.WRITES,
-                        self.node_id_for(filepath_w, var_name),
-                    )
+                self._writes[filepath] = list(writes)
+                self._place_writes(filepath, self.state_var_names_by_protocol())
+
+    def wire_write_edges(self, known_vars: Mapping[str, Set[str]]) -> None:
+        """Place every file's assignments as WRITES edges, afresh.
+
+        An assignment writes the state variable its target names, or the longest
+        prefix of it that is one, a map's brackets being one step
+        (:func:`~ivy_lsp.core.analysis.formula_analyzer.match_state_var`), in its
+        file's own protocol. One to anything else, a local (``loc:x``) or a parameter
+        (``fml:x``), makes no edge and is counted (:attr:`dropped_writes`). A light
+        tier names the target as Ivy's parser does only where the same file declares
+        the name: another, such as a parameter that an included file declares, stays
+        as it is written, and can so be taken for a state variable. It names what a
+        module's body assigns by the module, the parser by each instance.
+
+        Args:
+            known_vars: Each protocol's state variables' qualified names.
+        """
+        with self._lock:
+            self.edges = [e for e in self.edges if e[1] != EdgeType.WRITES]
+            self._edge_set = set(self.edges)
+            self._rebuild_adjacency()
+            self.write_sites = {}
+            self._version += 1
+            for filepath in self._writes:
+                self._place_writes(filepath, known_vars)
+
+    def _place_writes(self, filepath: str, known_vars: Mapping[str, Set[str]]) -> None:
+        """Add one file's WRITES edges and their sites, and count the rest."""
+        from ivy_lsp.core.analysis.formula_analyzer import match_state_var
+
+        protocol = self.protocol_of(filepath)
+        known = known_vars.get(protocol, set())
+        dropped = {OUTSIDE_ACTION: 0, NOT_STATE: 0}
+        for write in self._writes[filepath]:
+            var = match_state_var(write.var, known)
+            if var is None:
+                dropped[NOT_STATE] += 1
+                continue
+            if write.action:
+                writer = node_id(protocol, write.action)
+            else:
+                dropped[OUTSIDE_ACTION] += 1
+                writer = f"{filepath}:{write.line}:write:{write.var}"
+            pair = (writer, node_id(protocol, var))
+            self.write_sites.setdefault(pair, []).append((filepath, write.line))
+            self.add_edge(writer, EdgeType.WRITES, pair[1])
+        self._dropped[filepath] = dropped
+
+    @property
+    def dropped_writes(self) -> Dict[str, int]:
+        """How many assignments tie no action to a state variable, by reason.
+
+        ``not_state``: the target names no state variable, so there is no edge.
+        ``outside_action``: it stands in no body, so its edge starts at its own
+        place in the text.
+        """
+        with self._lock:
+            return {
+                reason: sum(counts[reason] for counts in self._dropped.values())
+                for reason in (OUTSIDE_ACTION, NOT_STATE)
+            }
 
     def wire_state_var_edges(self, known_vars: Mapping[str, Set[str]]) -> None:
         """Wire READS edges from requirements/properties to state vars.
@@ -1020,7 +1313,7 @@ class RequirementGraph:
     def wire_coverage_edges(
         self, requirements: Optional[Iterable[RequirementNode]] = None
     ) -> None:
-        """Match bracket_tags on RequirementNodes to rfc_requirements keys, add COVERS edges.
+        """Match RequirementNodes' bracket_tags to rfc_requirements; add COVERS edges.
 
         Every stored tag is an RFC tag, which names its document itself, so
         each is matched against every loaded key with
@@ -1031,7 +1324,7 @@ class RequirementGraph:
 
         Deliberately left on prefix/section-expansion semantics, unlike the
         exact-match-only counting in ``get_coverage_stats()`` /
-        ``get_uncovered_requirements()`` above and ``compute_coverage()`` in
+        ``get_uncovered_requirements()`` below and ``compute_coverage()`` in
         ``rfc_annotations.py``. A COVERS edge is a navigational "this
         requirement construct plausibly relates to this RFC entry" hint,
         not a coverage claim -- no code path here counts these edges to
@@ -1069,7 +1362,9 @@ class RequirementGraph:
             self._version += 1
 
     def rewire(self, known_vars: Mapping[str, Set[str]], include_graph: Any) -> None:
-        """Rebuild the READS, DEPENDS_ON and PROPAGATED_FROM edges in one lock hold.
+        """Rebuild every edge that needs the whole graph's nodes, in one lock hold.
+
+        They are the READS, WRITES, DEPENDS_ON and PROPAGATED_FROM edges.
 
         A reader that takes the graph's lock (a query or :meth:`snapshot`)
         sees every one of these edges as they were before the call or as they
@@ -1080,169 +1375,165 @@ class RequirementGraph:
             known_vars: Each protocol's state variables' qualified names
                 (:meth:`wire_state_var_edges`).
             include_graph: The include graph the PROPAGATED_FROM edges follow
-                (:meth:`wire_propagation_edges`).
+                (:meth:`wire_propagation_edges`); None wires none.
         """
         with self._lock:
-            self.clear_wiring_edges()
+            self.wire_write_edges(known_vars)
             self.wire_state_var_edges(known_vars)
             self.wire_dependency_edges()
-            self.wire_propagation_edges(include_graph)
+            if include_graph is not None:
+                self.wire_propagation_edges(include_graph)
 
-    def populate_actions_from_symbols(self, symbols: List[Any]) -> None:
-        """Create ActionNodes from symbol table entries.
+    def populate_actions_from_symbols(self, symbols: Iterable["IvySymbol"]) -> None:
+        """Make a node of every declared action, and of every target left over.
 
-        A Method symbol names an action within its file's protocol: an
-        action's declaration, or the symbol a monitor (``before``, ``after``,
-        ``around``) or an ``implement`` block gives its target. A Function
-        symbol is state or a pure function (a relation, function, definition
-        or derived) and makes no node, nor does a mixer action, the action
-        Ivy's parser makes of each such block (``patterns.MIXER_NAME_RE``).
+        A declared action is a row, at any depth, that
+        :func:`~ivy_lsp.core.parsing.symbols.is_action` accepts; its node is named by
+        the whole dotted name, within its file's protocol. A name several rows of one
+        protocol declare is one node, on the lowest declaration
+        (:meth:`declaration_key`), whatever order *symbols* holds them in; it replaces
+        a node of that id that shows another declaration.
 
-        A name several symbols of one protocol declare is one node. A
-        declaration outranks a monitor's or an ``implement`` block's symbol,
-        which places its target's node only when no declaration of the target
-        is among *symbols*: a nested action has no top-level declaration
-        symbol, so its monitor is its only anchor. Within a rank the node is on
-        the lowest declaration (:meth:`declaration_key`), whatever order
-        *symbols* holds them in, and it replaces a node of that id that shows
-        another declaration, a monitor target's included. The roles are told
-        apart by each symbol's kind, name and detail, until the symbols carry
-        the keyword that declares them.
+        A target that no row declares gets a node too, so ``init`` is an action. The
+        top-level row of a monitor or an ``implement`` block is named by its target and
+        places it; one inside another row places nothing, for the lexer scan names it
+        from the bodies around it. A target with no such row is placed by the
+        lowest requirement for it, else by the lowest assignment in a monitor of it, in
+        that statement's own protocol, so every CONSTRAINS edge reaches a node and
+        every WRITES edge of an action starts at one. A later call moves its node to
+        the place it then finds.
 
-        Also creates nodes from monitor_action references in existing
-        requirements to ensure every CONSTRAINS target has a corresponding
-        ActionNode, in the requirement's own protocol: a target still absent
-        gets the lowest monitoring requirement's file and line. Both kinds are
-        parsed actions, so each replaces a compile-found action of its id.
+        All of these are parsed actions, so each replaces a compile-found action of its
+        id. A target's node declares nothing: an orphan requirement is judged against
+        the semantic model's declarations instead
+        (:mod:`ivy_lsp.core.analysis.orphan_basis`).
+
+        Args:
+            symbols: The files' top-level rows, each with its children.
         """
-        from lsprotocol.types import SymbolKind
-
+        rows = list(symbols)
         with self._lock:
-            declared: Dict[str, Tuple[Tuple[int, str, int, int], ActionNode]] = {}
-            for sym in symbols:
-                if sym.kind != SymbolKind.Method or MIXER_NAME_RE.search(sym.name):
-                    continue
-                # IvySymbol.range is (start_line, start_col, end_line, end_col).
-                sym_range = sym.range if sym.range else None
-                file = sym.file_path or ""
-                line = sym_range[0] if sym_range else 0
-                start_col = sym_range[1] if sym_range else 0
-                # A declaration (rank 0) outranks a target's symbol (rank 1).
-                ranked = (int(_is_target_symbol(sym)),) + self.declaration_key(
-                    file, line, start_col
-                )
-                aid = self.node_id_for(file, sym.name)
-                if aid in declared and declared[aid][0] <= ranked:
-                    continue
-                declared[aid] = (
-                    ranked,
-                    ActionNode(
-                        id=aid,
-                        name=get_last_component(sym.name),
-                        qualified_name=sym.name,
-                        file=file,
-                        line=line,
-                        start_col=start_col,
-                        end_col=sym_range[3] if sym_range else 0,
-                        protocol=self.protocol_of(file),
-                    ),
-                )
-            for aid, (_ranked, node) in declared.items():
+            declared = self._lowest(_declarations(rows, is_action))
+            for aid, spot in declared.items():
+                node = self._node_at(ActionNode, aid, spot)
                 if aid in self._compile_ids or self.actions.get(aid) != node:
                     self.add_action(node)
 
-            targets: Dict[str, Tuple[Tuple[str, int, int], RequirementNode]] = {}
-            for req in self.requirements.values():
-                if not req.monitor_action:
-                    continue
-                aid = self.node_id_for(req.file, req.monitor_action)
-                if aid in self.actions and aid not in self._compile_ids:
-                    continue
-                key = self.declaration_key(req.file, req.line, req.col)
-                if aid not in targets or key < targets[aid][0]:
-                    targets[aid] = (key, req)
-            for aid, (_key, req) in targets.items():
-                self.add_action(
-                    ActionNode(
-                        id=aid,
-                        name=get_last_component(req.monitor_action),
-                        qualified_name=req.monitor_action,
-                        file=req.file,
-                        line=req.line,
-                        # No symbol available for monitor_action references;
-                        # leave start_col/end_col at default 0.
-                        protocol=self.protocol_of(req.file),
-                    )
+            monitors = (
+                _Spot(
+                    row.name,
+                    row.file_path or "",
+                    row.range[0],
+                    row.range[1],
+                    row.range[3],
                 )
+                for row in rows
+                if row.decl_keyword in MONITOR_KEYWORDS
+                and not MIXER_NAME_RE.match(row.name)
+            )
+            targets = (
+                # No symbol available for monitor_action references;
+                # leave start_col/end_col at default 0.
+                _Spot(req.monitor_action, req.file, req.line)
+                for req in self.requirements.values()
+                if req.monitor_action
+            )
+            writers = (
+                _Spot(write.action, write.file, write.line)
+                for writes in self._writes.values()
+                for write in writes
+                if write.action
+            )
+            placed = set(declared)
+            for spots in (monitors, targets, writers):
+                for aid, spot in self._lowest(spots).items():
+                    if aid in placed:
+                        continue
+                    placed.add(aid)
+                    node = self._node_at(ActionNode, aid, spot)
+                    if aid in self._compile_ids or self.actions.get(aid) != node:
+                        self.add_action(node)
 
-    def populate_state_vars(
-        self, known_vars: Mapping[str, Set[str]], symbols: List[Any]
-    ) -> None:
-        """Create StateVarNodes from each protocol's known variable names.
+    def populate_state_vars(self, symbols: Iterable["IvySymbol"]) -> None:
+        """Make the state-variable nodes exactly those *symbols* declare.
 
-        Each name of ``known_vars[protocol]`` is a node of that protocol. Its
-        file and line come from the lowest Variable or Field symbol of that
-        protocol and name (:meth:`declaration_key`), whatever order *symbols*
-        holds them in, and replace a node of that id that shows another
-        declaration; a name no such symbol declares gets a node with no file
-        when it has none.
+        A state variable is a row, at any depth, that
+        :func:`~ivy_lsp.core.parsing.symbols.is_state_variable` accepts. Its node is
+        named by the whole dotted name, within its file's protocol; a name several
+        rows of one protocol declare is one node, on the lowest declaration
+        (:meth:`declaration_key`). A node that no row declares any more goes.
 
         Args:
-            known_vars: Each protocol's state variables' qualified names.
-            symbols: The symbol table's symbols.
+            symbols: The files' top-level rows, each with its children.
         """
-        from lsprotocol.types import SymbolKind
-
         with self._lock:
-            declared: Dict[str, Tuple[Tuple[str, int, int], Any]] = {}
-            for sym in symbols:
-                if sym.kind not in (SymbolKind.Variable, SymbolKind.Field):
-                    continue
-                sym_range = sym.range if sym.range else None
-                file = sym.file_path or ""
-                key = self.declaration_key(
-                    file,
-                    sym_range[0] if sym_range else 0,
-                    sym_range[1] if sym_range else 0,
-                )
-                vid = self.node_id_for(file, sym.name)
-                if vid not in declared or key < declared[vid][0]:
-                    declared[vid] = (key, sym)
+            declared = self._lowest(_declarations(symbols, is_state_variable))
+            nodes = {
+                vid: self._node_at(StateVarNode, vid, spot)
+                for vid, spot in declared.items()
+            }
+            if nodes != self.state_vars:
+                self.state_vars = nodes
+                self._version += 1
 
-            for protocol, names in known_vars.items():
-                for var_name in names:
-                    vid = node_id(protocol, var_name)
-                    current = self.state_vars.get(vid)
-                    found = declared.get(vid)
-                    if found is None:
-                        if current is None:
-                            self.add_state_var(
-                                StateVarNode(
-                                    id=vid,
-                                    name=get_last_component(var_name),
-                                    qualified_name=var_name,
-                                    file="",
-                                    line=0,
-                                    is_relation=False,
-                                    protocol=protocol,
-                                )
-                            )
-                        continue
-                    sym = found[1]
-                    sym_range = sym.range if sym.range else None
-                    node = StateVarNode(
-                        id=vid,
-                        name=get_last_component(var_name),
-                        qualified_name=var_name,
-                        file=sym.file_path or "",
-                        line=sym_range[0] if sym_range else 0,
-                        is_relation=False,
-                        start_col=sym_range[1] if sym_range else 0,
-                        end_col=sym_range[3] if sym_range else 0,
-                        protocol=protocol,
-                    )
-                    if current != node:
-                        self.add_state_var(node)
+    def _lowest(self, spots: Iterable[_Spot]) -> Dict[str, _Spot]:
+        """Give each node id its lowest spot (:meth:`declaration_key`)."""
+        lowest: Dict[str, Tuple[Tuple[str, int, int], _Spot]] = {}
+        for spot in spots:
+            nid = self.node_id_for(spot.file, spot.name)
+            key = self.declaration_key(spot.file, spot.line, spot.start_col)
+            if nid not in lowest or key < lowest[nid][0]:
+                lowest[nid] = (key, spot)
+        return {nid: spot for nid, (_key, spot) in lowest.items()}
+
+    def _node_at(self, kind: Callable[..., _Node], nid: str, spot: _Spot) -> _Node:
+        """Make the action or the state variable *nid* that *spot* names.
+
+        It keeps the row's mark of an instance expansion (``expansion``).
+        """
+        return kind(
+            id=nid,
+            name=get_last_component(spot.name),
+            qualified_name=spot.name,
+            file=spot.file,
+            line=spot.line,
+            start_col=spot.start_col,
+            end_col=spot.end_col,
+            expansion=spot.expansion,
+            protocol=self.protocol_of(spot.file),
+        )
+
+    def wire_symbols(
+        self, symbols: Iterable["IvySymbol"], include_graph: Any = None
+    ) -> None:
+        """Make the graph's nodes and wiring from the files' rows, in one lock hold.
+
+        Every build of a requirement graph ends with this call, so they all read
+        one set of actions and state variables and wire them one way: a Language
+        Server's index, the build an MCP process makes from the sources, and a stored
+        index's. Call it once every file's requirements are in.
+
+        Args:
+            symbols: The files' top-level rows, each with its children.
+            include_graph: The include graph the PROPAGATED_FROM edges follow, or None
+                for a graph that holds none.
+        """
+        rows = list(symbols)
+        with self._lock:
+            self.populate_actions_from_symbols(rows)
+            self.populate_state_vars(rows)
+            self.rewire(self.state_var_names_by_protocol(), include_graph)
+            dropped = self.dropped_writes
+            logger.info(
+                "Requirement graph wired: %d actions, %d state variables, %d pairs of "
+                "a writer and a variable; %d writes to no state variable, "
+                "%d in no action",
+                len(self.actions),
+                len(self.state_vars),
+                len(self.write_sites),
+                dropped[NOT_STATE],
+                dropped[OUTSIDE_ACTION],
+            )
 
     def wire_propagation_edges(self, include_graph: Any) -> None:
         """Wire PROPAGATED_FROM edges for cross-file requirement propagation.
@@ -1263,8 +1554,7 @@ class RequirementGraph:
         that only resolves via prefix/section expansion does not count as
         covering any of the requirements it expands to, and a requirement
         whose every exact witness asserts nothing is demoted. This mirrors
-        ``compute_coverage()`` in ``rfc_annotations.py`` and
-        ``GraphSnapshot.get_coverage_stats()`` above so all three surfaces
+        ``compute_coverage()`` in ``rfc_annotations.py`` so the two surfaces
         agree on numbers.
         """
         with self._lock:
@@ -1349,6 +1639,8 @@ class RequirementGraph:
                 outgoing={k: list(v) for k, v in self._outgoing.items()},
                 incoming={k: list(v) for k, v in self._incoming.items()},
                 compile_found_ids=frozenset(self._compile_ids),
+                write_sites={pair: list(at) for pair, at in self.write_sites.items()},
+                dropped_writes=self.dropped_writes,
             )
             self._cached_snapshot = snap
             self._cached_snapshot_version = self._version
@@ -1408,46 +1700,6 @@ class RequirementGraph:
             var_name, "incoming", EdgeType.READS, self.requirements
         )
 
-    def get_properties_depending_on_axiom(self, axiom_id: str) -> List[PropertyNode]:
-        """Return properties that depend on *axiom_id*."""
-        return self._query_edges(
-            axiom_id, "incoming", EdgeType.DEPENDS_ON, self.properties
-        )
-
-    def get_active_requirements_for_file(
-        self, filepath: str, include_graph: Any
-    ) -> List[RequirementNode]:
-        """Return requirements active in *filepath* (own + transitive includes).
-
-        Results are cached by ``(filepath, self._version)``; any graph
-        mutation bumps the version and implicitly invalidates all entries.
-        """
-        with self._lock:
-            cache_key = (filepath, self._version)
-            cached = self._active_reqs_cache.get(cache_key)
-            if cached is not None:
-                return cached
-
-            active_files = {filepath}
-            active_files |= include_graph.get_transitive_includes(filepath)
-            result = [r for r in self.requirements.values() if r.file in active_files]
-
-            # Keep cache bounded to avoid unbounded memory growth.
-            if len(self._active_reqs_cache) > 200:
-                self._active_reqs_cache.clear()
-            self._active_reqs_cache[cache_key] = result
-            return result
-
-    def get_impact_of_state_var_change(
-        self, var_name: str
-    ) -> Dict[str, List[RequirementNode]]:
-        """Return a dict mapping file paths to requirements reading *var_name*."""
-        with self._lock:
-            by_file: Dict[str, List[RequirementNode]] = defaultdict(list)
-            for req in self.get_requirements_sharing_state_var(var_name):
-                by_file[req.file].append(req)
-            return dict(by_file)
-
     def get_requirement_counts_for_action(self, action_name: str) -> Dict[str, int]:
         """Return counts by kind for requirements constraining *action_name*."""
         with self._lock:
@@ -1455,11 +1707,6 @@ class RequirementGraph:
             for req in self.get_requirements_for_action(action_name):
                 counts[req.kind] += 1
             return dict(counts)
-
-    def get_all_requirements_in_file(self, filepath: str) -> List[RequirementNode]:
-        """Return all requirements defined in *filepath*."""
-        with self._lock:
-            return [r for r in self.requirements.values() if r.file == filepath]
 
     def state_var_names_by_protocol(self) -> Dict[str, Set[str]]:
         """Return each protocol's state variables' qualified names."""

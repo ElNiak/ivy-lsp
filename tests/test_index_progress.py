@@ -186,7 +186,7 @@ def test_the_milestone_counts_scanned_files_not_the_cache(tmp_path, caplog):
     """``Indexed 500 of 646 files`` was the file cache capacity (500), not the scan."""
     from ivy_lsp.lsp.server import IvyLanguageServer
 
-    _, resolver = _workspace(tmp_path, 8)
+    files, resolver = _workspace(tmp_path, 8)
     server = IvyLanguageServer()
     server._parser = FallbackOnlyParser()
     server._workspace_context = None
@@ -195,13 +195,14 @@ def test_the_milestone_counts_scanned_files_not_the_cache(tmp_path, caplog):
         patch.object(
             workspace_indexer, "FileCache", functools.partial(FileCache, max_size=3)
         ),
-        patch.object(server, "_make_progress_callback", return_value=None),
+        patch.object(server, "make_progress_callback", return_value=None),
         patch.object(server, "window_log_message"),
         patch.object(server, "window_show_message"),
         patch.object(server, "_send_model_ready_notification"),
     ):
         assert server._create_indexer(str(tmp_path), resolver)
-    assert len(server._indexer._cache._cache) == 3  # the cap the old count read
+    cached = [f for f in files if server._indexer.get_cached_file(f) is not None]
+    assert len(cached) == 3  # the cap the old count read
     messages = [r.getMessage() for r in caplog.records]
     milestone = [
         m for m in messages if "Indexed " in m and " files" in m and " of " in m

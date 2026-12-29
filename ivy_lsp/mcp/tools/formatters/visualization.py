@@ -1,7 +1,8 @@
 """Formatters for visualization, analysis, pattern, and quality MCP tools.
 
 Covers: ivy_include_graph, ivy_capabilities, ivy_scope, ivy_health_check,
-ivy_visualize, ivy_model_summary, ivy_patterns, ivy_quality.
+ivy_status progress, ivy_visualize, ivy_model_summary, ivy_patterns,
+ivy_quality.
 """
 
 from __future__ import annotations
@@ -13,11 +14,27 @@ from ivy_lsp.mcp.tools.formatters.primitives import (
     _badge,
     _bullet_list,
     _code_block,
+    _code_cell,
+    _headed,
+    _inline,
     _kv,
+    _listed,
+    _location,
     _pct_bar,
+    _rows_more,
     _section,
     _table,
+    _warning_lines,
+    capped,
+    clipped,
+    ended_early_lines,
 )
+
+# How much of a guard list or a formula a row shows; the whole result holds the rest.
+_GUARD_CHARS = 120
+_FORMULA_CHARS = 80
+# How much of a progress row's argument summary its cell shows.
+_ARGS_CHARS = 60
 
 # ---------------------------------------------------------------------------
 # Analysis formatters
@@ -28,7 +45,7 @@ def _format_ivy_include_graph(data: dict) -> str:
     # Single-file mode
     if "file" in data:
         file_ = data["file"]
-        parts = [f"## Include Graph: `{file_}`"]
+        parts = _headed(f"## Include Graph: `{file_}`", data)
 
         unchecked = data.get("includes_unchecked")
         if unchecked is not None:
@@ -73,18 +90,47 @@ def _format_ivy_include_graph(data: dict) -> str:
 
         return "\n".join(parts)
 
+    # Summary mode: the entry points and the most-included modules
+    if "entry_points" in data or "most_included" in data:
+        return _format_include_summary(data)
+
     # Full graph mode
     files = data.get("files", {})
     total = data.get("total_files", len(files))
-    parts = [f"## Include Graph (full workspace)"]
+    parts = _headed("## Include Graph (full workspace)", data)
     parts.append(_kv("Total files", total))
     if files:
         parts.append("")
-        for fp, info in list(files.items())[:30]:
+        shown = capped(list(files.items()), 30)
+        for fp, info in shown:
             incs = info.get("includes", [])
             parts.append(f"- `{fp}` ({len(incs)} includes)")
-        if len(files) > 30:
-            parts.append(f"- ... and {len(files) - 30} more files")
+        if len(files) > len(shown):
+            parts.append(f"- ... and {len(files) - len(shown)} more files")
+    return "\n".join(parts)
+
+
+def _format_include_summary(data: dict) -> str:
+    """``ivy_analysis`` includes summary: the entry points and the most-included."""
+    parts = _headed("## Include Graph (summary)", data)
+    parts.append(_kv("Total files", data.get("total_files", 0)))
+    entry_points = data.get("entry_points") or []
+    if entry_points:
+        total = data.get("entry_point_count", len(entry_points))
+        parts += ["", _section(f"Entry Points ({total})")]
+        parts += _listed([f"- `{fp}`" for fp in entry_points], total)
+    most = data.get("most_included") or []
+    if most:
+        rows = [
+            [_code_cell(m.get("module")), m.get("included_by_count", 0)] for m in most
+        ]
+        parts += [
+            "",
+            _section("Most Included"),
+            _table(["Module", "Included by"], rows),
+        ]
+    if data.get("hint"):
+        parts += ["", f"*{data['hint']}*"]
     return "\n".join(parts)
 
 
@@ -145,7 +191,7 @@ def _engine_lines(engine: dict) -> list[str]:
 
 
 def _format_ivy_capabilities(data: dict) -> str:
-    parts = ["## Ivy Capabilities"]
+    parts = _headed("## Ivy Capabilities", data)
 
     # CLI tools
     cli_tools = data.get("cli_tools", {})
@@ -169,6 +215,14 @@ def _format_ivy_capabilities(data: dict) -> str:
             tools = sorted(by_category[cat])
             parts.append(f"- **{cat}**: {', '.join(f'`{t}`' for t in tools)}")
 
+    stored = data.get("stored_indexes")
+    if isinstance(stored, dict):
+        parts.append("")
+        parts.append(_section("Stored indexes"))
+        parts.append(f"- {_kv('Load', stored.get('load', '?'))}")
+        for name, info in (stored.get("protocols") or {}).items():
+            parts.append(f"- {_kv(name, info.get('status', '?'))}")
+
     staging = data.get("staging_health")
     if staging:
         parts.append("")
@@ -190,7 +244,7 @@ def _format_ivy_capabilities(data: dict) -> str:
 
 def _format_ivy_scope(data: dict) -> str:
     file_ = data.get("file", "")
-    parts = [f"## Scope: `{file_}`"]
+    parts = _headed(f"## Scope: `{file_}`", data)
 
     mirrors = data.get("endpoint_mirrors", [])
     if "test_scope" in data:
@@ -203,6 +257,7 @@ def _format_ivy_scope(data: dict) -> str:
             parts.append(
                 _kv("Test scope", "none of its own; the tests that hold it follow")
             )
+    parts += ended_early_lines(data)
 
     if mirrors:
         roles = data.get("mirror_roles") or {}
@@ -264,7 +319,7 @@ def _install_value(value: object) -> str:
 
 
 def _format_ivy_health_check(data: dict) -> str:
-    parts = ["## Health Check"]
+    parts = _headed("## Health Check", data)
 
     server = data.get("server", {})
     if server:
@@ -385,6 +440,125 @@ def _format_ivy_health_check(data: dict) -> str:
     return "\n".join(parts)
 
 
+def _seconds_cell(value: Any) -> str:
+    """A progress row's seconds, or ``—`` when there are none."""
+    return "—" if value is None else f"{value:.1f} s"
+
+
+def _args_cell(record: dict) -> str:
+    """A progress row's argument summary (``extra.args``), clipped; ``—`` for none.
+
+    A job carries no summary, and neither does a call made with no argument.
+    """
+    extra = record.get("extra")
+    args = extra.get("args") if isinstance(extra, dict) else None
+    if not args:
+        return "—"
+    return clipped(_inline(args), _ARGS_CHARS)
+
+
+def _notes_cell(record: dict) -> str:
+    """A progress row's facts from ``extra``, in one fixed order; ``—`` for none.
+
+    On stdio the table is the whole reply, so a fact a record keeps in
+    ``extra`` reaches its reader only here: a recovered call, the delegator a
+    host's record runs for, a call that tried a host and ran here, a compile
+    cache hit, a superseded build, a build past its deadline, and the seconds a
+    run-clock job waited before it ran.
+    """
+    extra = record.get("extra")
+    if not isinstance(extra, dict):
+        return "—"
+    notes = []
+    if extra.get("recovered_from"):
+        notes.append(f"recovered from {extra['recovered_from']}")
+    if extra.get("caller_call_id"):
+        notes.append(f"for {extra['caller_call_id']}")
+    if extra.get("delegation") == "not_sent":
+        notes.append(f"not sent: {extra.get('delegation_reason')}")
+    if extra.get("cache_hit"):
+        notes.append("cache hit")
+    if extra.get("superseded"):
+        notes.append("superseded")
+    if extra.get("deadline_passed"):
+        notes.append("deadline passed")
+    if isinstance(extra.get("queued_s"), (int, float)):
+        notes.append(f"queued {extra['queued_s']:.1f} s")
+    return "; ".join(notes) or "—"
+
+
+def _progress_host(host: Any) -> str:
+    """The host a progress answer read, in words, or that none is held."""
+    if not isinstance(host, dict):
+        return "none held"
+    rule = host.get("route") or "rule not recorded"
+    error = host.get("error")
+    state = f"not read: {error}" if error else "read"
+    return f"port {host.get('port')} ({rule}), {state}"
+
+
+def _format_ivy_progress(data: dict) -> str:
+    """``ivy_status`` progress: a table row per record, then the host and the warnings.
+
+    The rows are the answer's, in its order (in flight first); the first 30
+    are shown (:func:`capped`), and a line under the table names the rest.
+
+    Args:
+        data: The progress answer: ``records``, ``host``, ``retention_s`` and
+            any ``warnings``.
+
+    Returns:
+        The markdown body.
+    """
+    records = data.get("records") or []
+    parts = ["## Progress"]
+    if records:
+        shown = capped(records, 30)
+        rows = [
+            [
+                record.get("where"),
+                _code_cell(record.get("id")),
+                record.get("name"),
+                _args_cell(record),
+                record.get("phase"),
+                record.get("detail") or "—",
+                _seconds_cell(record.get("elapsed_s")),
+                _seconds_cell(record.get("budget_remaining_s")),
+                _notes_cell(record),
+            ]
+            for record in shown
+        ]
+        parts.append(
+            _table(
+                [
+                    "Where",
+                    "Id",
+                    "Name",
+                    "Args",
+                    "Phase",
+                    "Detail",
+                    "Elapsed",
+                    "Budget left",
+                    "Notes",
+                ],
+                rows,
+            )
+        )
+        parts += _rows_more(len(shown), len(records))
+    else:
+        parts.append("No record is held.")
+    parts += ["", _kv("Host", _progress_host(data.get("host")))]
+    retention = data.get("retention_s")
+    if retention is not None:
+        parts.append(_kv("Retention", f"{retention:g} s"))
+    # The header's Message row already states a warning the message holds (a
+    # host not read): the body repeats none of them, so each fact is said once.
+    message = str(data.get("message") or "")
+    said_once = [w for w in data.get("warnings") or [] if not (w and w in message)]
+    parts += _warning_lines({"warnings": said_once})
+    return "\n".join(parts)
+
+
 # ---------------------------------------------------------------------------
 # Visualization formatters (ivy_visualize, one per mode)
 #
@@ -408,55 +582,58 @@ def _node_labels(nodes: list) -> dict:
 
 def _names(values: list, limit: int = 10) -> str:
     """Render up to *limit* names as inline code, noting how many were left out."""
-    shown = ", ".join(f"`{v}`" for v in values[:limit])
-    if len(values) > limit:
-        shown += f", ... and {len(values) - limit} more"
+    names = capped(values, limit)
+    shown = ", ".join(f"`{v}`" for v in names)
+    if len(values) > len(names):
+        shown += f", ... and {len(values) - len(names)} more"
     return shown
 
 
 def _format_viz_dependencies(data: dict) -> str:
     nodes = data.get("nodes", [])
     edges = data.get("edges", [])
-    parts = ["## Action Dependencies"]
+    parts = _headed("## Action Dependencies", data)
     parts.append(_kv("Nodes", _count_of(len(nodes), data.get("total_nodes"))))
     parts.append(_kv("Edges", _count_of(len(edges), data.get("total_edges"))))
 
     if nodes:
-        parts.append("")
-        parts.append(_section("Nodes"))
-        for n in nodes[:30]:
-            label = n.get("label") or n.get("id", "?")
-            type_ = n.get("type", "")
-            parts.append(f"- `{label}`" + (f" ({type_})" if type_ else ""))
-        if len(nodes) > 30:
-            parts.append(f"- ... and {len(nodes) - 30} more")
+        parts += ["", _section("Nodes"), *_nodes_table(nodes, 30)]
 
     if edges:
         labels = _node_labels(nodes)
-        parts.append("")
-        parts.append(_section("Edges"))
-        for e in edges[:30]:
-            source = labels.get(e.get("source"), e.get("source", "?"))
-            target = labels.get(e.get("target"), e.get("target", "?"))
-            line = f"- `{source}` -> `{target}`"
-            if e.get("label"):
-                line += f" via `{e['label']}`"
-            elif e.get("type"):
-                line += f" ({e['type']})"
-            parts.append(line)
-        if len(edges) > 30:
-            parts.append(f"- ... and {len(edges) - 30} more")
-
-    if data.get("truncated"):
-        parts.append("\n*(truncated)*")
+        shown = capped(edges, 30)
+        rows = [
+            [
+                _code_cell(labels.get(e.get("source"), e.get("source", "?"))),
+                _code_cell(labels.get(e.get("target"), e.get("target", "?"))),
+                f"`{e['label']}`" if e.get("label") else (e.get("type") or "—"),
+            ]
+            for e in shown
+        ]
+        parts += [
+            "",
+            _section("Edges"),
+            _table(["Source", "Target", "Via"], rows),
+            *_rows_more(len(shown), len(edges)),
+        ]
 
     return "\n".join(parts)
+
+
+def _nodes_table(nodes: list, limit: int) -> list[str]:
+    """A graph's nodes as a table, the first *limit* shown and the rest counted."""
+    shown = capped(nodes, limit)
+    rows = [
+        [_code_cell(n.get("label") or n.get("id", "?")), n.get("type") or "—"]
+        for n in shown
+    ]
+    return [_table(["Node", "Type"], rows), *_rows_more(len(shown), len(nodes))]
 
 
 def _format_viz_state_machine(data: dict) -> str:
     nodes = data.get("nodes", [])
     transitions = data.get("transitions", [])
-    parts = ["## State Machine View"]
+    parts = _headed("## State Machine View", data)
     parts.append(_kv("Nodes", _count_of(len(nodes), data.get("total_nodes"))))
     parts.append(
         _kv(
@@ -466,65 +643,60 @@ def _format_viz_state_machine(data: dict) -> str:
     )
 
     if nodes:
-        parts.append("")
-        parts.append(_section("Nodes"))
-        for n in nodes[:20]:
-            label = n.get("label") or n.get("id", "?")
-            type_ = n.get("type", "")
-            parts.append(f"- `{label}`" + (f" ({type_})" if type_ else ""))
-        if len(nodes) > 20:
-            parts.append(f"- ... and {len(nodes) - 20} more")
+        parts += ["", _section("Nodes"), *_nodes_table(nodes, 20)]
 
     if transitions:
         labels = _node_labels(nodes)
-        parts.append("")
-        parts.append(_section("Transitions"))
-        for t in transitions[:20]:
-            source = labels.get(t.get("source"), t.get("source", "?"))
-            target = labels.get(t.get("target"), t.get("target", "?"))
-            line = f"- `{t.get('action', '?')}`: `{source}` -> `{target}`"
-            guards = t.get("guards") or []
-            if guards:
-                line += f" [guards: {'; '.join(guards)[:120]}]"
-            parts.append(line)
-        if len(transitions) > 20:
-            parts.append(f"- ... and {len(transitions) - 20} more")
-
-    if data.get("truncated"):
-        parts.append("\n*(truncated)*")
+        shown = capped(transitions, 20)
+        rows = [
+            [
+                _code_cell(t.get("action", "?")),
+                _code_cell(labels.get(t.get("source"), t.get("source", "?"))),
+                _code_cell(labels.get(t.get("target"), t.get("target", "?"))),
+                clipped("; ".join(t.get("guards") or []), _GUARD_CHARS) or "—",
+            ]
+            for t in shown
+        ]
+        parts += [
+            "",
+            _section("Transitions"),
+            _table(["Action", "Source", "Target", "Guards"], rows),
+            *_rows_more(len(shown), len(transitions)),
+        ]
 
     return "\n".join(parts)
 
 
 def _format_viz_layers(data: dict) -> str:
     layers = data.get("layers", [])
-    parts = ["## Layered Overview"]
+    parts = _headed("## Layered Overview", data)
     parts.append(_kv("Layers", _count_of(len(layers), data.get("total_layers"))))
 
-    for layer in layers[:20]:
-        name = layer.get("file") or layer.get("module") or "?"
-        actions = layer.get("actions", [])
-        state_vars = layer.get("stateVars", [])
-        parts.append(
-            f"- **{name}**: {len(actions)} actions, {len(state_vars)} state vars, "
-            f"{layer.get('requirements', 0)} requirements"
-        )
-        if actions:
-            parts.append(f"  - actions: {_names(actions)}")
-        if state_vars:
-            parts.append(f"  - state vars: {_names(state_vars)}")
-    if len(layers) > 20:
-        parts.append(f"- ... and {len(layers) - 20} more")
-
-    if data.get("truncated"):
-        parts.append("\n*(truncated)*")
+    shown = capped(layers, 20)
+    rows = [
+        [
+            _code_cell(layer.get("file") or layer.get("module") or "?"),
+            layer.get("requirements", 0),
+            _counted_names(layer.get("actions", [])),
+            _counted_names(layer.get("stateVars", [])),
+        ]
+        for layer in shown
+    ]
+    if rows:
+        parts += ["", _table(["Layer", "Requirements", "Actions", "State vars"], rows)]
+    parts += _rows_more(len(shown), data.get("total_layers", len(layers)))
 
     return "\n".join(parts)
 
 
+def _counted_names(values: list) -> str:
+    """A list's count, then its first names (:func:`_names`), or ``0``."""
+    return f"{len(values)}: {_names(values)}" if values else "0"
+
+
 def _format_model_summary_table(data: dict) -> str:
     rows_data = data.get("rows", [])
-    parts = ["## Model Summary"]
+    parts = _headed("## Model Summary", data)
 
     if rows_data:
         rows = []
@@ -535,16 +707,16 @@ def _format_model_summary_table(data: dict) -> str:
                     str(r.get("totalRequirements", 0)),
                     str(r.get("stateVarsRead", 0)),
                     str(r.get("stateVarsWritten", 0)),
+                    # A row with no file carries line 0: it has no location.
+                    _location(r.get("file"), r.get("line") or None),
                 ]
             )
-        parts.append(
-            _table(
-                ["Action", "Requirements", "State Vars Read", "State Vars Written"],
-                rows,
-            )
-        )
+        headers = ["Action", "Requirements", "State Vars Read", "State Vars Written"]
+        parts.append(_table([*headers, "Location"], rows))
 
         if data.get("total") is not None:
+            # A blank line ends the table; GFM reads an unseparated line as a row.
+            parts.append("")
             parts.append(f"*(showing {len(rows_data)} of {data['total']} rows)*")
         if data.get("hasMore"):
             parts.append("*(more rows available)*")
@@ -569,13 +741,14 @@ def _format_model_summary_table(data: dict) -> str:
 
 def _format_model_summary_requirements(data: dict) -> str:
     actions = data.get("actions", [])
-    parts = ["## Action Requirements"]
+    parts = _headed("## Action Requirements", data)
 
     if not actions:
         parts.append("No action requirements found.")
         return "\n".join(parts)
 
-    for a in actions[:30]:
+    shown_actions = capped(actions, 30)
+    for a in shown_actions:
         monitors = a.get("monitors", {})
         entries = [
             (slot, entry) for slot in _MONITOR_SLOTS for entry in monitors.get(slot, [])
@@ -583,16 +756,20 @@ def _format_model_summary_requirements(data: dict) -> str:
         parts.append(
             f"\n**`{a.get('actionName', '?')}`** ({len(entries)} requirements)"
         )
-        for slot, entry in entries[:10]:
-            kind = entry.get("kind", "")
-            text = entry.get("formulaText", "")[:80]
-            parts.append(
-                f"- {slot}: {_badge(kind)} {text}" if kind else f"- {slot}: {text}"
-            )
-        if len(entries) > 10:
-            parts.append(f"  - ... and {len(entries) - 10} more")
-    if len(actions) > 30:
-        parts.append(f"\n... and {len(actions) - 30} more actions")
+        shown_entries = capped(entries, 10)
+        rows = [
+            [
+                slot,
+                _badge(entry["kind"]) if entry.get("kind") else "—",
+                clipped(entry.get("formulaText", ""), _FORMULA_CHARS),
+            ]
+            for slot, entry in shown_entries
+        ]
+        if rows:
+            parts.append(_table(["Slot", "Kind", "Formula"], rows))
+        parts += _rows_more(len(shown_entries), len(entries))
+    if len(actions) > len(shown_actions):
+        parts.append(f"\n... and {len(actions) - len(shown_actions)} more actions")
 
     pagination = data.get("pagination") or {}
     if pagination.get("hasMore"):
@@ -620,25 +797,16 @@ _PATTERN_ROWS_SHOWN = 50
 _SEVERITIES = ("error", "warning", "info")
 
 
-def _cell(value: Any) -> str:
-    """Return a table cell's text, its ``|`` escaped so it cannot end the cell."""
-    return str(value).replace("|", "\\|")
-
-
-def _code_cell(value: Any) -> str:
-    """Return a name or path as an inline-code cell, or ``—`` when it is null."""
-    return f"`{_cell(value)}`" if value else "—"
-
-
 def _format_patterns_check(data: dict) -> str:
     protocol = data.get("protocol", "?")
     score = data.get("completeness_score", 0)
     present = data.get("present", 0)
     total = data.get("total_layers", 0)
-    parts = [f"## Pattern Check: `{protocol}`"]
+    parts = _headed(f"## Pattern Check: `{protocol}`", data)
     parts.append(_pct_bar(score))
     parts.append(
-        f"{present}/{total} layers present ({data.get('total_ivy_files', 0)} .ivy files)"
+        f"{present}/{total} layers present "
+        f"({data.get('total_ivy_files', 0)} .ivy files)"
     )
     parts.append(_kv("Manifest", "Yes" if data.get("has_manifest") else "No"))
 
@@ -647,7 +815,11 @@ def _format_patterns_check(data: dict) -> str:
         parts.append("")
         parts.append(_section("Present Layers"))
         for lp in layers_present:
-            files = ", ".join(f"`{f}`" for f in lp.get("files", []))
+            shown = lp.get("files", [])
+            files = ", ".join(f"`{f}`" for f in shown)
+            total = lp.get("files_total", len(shown))
+            if total > len(shown):
+                files += f", ... and {total - len(shown)} more"
             parts.append(f"- **{lp.get('layer', '?')}**: {files}")
 
     layers_missing = data.get("layers_missing", [])
@@ -669,26 +841,26 @@ def _format_patterns_check(data: dict) -> str:
 
 def _format_patterns_analysis(data: dict) -> str:
     rows = data.get("patterns") or []
-    parts = [f"## Pattern Analysis: `{data.get('protocol', '?')}`"]
+    parts = _headed(f"## Pattern Analysis: `{data.get('protocol', '?')}`", data)
 
     summary = data.get("summary") or {}
     if summary:
-        counts = [[_cell(kind), count] for kind, count in summary.items()]
+        counts = [[kind, count] for kind, count in summary.items()]
         parts.append("")
         parts.append(_table(["Kind", "Count"], counts))
 
-    # A reply the 2 MB cap cut counts every detected row in totalCount.
-    total = data.get("totalCount", len(rows))
+    # A reply the 2 MB cap cut counts every detected row in patterns_total.
+    total = data.get("patterns_total", len(rows))
     if not total:
         # Not "none detected": pattern= may have filtered out rows summary counts.
         parts.append("")
         parts.append("No pattern rows in this reply.")
         return "\n".join(parts)
 
-    shown = rows[:_PATTERN_ROWS_SHOWN]
+    shown = capped(rows, _PATTERN_ROWS_SHOWN)
     table_rows = [
         [
-            _cell(row.get("kind", "?")),
+            row.get("kind", "?"),
             _code_cell(row.get("name")),
             _code_cell(row.get("file")),
             row.get("line", 0),
@@ -710,7 +882,7 @@ def _format_patterns_analysis(data: dict) -> str:
 
 def _format_patterns_validation(data: dict) -> str:
     issues = data.get("issues") or []
-    parts = [f"## Pattern Validation: `{data.get('protocol', '?')}`"]
+    parts = _headed(f"## Pattern Validation: `{data.get('protocol', '?')}`", data)
 
     # Any other severity follows the known ones, as first seen, so the parts always
     # sum to the total.
@@ -726,12 +898,12 @@ def _format_patterns_validation(data: dict) -> str:
         parts.append("No issues found.")
         return "\n".join(parts)
 
-    shown = issues[:_PATTERN_ROWS_SHOWN]
+    shown = capped(issues, _PATTERN_ROWS_SHOWN)
     table_rows = [
         [
-            _cell(issue.get("severity", "?")),
-            _cell(issue.get("pattern", "?")),
-            _cell(issue.get("message", "")),
+            issue.get("severity", "?"),
+            issue.get("pattern", "?"),
+            issue.get("message", ""),
             _code_cell(issue.get("file")),
             issue.get("line", 0),
             _code_cell(issue.get("related")),
@@ -751,12 +923,12 @@ def _format_patterns_validation(data: dict) -> str:
 def _format_patterns_comparison(data: dict) -> str:
     protocol_a = data.get("protocol_a", "?")
     protocol_b = data.get("protocol_b", "?")
-    parts = [f"## Pattern Comparison: `{protocol_a}` vs `{protocol_b}`"]
+    parts = _headed(f"## Pattern Comparison: `{protocol_a}` vs `{protocol_b}`", data)
 
     # present_in_a and present_in_b follow from the counts, so they are not shown.
     rows = [
         [
-            _cell(kind),
+            kind,
             counts.get("count_a", 0),
             counts.get("count_b", 0),
             counts.get("delta", 0),
@@ -764,13 +936,13 @@ def _format_patterns_comparison(data: dict) -> str:
         for kind, counts in (data.get("patterns") or {}).items()
     ]
     parts.append("")
-    parts.append(_table(["Kind", _cell(protocol_a), _cell(protocol_b), "Delta"], rows))
+    parts.append(_table(["Kind", protocol_a, protocol_b, "Delta"], rows))
 
     return "\n".join(parts)
 
 
 def _format_patterns_scaffold(data: dict) -> str:
-    parts = ["## Pattern Scaffold"]
+    parts = _headed("## Pattern Scaffold", data)
     parts.append(_kv("Protocol", data.get("protocol", "?")))
     parts.append(_kv("Pattern", data.get("pattern", "?")))
     layer = data.get("layer")
@@ -815,7 +987,7 @@ _SUGGESTION_TYPES = ("uncovered_action", "unguarded_state", "pattern_hint")
 
 def _format_quality_suggestions(data: dict) -> str:
     suggestions = data.get("suggestions") or []
-    parts = [f"## Quality Suggestions ({len(suggestions)})"]
+    parts = _headed(f"## Quality Suggestions ({len(suggestions)})", data)
     if not suggestions:
         # Not "nothing to suggest": an empty list also answers a graph not built.
         parts.append("")
@@ -833,15 +1005,15 @@ def _format_quality_suggestions(data: dict) -> str:
     # about the whole file, is a line of its own after the table.
     rows = [s for s in suggestions if s.get("type") != "pattern_hint"]
     if rows:
-        shown = rows[:_PATTERN_ROWS_SHOWN]
+        shown = capped(rows, _PATTERN_ROWS_SHOWN)
         table_rows = [
             [
-                _cell(s.get("type", "?")),
+                s.get("type", "?"),
                 _code_cell(s.get("name")),
                 _code_cell(s.get("file")),
                 s.get("line", 0),
-                _cell(s.get("priority", "?")),
-                _cell(s.get("reason", "")),
+                s.get("priority", "?"),
+                s.get("reason", ""),
             ]
             for s in shown
         ]
@@ -871,7 +1043,7 @@ def _format_quality_gate(data: dict) -> str:
     passed = data.get("passed", False)
     status = "PASSED" if passed else "FAILED"
     checks = data.get("checks", [])
-    parts = [f"## Quality Gate: {status} ({gate_level})"]
+    parts = _headed(f"## Quality Gate: {status} ({gate_level})", data)
     parts.append(_kv("Protocol", f"`{protocol}`"))
     parts.append(
         f"{data.get('checks_passed', 0)}/{data.get('checks_total', 0)} checks passed"
@@ -886,10 +1058,12 @@ def _format_quality_gate(data: dict) -> str:
             parts.append(f"- [{icon}] **{c.get('check', '?')}** ({level}): {detail}")
 
             unresolved = c.get("unresolved", [])
-            for u in unresolved[:5]:
+            shown = capped(unresolved, 5)
+            for u in shown:
                 parts.append(f"  - `{u.get('file', '')}` -> `{u.get('include', '')}`")
-            if len(unresolved) > 5:
-                parts.append(f"  - ... and {len(unresolved) - 5} more")
+            total = c.get("unresolved_total", len(unresolved))
+            if total > len(shown):
+                parts.append(f"  - ... and {total - len(shown)} more")
 
     skipped = data.get("skipped_files", [])
     if skipped:

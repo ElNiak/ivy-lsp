@@ -2,6 +2,9 @@
 
 import json
 import os
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -11,16 +14,17 @@ import pytest
 from ivy_lsp.core.semantic.readback import load_readbacks, witness_hash
 from ivy_lsp.core.workspace.context import WorkspaceContext
 from ivy_lsp.mcp.context import ToolContext
-from ivy_lsp.mcp.outcome import default_outcome
 from ivy_lsp.mcp.server import create_mcp_app
+from ivy_lsp.mcp.tools.formatters import format_tool_body
 from ivy_lsp.mcp.tools.readback import (
-    _resolve_index_dir,
+    answer_readback,
     prepare_readback,
     record_readback,
     register_readback_tools,
     report_readbacks,
 )
 from tests.helpers.mcp_helpers import extract_text, get_mcp_app
+from tests.helpers.two_protocols import write_ivy_files
 
 SOURCE = """#lang ivy1.7
 action open_msg(h: hold_time) = {
@@ -42,6 +46,45 @@ requirements:
 """
 
 
+def _protocol(root, source=SOURCE, name="bgp"):
+    """Write a protocol's requirements and one source; return its index directory."""
+    folder = root / "protocol-testing" / name
+    folder.mkdir(parents=True)
+    (folder / f"{name}_requirements.yaml").write_text(MANIFEST)
+    (folder / f"{name}.ivy").write_text(source)
+    return str(folder / ".ivy-index")
+
+
+#: The witness of ``SOURCE``'s one statement.
+KEY = witness_hash("h = 0 | h >= 3", "require", event="action open_msg")
+
+#: A prepare call that names it, for a tool whose root holds ``bgp.ivy``.
+_PREPARE = {
+    "mode": "prepare",
+    "relative_path": "bgp.ivy",
+    "line": 4,
+    "formula_text": "h = 0 | h >= 3",
+}
+
+
+def _answers(report):
+    """How many covered requirements a reply gives as each of the three."""
+    return report["confirmed"], report["disputed"], report["unconfirmed"]
+
+
+_RENDERING = "Asserts h is zero or at least three."
+
+
+def _record(index_dir, key, req_ids=None):
+    return record_readback(
+        index_dir,
+        witness_hash=key,
+        rendering=_RENDERING,
+        model="claude-opus-5",
+        req_ids=req_ids,
+    )
+
+
 @pytest.mark.mcp
 def test_prepare_returns_blind_input_without_the_tag(tmp_path):
     path = tmp_path / "bgp.ivy"
@@ -55,89 +98,309 @@ def test_prepare_returns_blind_input_without_the_tag(tmp_path):
     # empty path. Pin that the predicate actually survived the masking.
     assert "h = 0 | h >= 3" in out["blind_input"]
     assert "Hold Time MUST" not in out["blind_input"]
-    assert out["witness_hash"] == witness_hash("h = 0 | h >= 3", "require")
+    assert out["witness_hash"] == KEY
 
 
 @pytest.mark.mcp
 def test_record_persists_the_rendering(tmp_path):
-    key = witness_hash("h = 0 | h >= 3", "require")
     record_readback(
         str(tmp_path),
-        witness_hash=key,
+        witness_hash=KEY,
         rendering="Asserts h is zero or at least three.",
         model="claude-opus-5",
         req_ids=["rfc4271:4.2.2"],
     )
     stored = load_readbacks(str(tmp_path))
-    assert stored[key].rendering.startswith("Asserts h is zero")
-    assert stored[key].req_ids == ["rfc4271:4.2.2"]
+    assert stored[KEY].rendering.startswith("Asserts h is zero")
+    assert stored[KEY].req_ids == ["rfc4271:4.2.2"]
 
 
 @pytest.mark.mcp
 def test_report_pairs_each_rendering_with_its_requirement_text(tmp_path):
-    """The comparison surface: RFC sentence beside the auditor's rendering.
+    """The comparison surface: RFC sentence beside the auditor's rendering."""
+    index_dir = _protocol(tmp_path)
+    key = KEY
+    _record(index_dir, key, ["rfc4271:4.2.2"])
 
-    The brief's two tests never execute this path, and it is where the
-    brief was most wrong -- ``load_requirements_from_manifests`` returns a
-    list of ``RfcRequirement``, not a mapping.
-    """
-    protocol_dir = tmp_path / "protocol-testing" / "bgp"
-    index_dir = protocol_dir / ".ivy-index"
-    protocol_dir.mkdir(parents=True)
-    (protocol_dir / "bgp_requirements.yaml").write_text(MANIFEST)
+    out = report_readbacks(index_dir, str(tmp_path), "bgp", ())
 
-    key = witness_hash("h = 0 | h >= 3", "require")
-    record_readback(
-        str(index_dir),
-        witness_hash=key,
-        rendering="Asserts h is zero or at least three.",
-        model="claude-opus-5",
-        req_ids=["rfc4271:4.2.2"],
-    )
-
-    out = report_readbacks(str(index_dir), str(tmp_path), "bgp")
-
-    assert out["judged"] == 1
-    assert out["unjudged"] == 1
-    assert len(out["pairs"]) == 1
-    pair = out["pairs"][0]
-    assert pair["req_id"] == "rfc4271:4.2.2"
-    assert pair["rfc_text"].startswith("Hold Time MUST be zero")
-    assert pair["rendering"].startswith("Asserts h is zero")
-    assert pair["model"] == "claude-opus-5"
+    assert _answers(out) == (0, 0, 1)
+    assert out["pairs"] == [
+        {
+            "req_id": "rfc4271:4.2.2",
+            "rfc_text": "Hold Time MUST be zero or at least three seconds.",
+            "rendering": "Asserts h is zero or at least three.",
+            "event": "action open_msg",
+            "conditions": [],
+            "model": "claude-opus-5",
+            "witness_hash": key,
+            "answer": None,
+            "answered_at": None,
+        }
+    ]
+    assert (out["stale"], out["unpaired"]) == ([], [])
 
 
 @pytest.mark.mcp
-def test_report_surfaces_a_rendering_tagged_with_an_unknown_requirement(tmp_path):
-    """An unpairable rendering is reported, not silently dropped.
+@pytest.mark.parametrize(
+    "edited",
+    [
+        SOURCE.replace("h >= 3", "h > 3"),
+        SOURCE.replace("require", "assume"),
+        SOURCE.replace("require h = 0 | h >= 3;", "if g { require h = 0 | h >= 3; }"),
+        SOURCE.replace("action open_msg", "action update_msg"),
+        SOURCE.replace("# [rfc4271:4.2.2]", "#"),
+    ],
+    ids=["its words", "its keyword", "its conditions", "its event", "its tag"],
+)
+def test_a_readback_whose_assertion_changed_is_stale_and_counts_for_nothing(
+    tmp_path, edited
+):
+    index_dir = _protocol(tmp_path)
+    _record(index_dir, KEY, ["rfc4271:4.2.2"])
+    (tmp_path / "protocol-testing" / "bgp" / "bgp.ivy").write_text(edited)
 
-    ``unjudged`` counts *requirements* with no rendering, so it structurally
-    cannot surface a *rendering* with no requirement. A rendering costs a
-    model call; losing one to a mistyped req_id would be the same class of
-    loss that makes ``save_readbacks`` raise on write.
-    """
-    protocol_dir = tmp_path / "protocol-testing" / "bgp"
-    index_dir = protocol_dir / ".ivy-index"
-    protocol_dir.mkdir(parents=True)
-    (protocol_dir / "bgp_requirements.yaml").write_text(MANIFEST)
+    out = report_readbacks(index_dir, str(tmp_path), "bgp", ())
 
-    key = witness_hash("x > 0", "require")
-    record_readback(
-        str(index_dir),
-        witness_hash=key,
-        rendering="Asserts x is positive.",
-        model="claude-opus-5",
-        req_ids=["rfc4271:9.9.9"],
+    assert out["stale"] == [{"witness_hash": KEY, "req_ids": ["rfc4271:4.2.2"]}]
+    assert (out["pairs"], out["unpaired"]) == ([], [])
+    assert out["confirmed"] == 0
+
+
+#: The same words in the handlers of two events, one more event declared.
+HANDLERS = """#lang ivy1.7
+action sent(h:t)
+action acked(h:t)
+action lost(h:t)
+before sent {
+    require h = 0; # [rfc4271:4.2.2]
+}
+before acked {
+    require h = 0; # [rfc4271:4.3]
+}
+"""
+
+
+@pytest.mark.mcp
+@pytest.mark.parametrize(
+    "edited, still_current",
+    [
+        ("before lost {", False),
+        ("after sent {", False),
+        ("implement sent {", False),
+        ("before acked {", False),
+        ("before  sent(h:t)  # each time\n{", True),
+        ("before sent { }\nbefore sent {", True),
+    ],
+    ids=["other action", "after", "implement", "merged", "spacing", "same event"],
+)
+def test_a_readback_stands_while_its_assertion_watches_its_event(
+    tmp_path, edited, still_current
+):
+    index_dir = _protocol(tmp_path, HANDLERS)
+    path = tmp_path / "protocol-testing" / "bgp" / "bgp.ivy"
+    key = prepare_readback(str(path), 5, "h = 0", "require")["witness_hash"]
+    _record(index_dir, key)
+    before = report_readbacks(index_dir, str(tmp_path), "bgp", ())
+    path.write_text(HANDLERS.replace("before sent {", edited))
+
+    after = report_readbacks(index_dir, str(tmp_path), "bgp", ())
+
+    # The words of the other handler are another assertion, without a read-back.
+    assert [pair["req_id"] for pair in before["pairs"]] == ["rfc4271:4.2.2"]
+    assert (after["pairs"] == before["pairs"], after["stale"] == []) == (
+        still_current,
+        still_current,
     )
 
-    out = report_readbacks(str(index_dir), str(tmp_path), "bgp")
 
-    assert out["pairs"] == []
-    assert out["judged"] == 0
-    assert out["unjudged"] == 2
+@pytest.mark.mcp
+def test_the_same_words_in_two_handlers_have_an_answer_each(tmp_path):
+    """Also beside one requirement: the user compared one of the two checks."""
+    index_dir = _protocol(tmp_path, HANDLERS.replace("4.3", "4.2.2"))
+    path = str(tmp_path / "protocol-testing" / "bgp" / "bgp.ivy")
+    sent, acked = (
+        prepare_readback(path, line, "h = 0", "require")["witness_hash"]
+        for line in (5, 8)
+    )
+    for key in (sent, acked):
+        _record(index_dir, key)
+    answer_readback(index_dir, sent, _RENDERING, ["rfc4271:4.2.2"], "matches")
+
+    out = report_readbacks(index_dir, str(tmp_path), "bgp", ())
+
+    assert [(pair["req_id"], pair["answer"]) for pair in out["pairs"]] == [
+        ("rfc4271:4.2.2", "matches"),
+        ("rfc4271:4.2.2", None),
+    ]
+
+
+#: The same words in two handlers, in both branches of a test and in no handler.
+ALIKE = """#lang ivy1.7
+action sent(h:t)
+action acked(h:t)
+before sent {
+    require h = 0; # [rfc4271:4.2.2]
+}
+before acked {
+    if g(h) {
+        while h < n {
+            require h = 0; # [rfc4271:4.2.2]
+        }
+    } else {
+        require h = 0; # [rfc4271:4.2.2]
+    }
+}
+invariant h = 0 # [rfc4271:4.2.2]
+"""
+
+
+@pytest.fixture
+def report_of_alike(tmp_path):
+    """The report over one read-back of each statement of ``ALIKE``."""
+    index_dir = _protocol(tmp_path, ALIKE)
+    path = str(tmp_path / "protocol-testing" / "bgp" / "bgp.ivy")
+    for line in (4, 9, 12, 15):
+        kind = "invariant" if line == 15 else "require"
+        _record(index_dir, prepare_readback(path, line, "h = 0", kind)["witness_hash"])
+    return report_readbacks(index_dir, str(tmp_path), "bgp", ())
+
+
+@pytest.mark.mcp
+def test_a_pair_names_its_event_and_the_tests_around_its_assertion(report_of_alike):
+    """The four differ in nothing else that a user can read."""
+    pairs = report_of_alike["pairs"]
+
+    assert [(pair["event"], pair["conditions"]) for pair in pairs] == [
+        ("before sent", []),
+        ("before acked", ["if g(h)", "while h < n"]),
+        ("before acked", ["else g(h)"]),
+        (None, []),
+    ]
+    assert len({(pair["req_id"], pair["rendering"]) for pair in pairs}) == 1
+
+
+@pytest.mark.mcp
+def test_the_reports_text_shows_the_event_and_the_tests_beside_the_rendering(
+    report_of_alike,
+):
+    text = format_tool_body("ivy_readback", {"mode": "report", **report_of_alike})
+
+    rendering = "| Asserts h is zero or at least three. |"
+    rows = [line.split(rendering)[1] for line in text.split("\n") if rendering in line]
+    assert [[cell.strip() for cell in row.split("|")[:2]] for row in rows] == [
+        ["before sent", ""],
+        ["before acked", "if g(h) and while h < n"],
+        ["before acked", "else g(h)"],
+        ["None", ""],
+    ]
+
+
+@pytest.mark.mcp
+def test_a_report_without_a_pair_has_its_text_too(tmp_path):
+    """A stale entry has no statement left, so it names no event."""
+    index_dir = _protocol(tmp_path)
+    _record(index_dir, "0" * 64, ["rfc4271:4.2.2"])
+
+    out = report_readbacks(index_dir, str(tmp_path), "bgp", ())
+    text = format_tool_body("ivy_readback", {"mode": "report", **out})
+
+    assert "### pairs\n*(none)*" in text
+    assert f"- witness_hash={'0' * 64}; req_ids=rfc4271:4.2.2" in text
+
+
+@pytest.mark.mcp
+def test_two_handlers_of_one_event_with_the_same_words_are_one_witness(tmp_path):
+    """The same check at the same moment, so one description says both."""
+    path = tmp_path / "bgp.ivy"
+    path.write_text(HANDLERS.replace("before acked", "before sent"))
+
+    keys = {
+        prepare_readback(str(path), line, "h = 0", "require")["witness_hash"]
+        for line in (5, 8)
+    }
+
+    assert len(keys) == 1
+
+
+@pytest.mark.mcp
+def test_a_readback_goes_with_its_handler_when_an_included_file_declares_the_action(
+    tmp_path,
+):
+    """The same words in another object's handler are not what was read back."""
+    handler = "\n    before replay {\n        require h = 0; # [rfc4271:4.2.2]\n    }"
+    head = "#lang ivy1.7\ninclude packets\nobject p = { ..."
+    rest = "\n}\nobject q = { ..." + handler + "\n}\n"
+    index_dir = _protocol(tmp_path, head + handler + rest)
+    path = tmp_path / "protocol-testing" / "bgp" / "bgp.ivy"
+    of_p, of_q = (
+        prepare_readback(str(path), line, "h = 0", "require")["witness_hash"]
+        for line in (4, 9)
+    )
+    _record(index_dir, of_p)
+    before = report_readbacks(index_dir, str(tmp_path), "bgp", ())
+    path.write_text(head + rest)
+
+    after = report_readbacks(index_dir, str(tmp_path), "bgp", ())
+
+    assert of_p != of_q
+    assert [pair["witness_hash"] for pair in before["pairs"]] == [of_p]
+    assert after["pairs"] == []
+    assert [entry["witness_hash"] for entry in after["stale"]] == [of_p]
+
+
+@pytest.mark.mcp
+def test_the_auditor_is_told_the_event_that_the_excerpt_does_not_reach(tmp_path):
+    """And no comment of the header, which may name the requirement."""
+    path = tmp_path / "bgp.ivy"
+    header = "before sent { # [rfc4271:4.2] when it is sent"
+    filler = "    x := x + 1;\n" * 20
+    path.write_text(HANDLERS.replace("before sent {\n", f"{header}\n{filler}"))
+
+    blind = prepare_readback(str(path), 25, "h = 0", "require")["blind_input"]
+
+    assert blind.startswith("Event of the predicate: before sent\n\n    x := x + 1;")
+    assert "require h = 0;" in blind
+    assert "rfc4271" not in blind and "when it is sent" not in blind
+
+
+@pytest.mark.mcp
+def test_an_assertion_outside_every_handler_is_shown_without_an_event(tmp_path):
+    path = tmp_path / "bgp.ivy"
+    path.write_text("#lang ivy1.7\ninvariant h = 0 # [rfc4271:4.3]\n")
+
+    out = prepare_readback(str(path), 1, "h = 0", "invariant")
+
+    assert out["blind_input"].split("\n")[-1].strip() == "invariant h = 0"
+    assert "Event" not in out["blind_input"]
+    assert out["witness_hash"] == witness_hash("h = 0", "invariant")
+
+
+@pytest.mark.mcp
+def test_a_readback_stands_for_every_requirement_its_assertion_is_tagged_with(tmp_path):
+    """The source's tags pair it, not those a caller gave when it was recorded."""
+    source = SOURCE.replace("h >= 3;", "h >= 3; # [rfc4271:4.3]")
+    index_dir = _protocol(tmp_path, source)
+    _record(index_dir, KEY, ["rfc4271:4.2.2"])
+
+    out = report_readbacks(index_dir, str(tmp_path), "bgp", ())
+
+    assert [pair["req_id"] for pair in out["pairs"]] == ["rfc4271:4.2.2", "rfc4271:4.3"]
+    assert _answers(out) == (0, 0, 2)
+
+
+@pytest.mark.mcp
+def test_a_tag_no_manifest_defines_is_reported_beside_the_ones_that_pair(tmp_path):
+    source = SOURCE.replace("h >= 3;", "h >= 3; # [rfc4271:9.9.9]")
+    index_dir = _protocol(tmp_path, source)
+    _record(index_dir, KEY)
+
+    out = report_readbacks(index_dir, str(tmp_path), "bgp", ())
+
+    assert [pair["req_id"] for pair in out["pairs"]] == ["rfc4271:4.2.2"]
     assert out["unpaired"] == [
         {
-            "witness_hash": key,
+            "witness_hash": KEY,
             "req_ids": ["rfc4271:9.9.9"],
             "reason": "unknown_req_ids",
         }
@@ -145,56 +408,30 @@ def test_report_surfaces_a_rendering_tagged_with_an_unknown_requirement(tmp_path
 
 
 @pytest.mark.mcp
-def test_report_surfaces_a_rendering_with_no_req_ids_at_all(tmp_path):
-    """The empty-req_ids shape never enters the pairing loop, so pin it too."""
-    protocol_dir = tmp_path / "protocol-testing" / "bgp"
-    index_dir = protocol_dir / ".ivy-index"
-    protocol_dir.mkdir(parents=True)
-    (protocol_dir / "bgp_requirements.yaml").write_text(MANIFEST)
+def test_a_source_that_cannot_be_read_is_named_beside_what_it_makes_stale(tmp_path):
+    """Its assertions are not known, so a stale entry may be one of them."""
+    index_dir = _protocol(tmp_path)
+    _record(index_dir, KEY, ["rfc4271:4.2.2"])
+    source = tmp_path / "protocol-testing" / "bgp" / "bgp.ivy"
+    source.unlink()
+    source.symlink_to(tmp_path / "gone.ivy")
 
-    key = witness_hash("y > 0", "require")
-    record_readback(
-        str(index_dir),
-        witness_hash=key,
-        rendering="Asserts y is positive.",
-        model="claude-opus-5",
-    )
+    out = report_readbacks(index_dir, str(tmp_path), "bgp", ())
 
-    out = report_readbacks(str(index_dir), str(tmp_path), "bgp")
-
-    assert out["unpaired"] == [
-        {"witness_hash": key, "req_ids": [], "reason": "no_req_ids"}
-    ]
+    assert [entry["witness_hash"] for entry in out["stale"]] == [KEY]
+    (warning,) = out["warnings"]
+    assert warning.startswith("Ivy source not read: protocol-testing/bgp/bgp.ivy: ")
+    assert warning.endswith("count as stale, and its tags cover no requirement here.")
 
 
 @pytest.mark.mcp
-def test_a_partly_paired_record_reports_only_the_ids_that_missed(tmp_path):
-    """One good id must not hide a second, broken one on the same record."""
-    protocol_dir = tmp_path / "protocol-testing" / "bgp"
-    index_dir = protocol_dir / ".ivy-index"
-    protocol_dir.mkdir(parents=True)
-    (protocol_dir / "bgp_requirements.yaml").write_text(MANIFEST)
+def test_an_excluded_folder_holds_no_assertion_that_keeps_a_readback(tmp_path):
+    index_dir = _protocol(tmp_path)
+    _record(index_dir, KEY, ["rfc4271:4.2.2"])
 
-    key = witness_hash("h = 0 | h >= 3", "require")
-    record_readback(
-        str(index_dir),
-        witness_hash=key,
-        rendering="Asserts h is zero or at least three.",
-        model="claude-opus-5",
-        req_ids=["rfc4271:4.2.2", "rfc4271:9.9.9"],
-    )
+    out = report_readbacks(index_dir, str(tmp_path), "bgp", ("protocol-testing/bgp",))
 
-    out = report_readbacks(str(index_dir), str(tmp_path), "bgp")
-
-    assert len(out["pairs"]) == 1
-    assert out["pairs"][0]["req_id"] == "rfc4271:4.2.2"
-    assert out["unpaired"] == [
-        {
-            "witness_hash": key,
-            "req_ids": ["rfc4271:9.9.9"],
-            "reason": "unknown_req_ids",
-        }
-    ]
+    assert [entry["witness_hash"] for entry in out["stale"]] == [KEY]
 
 
 class _StubIndex:
@@ -226,37 +463,53 @@ class _StubCtx:
         return str(Path(self.root) / relative_path)
 
 
+#: A record call's own arguments, for a test that asks where it is written.
+_ONE_RENDERING = {
+    "mode": "record",
+    "witness_hash": KEY,
+    "rendering": "Asserts h is zero.",
+    "model": "m",
+}
+
+
 @pytest.mark.mcp
-def test_index_dir_comes_from_the_loaded_protocol_index():
-    """The resolver reads ProtocolIndex.index_dir; it never rebuilds the path.
+async def test_index_dir_comes_from_the_loaded_protocol_index(tmp_path):
+    """A record goes to ProtocolIndex.index_dir; the path is never rebuilt.
 
     The brief invented ``ctx.index_dir_for()``. Reconstructing
     ``protocol-testing/<p>/.ivy-index`` here instead would be a second copy
     of a layout ``WorkspaceContext.load_indexes`` already owns.
     """
-    ctx = _StubCtx({"bgp": _StubIndex("/w/protocol-testing/bgp/.ivy-index")})
+    (tmp_path / "bgp.ivy").write_text(SOURCE)
+    index_dir = tmp_path / "another-place" / "bgp-index"
+    ctx = _StubCtx({"bgp": _StubIndex(str(index_dir))}, root=str(tmp_path))
 
-    assert _resolve_index_dir(ctx, "bgp") == (
-        "/w/protocol-testing/bgp/.ivy-index",
-        "bgp",
-    )
+    result = await _register_and_capture(ctx)(protocol="bgp", **_ONE_RENDERING)
 
-
-@pytest.mark.mcp
-def test_index_dir_is_inferred_when_exactly_one_protocol_is_indexed():
-    ctx = _StubCtx({"quic": _StubIndex("/w/protocol-testing/quic/.ivy-index")})
-
-    assert _resolve_index_dir(ctx, None) == (
-        "/w/protocol-testing/quic/.ivy-index",
-        "quic",
-    )
+    assert list(load_readbacks(str(index_dir))) == [result["recorded"]]
+    assert not (tmp_path / "protocol-testing").exists()
 
 
 @pytest.mark.mcp
-def test_unindexed_protocol_is_an_error_rather_than_a_guessed_path():
-    ctx = _StubCtx({"bgp": _StubIndex("/w/protocol-testing/bgp/.ivy-index")})
+async def test_index_dir_is_inferred_when_exactly_one_protocol_is_indexed(tmp_path):
+    index_dir = _protocol(tmp_path, name="quic")
+    ctx = _StubCtx({"quic": _StubIndex(index_dir)}, root=str(tmp_path))
 
-    result = _resolve_index_dir(ctx, "coap")
+    result = await _register_and_capture(ctx)(**_ONE_RENDERING)
+
+    assert list(load_readbacks(index_dir)) == [result["recorded"]]
+
+
+@pytest.mark.mcp
+async def test_unindexed_protocol_is_an_error_rather_than_a_guessed_path(tmp_path):
+    (tmp_path / "bgp.ivy").write_text(SOURCE)
+    coap = tmp_path / "protocol-testing" / "coap"
+    write_ivy_files(coap, {"coap.ivy": "type t\n"})
+    ctx = _StubCtx(
+        {"bgp": _StubIndex("/w/protocol-testing/bgp/.ivy-index")}, root=str(tmp_path)
+    )
+
+    result = await _register_and_capture(ctx)(protocol="coap", **_ONE_RENDERING)
 
     assert result["success"] is False
     assert "run ivy_index first" in result["message"]
@@ -264,10 +517,26 @@ def test_unindexed_protocol_is_an_error_rather_than_a_guessed_path():
     # ivy_index is its remedy: it rebuilds one and this context reloads.
     assert result["outcome"]["reason"] == "no_stored_index"
     assert result["outcome"]["detail"] == result["message"]
+    assert [path.name for path in coap.iterdir()] == ["coap.ivy"]
 
 
 @pytest.mark.mcp
-def test_ambiguous_protocol_is_an_error():
+async def test_a_protocol_with_no_folder_is_refused_rather_than_sent_to_ivy_index(
+    tmp_path,
+):
+    ctx = _StubCtx(
+        {"bgp": _StubIndex("/w/protocol-testing/bgp/.ivy-index")}, root=str(tmp_path)
+    )
+
+    result = await _register_and_capture(ctx)(mode="report", protocol="coap")
+
+    assert result["outcome"]["reason"] == "invalid_argument"
+    assert "'protocol'" in result["outcome"]["detail"]
+    assert "ivy_index" not in result["message"]
+
+
+@pytest.mark.mcp
+async def test_ambiguous_protocol_is_an_error():
     ctx = _StubCtx(
         {
             "bgp": _StubIndex("/w/protocol-testing/bgp/.ivy-index"),
@@ -275,12 +544,12 @@ def test_ambiguous_protocol_is_an_error():
         }
     )
 
-    result = _resolve_index_dir(ctx, None)
+    result = await _register_and_capture(ctx)(mode="report")
 
     assert result["success"] is False
     assert "pass protocol=" in result["message"]
-    # An argument error: the resolver types it no reason of its own.
-    assert "outcome" not in result
+    # An argument error: the call left out what only the caller can give.
+    assert result["outcome"]["reason"] == "invalid_argument"
 
 
 def _register_and_capture(ctx):
@@ -303,23 +572,22 @@ def _register_and_capture(ctx):
 
 
 @pytest.mark.mcp
-async def test_record_refuses_an_empty_formula_text(tmp_path):
-    """An empty formula_text hashes to one shared key and overwrites silently.
+async def test_record_refuses_a_rendering_that_names_no_witness(tmp_path):
+    """The line and the words of the statement do not stand in for it.
 
-    ``witness_hash("", "require")`` is a perfectly valid digest, so without
-    this guard every call that forgot formula_text would land on the same
-    witness and clobber the previous rendering -- the exact loss
-    ``save_readbacks`` refuses to allow one layer down.
+    The statement may have been edited since the auditor read it, and only the
+    witness that ``prepare`` gave says which one the rendering is of.
     """
+    (tmp_path / "bgp.ivy").write_text(SOURCE)
     ctx = _StubCtx({"bgp": _StubIndex(str(tmp_path))}, root=str(tmp_path))
     tool_fn = _register_and_capture(ctx)
 
     result = await tool_fn(
-        mode="record", rendering="Asserts something.", model="claude-opus-5"
+        **{**_PREPARE, "mode": "record"}, rendering="Asserts something.", model="m"
     )
 
     assert result["success"] is False
-    assert "formula_text" in result["message"]
+    assert "witness_hash" in result["message"]
     assert load_readbacks(str(tmp_path)) == {}
 
 
@@ -332,7 +600,7 @@ async def test_report_does_not_require_formula_text(tmp_path):
     result = await tool_fn(mode="report")
 
     assert result["pairs"] == []
-    assert result["judged"] == 0
+    assert _answers(result) == (0, 0, 0)
 
 
 @pytest.mark.mcp
@@ -350,26 +618,159 @@ async def test_prepare_refuses_a_negative_line(tmp_path):
 
 
 @pytest.mark.mcp
-async def test_prepare_takes_the_line_one_based(tmp_path):
-    """SOURCE has five lines; line 5, its last, is in range when 1-based.
-
-    Masking renders the same witness for every in-range line of this file, so
-    the end of the file is where the base shows: read 0-based, 5 is past the
-    end and the witness comes back empty.
-    """
-    assert len(SOURCE.splitlines()) == 5
+@pytest.mark.parametrize("line", [3, 4], ids=["its tag's", "its own"])
+async def test_the_assertion_is_named_by_a_one_based_line(tmp_path, line):
     (tmp_path / "bgp.ivy").write_text(SOURCE)
     ctx = _StubCtx({"bgp": _StubIndex(str(tmp_path))}, root=str(tmp_path))
     tool_fn = _register_and_capture(ctx)
 
+    result = await tool_fn(**{**_PREPARE, "line": line})
+
+    assert result["witness_hash"] == KEY
+
+
+@pytest.mark.mcp
+@pytest.mark.parametrize(
+    "wrong, said",
+    [
+        ({"line": 5}, "line 5 holds no require, ensure, assume, assert or invariant"),
+        ({"line": 99}, "line 99 holds no require"),
+        ({"formula_text": "h >= 3"}, "line 4 holds require h = 0 | h >= 3"),
+        ({"kind": "assume"}, "line 4 holds require h = 0 | h >= 3"),
+    ],
+    ids=["another line", "past the end", "other words", "another keyword"],
+)
+async def test_an_assertion_that_does_not_stand_on_the_line_is_refused(
+    tmp_path, wrong, said
+):
+    """A rendering of it would be of nothing that stands."""
+    (tmp_path / "bgp.ivy").write_text(SOURCE)
+    ctx = _StubCtx({"bgp": _StubIndex(str(tmp_path))}, root=str(tmp_path))
+    tool_fn = _register_and_capture(ctx)
+
+    result = await tool_fn(**{**_PREPARE, **wrong})
+
+    assert result["outcome"]["reason"] == "invalid_argument"
+    assert said in result["message"]
+    assert "blind_input" not in result
+
+
+@pytest.mark.mcp
+@pytest.mark.parametrize(
+    "body, said",
+    [
+        ("require h = 0;", "line 3 holds it without an RFC tag"),
+        (
+            "if g { require h = 0; } else { require h = 0; }; # [rfc4271:4.3]",
+            "line 3 holds it at different events or under different tests "
+            "(action a and if g; action a and else g)",
+        ),
+    ],
+    ids=["no tag", "two tests"],
+)
+async def test_an_assertion_that_no_pair_could_be_made_of_is_not_prepared(
+    tmp_path, body, said
+):
+    """An auditor's run is paid, and its rendering would be lost or another's."""
+    source = f"#lang ivy1.7\naction a(h:nat) = {{\n    {body}\n}}\n"
+    (tmp_path / "bgp.ivy").write_text(source)
+    ctx = _StubCtx({"bgp": _StubIndex(str(tmp_path))}, root=str(tmp_path))
+    tool_fn = _register_and_capture(ctx)
+
+    result = await tool_fn(**{**_PREPARE, "line": 3, "formula_text": "h = 0"})
+
+    assert result["outcome"]["reason"] == "invalid_argument"
+    assert said in result["message"]
+
+
+@pytest.mark.mcp
+@pytest.mark.parametrize(
+    "edited",
+    [
+        SOURCE.replace("require h = 0 | h >= 3;", "if g { require h = 0 | h >= 3; }"),
+        SOURCE.replace("h >= 3;", "h > 3;"),
+        SOURCE.replace("action open_msg", "action update_msg"),
+        SOURCE.replace("# [rfc4271:4.2.2]", "#"),
+    ],
+    ids=["the conditions around it", "its words", "its event", "its tag"],
+)
+async def test_a_rendering_of_what_was_edited_since_prepare_is_refused(
+    tmp_path, edited
+):
+    """It is of the old statement, so it is never stored as the new one's."""
+    index_dir = _protocol(tmp_path)
+    ctx = _StubCtx({"bgp": _StubIndex(index_dir)}, root=str(tmp_path))
+    tool_fn = _register_and_capture(ctx)
+    path = "protocol-testing/bgp/bgp.ivy"
+    prepared = await tool_fn(**{**_PREPARE, "relative_path": path})
+    (tmp_path / path).write_text(edited)
+
     result = await tool_fn(
-        mode="prepare",
-        relative_path="bgp.ivy",
-        line=5,
-        formula_text="h = 0 | h >= 3",
+        **{**_ONE_RENDERING, "witness_hash": prepared["witness_hash"]}
     )
 
-    assert "h = 0 | h >= 3" in result["blind_input"]
+    assert result["outcome"]["reason"] == "invalid_argument"
+    said = "its words, its event, the tests around it or its tag changed since"
+    assert said in result["message"]
+    assert load_readbacks(index_dir) == {}
+
+
+@pytest.mark.mcp
+async def test_a_rendering_goes_to_no_other_protocols_index(tmp_path):
+    """There it would be stale from the start."""
+    _protocol(tmp_path)
+    quic = _protocol(tmp_path, SOURCE.replace("h >= 3", "h >= 4"), name="quic")
+    gone = Path(quic).parent / "gone.ivy"
+    gone.symlink_to(tmp_path / "nowhere.ivy")
+    ctx = _StubCtx({"quic": _StubIndex(quic)}, root=str(tmp_path))
+
+    result = await _register_and_capture(ctx)(**_ONE_RENDERING)
+
+    assert result["outcome"]["reason"] == "invalid_argument"
+    assert "No tagged statement of 'quic'" in result["message"]
+    assert "Ivy source not read: protocol-testing/quic/gone.ivy" in result["message"]
+    assert load_readbacks(quic) == {}
+
+
+@pytest.mark.mcp
+async def test_the_same_words_under_other_conditions_are_kept_apart(tmp_path):
+    source = SOURCE.replace(
+        "}\n", "    if g {\n        require h = 0 | h >= 3; # [rfc4271:4.3]\n    }\n}\n"
+    )
+    index_dir = _protocol(tmp_path, source)
+    ctx = _StubCtx({"bgp": _StubIndex(index_dir)}, root=str(tmp_path))
+    tool_fn = _register_and_capture(ctx)
+    call = {**_PREPARE, "relative_path": "protocol-testing/bgp/bgp.ivy"}
+    keys = [
+        (await tool_fn(**{**call, "line": line}))["witness_hash"] for line in (4, 6)
+    ]
+
+    first = await tool_fn(**{**_ONE_RENDERING, "witness_hash": keys[0]})
+    second = await tool_fn(
+        **{
+            **_ONE_RENDERING,
+            "witness_hash": keys[1],
+            "rendering": "Only while g holds.",
+        }
+    )
+
+    assert (first["total"], second["total"]) == (1, 2)
+    report = await tool_fn(mode="report")
+    assert [(p["req_id"], p["rendering"]) for p in report["pairs"]] == [
+        ("rfc4271:4.2.2", "Asserts h is zero."),
+        ("rfc4271:4.3", "Only while g holds."),
+    ]
+
+
+@pytest.mark.mcp
+async def test_a_record_without_requirement_ids_keeps_the_assertions_own_tags(tmp_path):
+    index_dir = _protocol(tmp_path)
+    ctx = _StubCtx({"bgp": _StubIndex(index_dir)}, root=str(tmp_path))
+
+    result = await _register_and_capture(ctx)(**_ONE_RENDERING)
+
+    stored = load_readbacks(index_dir)[result["recorded"]]
+    assert stored.req_ids == ["rfc4271:4.2.2"]
 
 
 @pytest.mark.mcp
@@ -393,26 +794,20 @@ async def test_a_recorded_rendering_comes_back_as_a_pair_through_the_tool(tmp_pa
     Every other tool-level test asserts a *rejection*. Without this one,
     deleting ``req_ids=req_ids`` from the record branch -- reinstating the
     brief's worst defect, a report that returns no pairs forever -- leaves
-    the suite green. Hashing ``rendering`` instead of ``formula_text`` would
-    also pass unnoticed.
+    the suite green.
     """
-    protocol_dir = tmp_path / "protocol-testing" / "bgp"
-    index_dir = protocol_dir / ".ivy-index"
-    protocol_dir.mkdir(parents=True)
-    (protocol_dir / "bgp_requirements.yaml").write_text(MANIFEST)
-
-    ctx = _StubCtx({"bgp": _StubIndex(str(index_dir))}, root=str(tmp_path))
+    index_dir = _protocol(tmp_path)
+    ctx = _StubCtx({"bgp": _StubIndex(index_dir)}, root=str(tmp_path))
     tool_fn = _register_and_capture(ctx)
 
     recorded = await tool_fn(
         mode="record",
-        formula_text="h = 0 | h >= 3",
-        kind="require",
+        witness_hash=KEY,
         rendering="Asserts h is zero or at least three.",
         model="claude-opus-5",
         req_ids=["rfc4271:4.2.2"],
     )
-    assert recorded["recorded"] == witness_hash("h = 0 | h >= 3", "require")
+    assert recorded["recorded"] == KEY
     assert recorded["total"] == 1
 
     reported = await tool_fn(mode="report")
@@ -423,7 +818,166 @@ async def test_a_recorded_rendering_comes_back_as_a_pair_through_the_tool(tmp_pa
     assert pair["req_id"] == "rfc4271:4.2.2"
     assert pair["rfc_text"].startswith("Hold Time MUST be zero")
     assert pair["rendering"].startswith("Asserts h is zero")
-    assert reported["judged"] == 1
+    assert _answers(reported) == (0, 0, 1)
+
+
+@pytest.fixture
+def recorded(tmp_path):
+    """The tool over a protocol with one read-back, of ``SOURCE``'s statement."""
+    index_dir = _protocol(tmp_path)
+    _record(index_dir, KEY, ["rfc4271:4.2.2"])
+    ctx = _StubCtx({"bgp": _StubIndex(index_dir)}, root=str(tmp_path))
+    return _register_and_capture(ctx)
+
+
+def _answer(answer, *req_ids):
+    """An answer on ``SOURCE``'s read-back, about its own tag when none is given."""
+    ids = list(req_ids) or ["rfc4271:4.2.2"]
+    return {"mode": "answer", "witness_hash": KEY, "req_ids": ids, "answer": answer}
+
+
+@pytest.mark.mcp
+@pytest.mark.parametrize("answer", ["matches", "does_not_match", "unsure"])
+async def test_the_users_answer_and_its_time_are_kept_on_the_readback(recorded, answer):
+    answered = await recorded(**_answer(answer))
+    report = await recorded(mode="report")
+
+    assert (answered["answered"], answered["mode"]) == (KEY, "answer")
+    (pair,) = report["pairs"]
+    assert (pair["answer"], pair["rendering"]) == (
+        answer,
+        "Asserts h is zero or at least three.",
+    )
+    assert pair["answered_at"] == answered["answered_at"]
+    assert datetime.fromisoformat(pair["answered_at"]).tzinfo is not None
+
+
+@pytest.mark.mcp
+async def test_a_second_answer_replaces_the_first(recorded):
+    await recorded(**_answer("unsure"))
+    unsure = await recorded(mode="report")
+    await recorded(**_answer("matches"))
+    matches = await recorded(mode="report")
+
+    assert (_answers(unsure), _answers(matches)) == ((0, 0, 1), (1, 0, 0))
+    assert matches["pairs"][0]["answer"] == "matches"
+
+
+@pytest.mark.mcp
+def test_the_report_counts_the_covered_requirements_alone(tmp_path):
+    """As coverage does: a trivial assertion covers nothing, and no tag, nothing."""
+    source = "action a(h:nat)\nbefore a {\n    require true; # [rfc4271:4.2.2]\n}\n"
+    index_dir = _protocol(tmp_path, source)
+    key = witness_hash("true", "require", event="before a")
+    _record(index_dir, key)
+    answer_readback(index_dir, key, _RENDERING, ["rfc4271:4.2.2"], "matches")
+
+    out = report_readbacks(index_dir, str(tmp_path), "bgp", ())
+
+    assert [pair["answer"] for pair in out["pairs"]] == ["matches"]
+    assert _answers(out) == (0, 0, 0)
+
+
+@pytest.mark.mcp
+async def test_an_answer_is_about_one_requirement_and_no_other_of_the_same_words(
+    recorded, tmp_path
+):
+    """The user compared one sentence; the others are other questions."""
+    source = tmp_path / "protocol-testing" / "bgp" / "bgp.ivy"
+
+    async def given():
+        report = await recorded(mode="report")
+        answers = {pair["req_id"]: pair["answer"] for pair in report["pairs"]}
+        return answers, _answers(report)
+
+    await recorded(**_answer("matches"))
+    # The tag is no part of the witness, so the read-back stands with one more.
+    source.write_text(SOURCE.replace("h >= 3;", "h >= 3; # [rfc4271:4.3]"))
+    tagged = await given()
+    await recorded(**_answer("does_not_match", "rfc4271:4.3"))
+
+    both = {"rfc4271:4.2.2": "matches", "rfc4271:4.3": None}
+    assert tagged == (both, (1, 0, 1))
+    both["rfc4271:4.3"] = "does_not_match"
+    assert await given() == (both, (1, 1, 0))
+
+
+@pytest.mark.mcp
+async def test_a_new_rendering_has_no_answer_yet(recorded):
+    """The user answered about the old one."""
+    await recorded(**_answer("matches"))
+
+    await recorded(**_ONE_RENDERING)
+
+    (pair,) = (await recorded(mode="report"))["pairs"]
+    assert (pair["answer"], pair["answered_at"]) == (None, None)
+
+
+@pytest.mark.mcp
+@pytest.mark.parametrize(
+    "wrong, said",
+    [
+        ({"witness_hash": ""}, "answer requires the witness_hash"),
+        ({"req_ids": None}, "answer requires the witness_hash"),
+        ({"answer": None}, "answer requires the witness_hash"),
+        ({"witness_hash": "0" * 64}, "No pair of 'bgp' has the witness_hash '000"),
+        ({"req_ids": ["rfc4271:4.2.2", "rfc4271:4.3"]}, "beside rfc4271:4.3: take"),
+    ],
+    ids=["no witness", "no requirement", "no answer", "no read-back", "no tag of it"],
+)
+async def test_an_answer_to_nothing_is_refused(recorded, wrong, said):
+    result = await recorded(**{**_answer("matches"), **wrong})
+
+    assert result["outcome"]["reason"] == "invalid_argument"
+    assert said in result["message"]
+    (pair,) = (await recorded(mode="report"))["pairs"]
+    assert pair["answer"] is None
+
+
+@pytest.mark.mcp
+async def test_an_answer_goes_to_no_rendering_recorded_while_it_was_checked(
+    recorded, monkeypatch
+):
+    """The user compared the one before, and is to be asked about the new one."""
+
+    def report_then_record(index_dir, *where):
+        report = report_readbacks(index_dir, *where)
+        record_readback(index_dir, KEY, "Asserts something else.", "m")
+        return report
+
+    with monkeypatch.context() as patched:
+        patched.setattr(
+            "ivy_lsp.mcp.tools.readback.report_readbacks", report_then_record
+        )
+        refused = await recorded(**_answer("matches"))
+    report = await recorded(mode="report")
+
+    assert refused["outcome"]["reason"] == "invalid_argument"
+    assert "mode=report" in refused["message"]
+    (pair,) = report["pairs"]
+    assert (pair["rendering"], pair["answer"]) == ("Asserts something else.", None)
+    assert _answers(report) == (0, 0, 1)
+
+
+@pytest.mark.mcp
+def test_writers_that_run_at_once_lose_nothing_of_each_other(tmp_path):
+    """Each writes the whole file, and sessions side by side share one."""
+    ready = threading.Barrier(4)
+
+    def write(writer):
+        ready.wait()
+        for n in range(8):
+            key = f"{writer}-{n}"
+            _record(str(tmp_path), key)
+            answer_readback(str(tmp_path), key, _RENDERING, ["rfc4271:4.3"], "matches")
+
+    with ThreadPoolExecutor(4) as pool:
+        list(pool.map(write, range(4)))
+
+    stored = load_readbacks(str(tmp_path))
+    assert len(stored) == 32
+    answers = {record.answer_on("rfc4271:4.3")["answer"] for record in stored.values()}
+    assert answers == {"matches"}
 
 
 @pytest.mark.mcp
@@ -485,29 +1039,26 @@ async def test_readback_runs_while_the_semantic_model_is_building(tmp_path):
     result = await tool_fn(mode="report")
 
     assert "pairs" in result, f"tool refused to run while model built: {result}"
-    assert result["judged"] == 0
+    assert _answers(result) == (0, 0, 0)
 
 
 @pytest.mark.mcp
 async def test_every_mode_stamps_its_dispatch_key(tmp_path):
     """The formatter registry routes on result["mode"]; an unstamped branch loses it."""
-    protocol_dir = tmp_path / "protocol-testing" / "bgp"
-    index_dir = protocol_dir / ".ivy-index"
-    protocol_dir.mkdir(parents=True)
-    (protocol_dir / "bgp_requirements.yaml").write_text(MANIFEST)
+    index_dir = _protocol(tmp_path)
     (tmp_path / "bgp.ivy").write_text(SOURCE)
 
-    ctx = _StubCtx({"bgp": _StubIndex(str(index_dir))}, root=str(tmp_path))
+    ctx = _StubCtx({"bgp": _StubIndex(index_dir)}, root=str(tmp_path))
     tool_fn = _register_and_capture(ctx)
 
     prepared = await tool_fn(
         mode="prepare", relative_path="bgp.ivy", line=4, formula_text="h = 0 | h >= 3"
     )
     recorded = await tool_fn(
-        mode="record", formula_text="h = 0 | h >= 3", rendering="Asserts.", model="m"
+        **{**_ONE_RENDERING, "rendering": "Asserts."},
     )
     reported = await tool_fn(mode="report")
-    rejected = await tool_fn(mode="record", formula_text="", rendering="Asserts.")
+    rejected = await tool_fn(mode="record", witness_hash="", rendering="Asserts.")
 
     assert prepared["mode"] == "prepare"
     assert recorded["mode"] == "record"
@@ -520,13 +1071,10 @@ async def test_every_mode_stamps_its_dispatch_key(tmp_path):
 # A tool context that holds no stored-index context says why it consulted none
 # ---------------------------------------------------------------------------
 
-SIDECAR_TEXT = (
-    "This Language Server's tools do not read its stored indexes, so no "
-    "read-back index can be consulted on this route."
-)
 NOT_STARTED_TEXT = (
     "No stored-index load was started for this server's tools, so no read-back "
-    "index can be consulted."
+    "index can be consulted. Restart the MCP server: it loads them and answers "
+    "ivy_readback itself."
 )
 
 
@@ -548,10 +1096,10 @@ def _sidecar_context_before_the_handshake(root):
     workspace context instead, which is the loaded-context case, not this one.
     """
     server = MagicMock()
-    server._indexer = None
-    server._workspace_context = None
+    server.indexer = None
+    server.workspace_context = None
     ctx = ToolContext.from_lsp_server(server)
-    server._indexer = SimpleNamespace(_workspace_root=str(root), resolver=None)
+    server.indexer = SimpleNamespace(workspace_root=str(root), resolver=None)
     ctx.root = str(root)
     assert ctx.workspace_context is None
     assert ctx._lsp_server_ref is server
@@ -584,35 +1132,42 @@ def _assert_no_stored_index(data, text):
     assert "ivy_index" not in json.dumps(data)
 
 
-_RECORD = {"formula_text": "h = 0", "rendering": "Asserts h is zero.", "model": "m"}
+_RECORD = {key: value for key, value in _ONE_RENDERING.items() if key != "mode"}
+_RECORD |= {"req_ids": ["rfc4271:4.2.2"], "answer": "matches"}
+
+
+@pytest.fixture
+def root(tmp_path):
+    """A workspace root with the source that ``_RECORD`` names."""
+    (tmp_path / "bgp.ivy").write_text(SOURCE)
+    return tmp_path
 
 
 @pytest.mark.mcp
-@pytest.mark.parametrize("mode", ["record", "report"])
+@pytest.mark.parametrize("mode", ["record", "answer", "report"])
 @pytest.mark.parametrize("protocol", [None, "bgp"], ids=["inferred", "named"])
-async def test_a_sidecar_refuses_with_no_stored_index_whatever_protocol_says(
-    tmp_path, mode, protocol
+async def test_a_sidecar_asked_itself_sends_a_readback_to_the_mcp_server(
+    root, mode, protocol
 ):
-    """A sidecar's tools never read the stored indexes its server loaded.
+    """Only an MCP server of another engine version asks it.
 
-    The refusal says so before any protocol is resolved: with none named it
-    used to answer "No protocol resolved", and with one named "run ivy_index
-    first", which on this route reloads nothing.
+    The refusal comes before any protocol is resolved: "No protocol resolved" and
+    "run ivy_index first" would send the caller to what changes nothing there.
     """
-    app = create_mcp_app(_sidecar_context_before_the_handshake(tmp_path))
+    app = create_mcp_app(_sidecar_context_before_the_handshake(root))
     args = {"mode": mode, **_RECORD}
     if protocol is not None:
         args["protocol"] = protocol
 
-    _assert_no_stored_index(await _readback(app, **args), SIDECAR_TEXT)
+    _assert_no_stored_index(await _readback(app, **args), NOT_STARTED_TEXT)
 
 
 @pytest.mark.mcp
-@pytest.mark.parametrize("mode", ["record", "report"])
+@pytest.mark.parametrize("mode", ["record", "answer", "report"])
 async def test_an_mcp_process_whose_load_failed_names_the_error_and_the_restart(
-    tmp_path, mode
+    root, mode
 ):
-    app = _failed_load_app(tmp_path)
+    app = _failed_load_app(root)
 
     data = await _readback(app, mode=mode, protocol="bgp", **_RECORD)
 
@@ -620,19 +1175,20 @@ async def test_an_mcp_process_whose_load_failed_names_the_error_and_the_restart(
 
 
 @pytest.mark.mcp
-def test_a_failed_load_known_only_to_its_record_names_that_records_error():
+async def test_a_failed_load_known_only_to_its_record_names_that_records_error(
+    tmp_path,
+):
     """A pre-warm thread that stops mid-load leaves its error on the record alone."""
     error = "the pre-warm thread stopped before the stored-index load ended"
-    ctx = SimpleNamespace(
-        workspace_context=None,
-        workspace_context_error=None,
+    ctx = ToolContext(
+        root=str(tmp_path),
         get_stored_index_load=lambda: {"state": "failed", "error": error},
     )
+    assert (ctx.workspace_context, ctx.workspace_context_error) == (None, None)
 
-    result = _resolve_index_dir(ctx, "bgp")
+    data = await _readback(create_mcp_app(ctx), mode="report", protocol="bgp")
 
-    assert result["message"] == _failed_load_text(error)
-    assert result["outcome"]["reason"] == "no_stored_index"
+    _assert_no_stored_index(data, _failed_load_text(error))
 
 
 @pytest.mark.mcp
@@ -647,6 +1203,7 @@ async def test_a_context_no_load_was_asked_for_says_so(tmp_path):
 @pytest.mark.mcp
 async def test_a_loaded_context_lacking_the_protocol_keeps_its_advice(tmp_path):
     """There ivy_index rebuilds the protocol's stored index and the context reloads."""
+    write_ivy_files(tmp_path, {"protocol-testing/bgp/bgp.ivy": "type t\n"})
     app = get_mcp_app(workspace_root=str(tmp_path))
 
     data = await _readback(app, mode="report", protocol="bgp")
@@ -662,13 +1219,69 @@ async def test_a_loaded_context_lacking_the_protocol_keeps_its_advice(tmp_path):
 
 
 @pytest.mark.mcp
-async def test_a_loaded_context_where_no_protocol_resolves_is_unchanged(tmp_path):
+@pytest.mark.parametrize("mode", ["record", "answer", "report"])
+@pytest.mark.parametrize(
+    "folder, excluded, why",
+    [
+        (
+            "old",
+            ["protocol-testing/old"],
+            "protocol-testing/old/ is not searched: the project excludes "
+            "protocol-testing/old",
+        ),
+        ("some", ["protocol-testing/some/a"], None),
+        ("none", [], None),
+    ],
+    ids=["its folder is excluded", "its files' folder is excluded", "it has no file"],
+)
+async def test_a_protocol_that_ivy_index_does_not_build_is_not_sent_to_it(
+    root, mode, folder, excluded, why
+):
+    protocols = root / "protocol-testing"
+    write_ivy_files(protocols, {"old/a/f.ivy": "type t\n", "some/a/f.ivy": "type t\n"})
+    (protocols / "none").mkdir()
+    marker = {"version": 3, "exclude_paths": excluded}
+    (root / ".ivyworkspace").write_text(json.dumps(marker))
+    app = get_mcp_app(workspace_root=str(root))
+    built = json.loads(
+        extract_text(await app.call_tool("ivy_index", {"protocol": folder}))
+    )
+    # What the call does: it refuses, or builds nothing.
+    assert "summaries" not in built if why else built["summaries"][0]["files"] == 0
+
+    data = await _readback(app, mode=mode, protocol=folder, **_RECORD)
+
+    why = why or f"it finds no .ivy file to index in protocol-testing/{folder}/"
+    text = f"No loaded index for protocol '{folder}', and ivy_index builds none: {why}."
+    assert data["message"] == data["outcome"]["detail"] == text
+    assert data["outcome"]["reason"] == "no_stored_index"
+    assert not (protocols / folder / ".ivy-index").exists()
+
+
+@pytest.mark.mcp
+async def test_a_protocol_without_a_marker_that_is_not_indexed_yet_draws_no_warning(
+    tmp_path, caplog
+):
+    """Its answer sends the caller to ``ivy_index``: the search of its files worked."""
+    write_ivy_files(tmp_path / "protocol-testing", {"p/f.ivy": "type t\n"})
+    app = get_mcp_app(workspace_root=str(tmp_path))
+    await _readback(app, mode="report")
+    caplog.clear()
+
+    data = await _readback(app, mode="report", protocol="p")
+
+    assert data["message"] == "No loaded index for protocol 'p'; run ivy_index first."
+    assert [r.getMessage() for r in caplog.records if r.levelname == "WARNING"] == []
+
+
+@pytest.mark.mcp
+async def test_a_loaded_context_where_no_protocol_resolves_is_an_argument_error(
+    tmp_path,
+):
     """A loaded context holding no protocol is the argument error, not an absent one."""
     app = get_mcp_app(workspace_root=str(tmp_path))
 
     data = await _readback(app, mode="report")
 
     assert data["message"].startswith("No protocol resolved; pass protocol=")
-    # The handler attaches no outcome of its own; the server's default types it.
-    assert "outcome" not in data
-    assert default_outcome("ivy_readback", data)["reason"] == "internal_error"
+    assert data["outcome"]["reason"] == "invalid_argument"

@@ -1,19 +1,23 @@
-"""While a Language Server's deep index runs, a search and the readings of the test scopes wait.
+"""During a Language Server's deep index, a search and the test scopes' readings wait.
 
-A run of the deep index re-reads every test entry point and verification harness with Ivy's
-parser and builds the test scopes again once all are read. Its window is open from the run's
-start until its thread ends, however it ends: its end, an exception, a refused process pool or
-a stop. While the window is open, ``ivy_search``, ``ivy_analysis``' scope mode, ``ivy_coverage``'s
-reading of a test scope and ``ivy_model_info``'s redirect answer that they are still computing,
-naming the run's count of files re-read; ``ivy_diagnostics`` keeps its coverage hints and says
-how many of the files they can depend on the run has not read yet. A run that ended with files
-unread is named on those replies afterwards, under ``deep_index_ended_early``. A Re-index
-starts a new run with a fresh progress record: the graph reads ``building`` while its scan runs,
-an old run still going neither closes the new window nor writes into its record, and stops at
-its next file. Only a Language Server's sidecar has a window; the stdio MCP process has none.
+A run of the deep index re-reads every test entry point and verification harness with
+Ivy's parser and builds the test scopes again once all are read. Its window is open from
+the run's start until its thread ends, however it ends: its end, an exception, the
+interpreter's end or a stop. A process pool that the system refuses, or that breaks,
+does not end the run: the files without a result are then read one by one. While the
+window is open, ``ivy_search``, ``ivy_analysis``' scope mode, ``ivy_coverage``'s reading
+of a test scope and ``ivy_model_info``'s redirect answer that they are still computing,
+naming the run's count of files re-read;
+``ivy_diagnostics`` keeps its coverage hints and says how many of the files they can
+depend on the run has not read yet. A run that ended with files unread is named on those
+replies afterwards, under ``deep_index_ended_early``. A Re-index starts a new run with a
+fresh progress record: the graph reads ``building`` while its scan runs, an old run
+still going neither closes the new window nor writes into its record, and stops at its
+next file. Only a Language Server's sidecar has a window; the stdio MCP process has
+none.
 
-The helpers under test are imported inside each test that calls them, so a run on code that
-lacks them fails test by test.
+The helpers under test are imported inside each test that calls them, so a run on code
+that lacks them fails test by test.
 """
 
 from __future__ import annotations
@@ -30,31 +34,41 @@ import pytest
 
 from ivy_lsp.core.indexer.include_resolver import IncludeResolver
 from ivy_lsp.core.indexer.workspace_indexer import WorkspaceIndexer
-from ivy_lsp.infra.config import reset_config
+from ivy_lsp.core.parsing.parser_session import IvyParserWrapper
 from ivy_lsp.mcp import outcome as oc
 from ivy_lsp.mcp.context import ToolContext
 from ivy_lsp.mcp.server import McpServerState
 from tests.helpers.mcp_helpers import extract_text
-from tests.test_coverage_scope_reading import (
+from tests.helpers.process_pools import (
+    PoolRefusedItsQueueThread,
+    PoolRefusedItsThread,
+    failing_pool,
+    pool_refused_a_later_worker,
+)
+from tests.helpers.quic_coverage import (
     FRAME,
     HELD,
     QUIC,
     STACK,
-    _app_with_graph,
-    _graph_holding,
-    _held_graph,
-    _mode,
-    _scope,
-    quic_workspace,
+    app_with_graph,
+    coverage,
+    coverage_mode,
+    graph_holding,
+    held_graph,
+    quic_test_scope,
 )
 
 pytestmark = pytest.mark.unit
 
-# Imported fixtures register under the names they are bound to here.
-_FIXTURES = (quic_workspace,)
-
 _REAL_THREAD = threading.Thread
 _HARNESS = f"{QUIC}/quic_stack/quic_harness.ivy"
+_POOL = "ivy_lsp.core.indexer.parallel_indexer.ProcessPoolExecutor"
+
+
+@pytest.fixture
+def quic_workspace(quic_coverage_workspace):
+    """The quic folder of ``tests/helpers/quic_coverage.py``."""
+    return quic_coverage_workspace
 
 
 def _window(files, *, open_=True, attempted=(), reread=0, of=None):
@@ -80,7 +94,7 @@ def _assert_still_computing(payload: dict, tool: str) -> None:
     oc.validate(payload["outcome"])
 
 
-# --- the run's window, on the indexer -----------------------------------------------------------
+# --- the run's window, on the indexer -------------------------------------------------
 
 
 class _DeepIndexThreads:
@@ -111,7 +125,7 @@ def threads():
 
 
 def _harnesses(root, count: int) -> list:
-    """*count* verification harnesses under *root*: files with export lines of their own."""
+    """*count* verification harnesses in *root*, each with export lines of its own."""
     paths = []
     for i in range(count):
         path = root / f"h{i}.ivy"
@@ -133,13 +147,13 @@ def _indexer(root, parser=None) -> WorkspaceIndexer:
 
 
 def _sidecar_server(indexer) -> MagicMock:
-    from tests.test_analysis_record_reader import _pipeline
+    from tests.helpers.null_pipeline import null_pipeline
 
     server = MagicMock()
-    server._workspace_context = None
-    server._initializing = False
-    server._indexer = indexer
-    server.analysis_pipeline = _pipeline()
+    server.workspace_context = None
+    server.initializing = False
+    server.indexer = indexer
+    server.analysis_pipeline = null_pipeline()
     return server
 
 
@@ -192,24 +206,21 @@ class TestTheWindow:
         assert indexer.get_deep_index_progress()["running"] is False
         assert indexer.deep_index_window().open is False
 
-    def test_a_refused_pool_closes_the_window_and_the_phase_reads_idle(
-        self, tmp_path, threads, monkeypatch
+    def test_the_interpreters_end_closes_the_window_and_the_phase_reads_idle(
+        self, tmp_path, threads, monkeypatch, parse_workers
     ):
-        """A pool that returns nothing ends the run: the record no longer reads indexing."""
-        from ivy_lsp.core.indexer.parallel_indexer import ParallelDeepIndexer
+        """A pool that may take no more files then ends the run, with none re-read."""
+        parse_workers(2)
+        ending = "cannot schedule new futures after interpreter shutdown"
+        monkeypatch.setattr(_POOL, failing_pool(RuntimeError(ending), takes=2))
+        paths = _harnesses(tmp_path, 4)
+        parser = _failing_parser()
+        indexer = _indexer(tmp_path, parser)
+        indexer.index_workspace()
 
-        monkeypatch.setenv("IVY_LSP_PARSE_WORKERS", "2")
-        reset_config()
-        try:
-            paths = _harnesses(tmp_path, 4)
-            indexer = _indexer(tmp_path)
-            indexer.index_workspace()
-            with patch.object(ParallelDeepIndexer, "parse_files", return_value={}):
-                threads.run()
-        finally:
-            monkeypatch.delenv("IVY_LSP_PARSE_WORKERS")
-            reset_config()
+        threads.run()
 
+        parser.parse.assert_not_called()
         record = ToolContext.from_lsp_server(
             _sidecar_server(indexer)
         ).read_analysis_record(paths, 1)
@@ -230,6 +241,212 @@ class TestTheWindow:
 
         assert threads.kept == []
         assert indexer.deep_index_window() is None
+
+
+class _RefusedAtTheStart:
+    """A process pool that the system does not let anyone make."""
+
+    def __init__(self, **kwargs) -> None:
+        raise PermissionError("no process pool here")
+
+
+class _RefusedForTooFewSemaphores:
+    """A process pool that the system has not the means for."""
+
+    def __init__(self, **kwargs) -> None:
+        raise NotImplementedError("system provides too few semaphores")
+
+
+class _RefusedAtTheFirstWorker:
+    """A process pool that is made, and whose first worker cannot start."""
+
+    def __init__(self, **kwargs) -> None:
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info) -> bool:
+        return False
+
+    def submit(self, *args):
+        raise BlockingIOError("no more processes")
+
+    def shutdown(self, **kwargs) -> None:
+        pass
+
+
+class TestARefusedPool:
+    """The system refuses the process pool: the run reads its files one by one."""
+
+    @pytest.fixture(
+        params=[
+            _RefusedAtTheStart,
+            _RefusedForTooFewSemaphores,
+            _RefusedAtTheFirstWorker,
+            PoolRefusedItsThread,
+            PoolRefusedItsQueueThread,
+        ]
+    )
+    def refused(self, request, monkeypatch, parse_workers):
+        """Two parse workers, and no pool to run them in."""
+        parse_workers(2)
+        monkeypatch.setattr(_POOL, request.param)
+
+    def test_the_run_reads_every_file_and_ends_whole(
+        self, tmp_path, threads, refused, caplog
+    ):
+        paths = _harnesses(tmp_path, 4)
+        parser = _failing_parser()
+        shown, ended = [], []
+        indexer = WorkspaceIndexer(
+            str(tmp_path),
+            parser,
+            IncludeResolver(str(tmp_path)),
+            progress_callback=lambda done, total, _file: shown.append((done, total)),
+            done_callback=lambda: ended.append(indexer.deep_index_window()),
+        )
+        indexer.index_workspace()
+
+        threads.run()
+
+        window = indexer.deep_index_window()
+        assert (window.open, window.reread, window.of) == (False, 4, 4)
+        assert window.ended_early is False
+        assert window.attempted == frozenset(paths)
+        assert sorted(call.args[1] for call in parser.parse.call_args_list) == paths
+        assert shown == [(0, 4), (1, 4), (2, 4), (3, 4), (4, 4), (4, 4)]
+        # What follows the deep index, the bulk compile and analysis, starts once,
+        # after the last file.
+        assert ended == [window]
+        warned = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+        ending = "reading its 4 files one by one"
+        assert len([w for w in warned if w.endswith(ending)]) == 1
+
+    def test_a_shutdown_ends_the_run_at_its_next_file(self, tmp_path, threads, refused):
+        _harnesses(tmp_path, 4)
+        parser = _failing_parser()
+        indexer = _indexer(tmp_path, parser)
+
+        def parse(source, path):
+            indexer.request_stop()
+            return MagicMock(success=False, ast=None, errors=[])
+
+        parser.parse.side_effect = parse
+        indexer.index_workspace()
+
+        threads.run()
+
+        assert parser.parse.call_count == 1
+        window = indexer.deep_index_window()
+        assert (window.open, window.reread, window.of) == (False, 1, 4)
+
+
+class TestAPoolThatFailsLate:
+    """The pool started, then gave no result for some files: those are read here."""
+
+    _BROKEN = concurrent.futures.process.BrokenProcessPool("a worker died")
+
+    @pytest.fixture
+    def index_through(self, tmp_path, threads, monkeypatch, parse_workers):
+        """Return a function that indexes four harnesses through a stand-in pool."""
+
+        def _index(pool, parser):
+            parse_workers(2)
+            monkeypatch.setattr(_POOL, pool)
+            paths = _harnesses(tmp_path, 4)
+            shown, ended = [], []
+            indexer = WorkspaceIndexer(
+                str(tmp_path),
+                parser,
+                IncludeResolver(str(tmp_path)),
+                progress_callback=lambda done, total, _: shown.append((done, total)),
+                done_callback=lambda: ended.append(indexer.deep_index_window()),
+            )
+            indexer.index_workspace()
+            return indexer, paths, shown, ended
+
+        return _index
+
+    @pytest.mark.parametrize("takes", [None, 3], ids=["its-results", "the-hand-out"])
+    def test_a_file_a_broken_pool_did_not_read_is_read_once(
+        self, index_through, threads, caplog, takes
+    ):
+        pool = failing_pool(self._BROKEN, reads=2, takes=takes)
+        parser = MagicMock(wraps=IvyParserWrapper())
+        indexer, paths, shown, ended = index_through(pool, parser)
+
+        threads.run()
+
+        assert pool.read == paths[:2]
+        assert [call.args[1] for call in parser.parse.call_args_list] == paths[2:]
+        statuses = indexer.get_deep_index_progress()["file_statuses"]
+        assert [p for p in paths if statuses[p].deep_parse_succeeded] == paths
+        assert shown == [(0, 4), (1, 4), (2, 4), (3, 4), (4, 4), (4, 4)]
+        window = indexer.deep_index_window()
+        assert (window.open, window.reread, window.of) == (False, 4, 4)
+        assert ended == [window]
+        warned = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+        ending = "gave no result for 2 of 4 files; reading them one by one"
+        assert len([w for w in warned if w.endswith(ending)]) == 1
+
+    def test_a_shutdown_ends_the_second_reading_at_its_next_file(
+        self, index_through, threads
+    ):
+        parser = _failing_parser()
+        pool = failing_pool(self._BROKEN, reads=1)
+        indexer, paths, shown, ended = index_through(pool, parser)
+
+        def parse(source, path):
+            indexer.request_stop()
+            return MagicMock(success=False, ast=None, errors=[])
+
+        parser.parse.side_effect = parse
+
+        threads.run()
+
+        assert parser.parse.call_count == 1
+        window = indexer.deep_index_window()
+        assert (window.open, window.reread, window.of) == (False, 2, 4)
+
+    def test_a_pool_a_shutdown_broke_is_not_read_after(
+        self, index_through, threads, caplog
+    ):
+        """A shutdown kills the workers, which breaks the pool."""
+        parser = _failing_parser()
+        broken = failing_pool(self._BROKEN)
+        indexer = None
+
+        class _BrokenByTheShutdown(broken):
+            def __exit__(self, *exc_info):
+                indexer.request_stop()
+                return False
+
+        indexer, *_rest = index_through(_BrokenByTheShutdown, parser)
+
+        threads.run()
+
+        parser.parse.assert_not_called()
+        assert not [r for r in caplog.records if "one by one" in r.getMessage()]
+
+    @pytest.mark.parametrize(
+        "refusal",
+        [BlockingIOError("no more processes"), NotImplementedError("no semaphores")],
+        ids=["an-OSError", "NotImplementedError"],
+    )
+    def test_no_waiting_file_is_read_by_a_pool_refused_a_worker(
+        self, index_through, threads, refusal
+    ):
+        """The pool finishes the file it is reading; the run then reads all four."""
+        pool = pool_refused_a_later_worker(takes=3, refusal=refusal)
+        parser = _failing_parser()
+        indexer, paths, shown, _ended = index_through(pool, parser)
+
+        threads.run()
+
+        assert pool.read == paths[:1]
+        assert [call.args[1] for call in parser.parse.call_args_list] == paths
+        assert shown == [(0, 4), (1, 4), (2, 4), (3, 4), (4, 4), (4, 4)]
 
 
 class TestAReindex:
@@ -281,11 +498,41 @@ class TestAReindex:
         assert parser.parse.call_count == 1, "the old run went on past its next file"
         assert indexer.deep_index_window().open is True
 
+    def test_an_old_run_writes_no_row_of_the_text_it_parsed(self, tmp_path, threads):
+        """The file is rewritten and indexed again while the old run parses it."""
+        (path,) = _harnesses(tmp_path, 1)
+        ivy, parsed, release = IvyParserWrapper(), threading.Event(), threading.Event()
+
+        def parse(source, filename):
+            result = ivy.parse(source, filename)
+            parsed.set()
+            release.wait(10)
+            return result
+
+        parser = MagicMock()
+        parser.parse.side_effect = parse
+        indexer = _indexer(tmp_path, parser)
+        indexer.index_workspace()
+        old = _REAL_THREAD(target=threads.run, args=(0,), daemon=True)
+        old.start()
+        assert parsed.wait(10)
+
+        with open(path, "w") as harness:
+            harness.write("#lang ivy1.7\n\ntype t\n\naction b\n\nexport b\n")
+        indexer.index_workspace()
+        release.set()
+        old.join(10)
+
+        assert not old.is_alive()
+        graph = indexer.requirement_graph.snapshot()
+        assert {(a.name, a.line) for a in graph.actions.values()} == {("b", 4)}
+        assert not indexer.lookup_symbol("a")
+
     def test_a_sidecar_graph_status_reads_building_while_a_reindex_scans(self):
         from ivy_lsp.lsp.ui.status import IndexingState
 
         server = MagicMock()
-        server._initializing = False
+        server.initializing = False
         server.state_tracker.indexing_state = IndexingState.INDEXING
         ctx = ToolContext.from_lsp_server(server)
 
@@ -311,7 +558,7 @@ class TestTheRoutes:
         assert ctx.get_deep_index_window() is None
 
 
-# --- the readers that wait for it ---------------------------------------------------------------
+# --- the readers that wait for it -----------------------------------------------------
 
 
 def _counting_graph(ctx, graph) -> list:
@@ -326,18 +573,42 @@ def _counting_graph(ctx, graph) -> list:
     return reads
 
 
+def _window_that_changes_at_the_graph(ctx, graph, ended: str) -> list:
+    """Hand *ctx* *graph*, and another window from the moment the graph is read.
+
+    A run that ended early stands ``before`` the read, which a Re-index's open
+    window then takes the place of; or it stands ``after`` it, where there was
+    no window.
+
+    Returns:
+        A list that holds ``True`` once the window has changed.
+    """
+    files = ["/ws/a.ivy", "/ws/b.ivy"]
+    early = _window(files, open_=False, reread=1)
+    windows = [early, _window(files)] if ended == "before" else [None, early]
+    swapped: list = []
+
+    async def _graph(timeout: float = 0.0):
+        swapped.append(True)
+        return graph
+
+    ctx.get_req_graph_or_none = _graph
+    ctx.get_deep_index_window = lambda: windows[bool(swapped)]
+    return swapped
+
+
 class TestASearch:
     @pytest.mark.asyncio
     async def test_a_search_inside_the_window_is_still_computing(self, tmp_path):
-        from tests.test_ivy_search import _register_and_capture
+        from tests.helpers.search_tool import registered_search
 
         ctx = McpServerState(root=str(tmp_path)).build_tool_context()
-        reads = _counting_graph(ctx, _graph_holding())
+        reads = _counting_graph(ctx, graph_holding())
         ctx.get_deep_index_window = lambda: _window(
             [tmp_path / "a.ivy", tmp_path / "b.ivy"], reread=1
         )
 
-        result = await _register_and_capture(ctx)(q="hold timer")
+        result = await registered_search(ctx)(q="hold timer")
 
         _assert_still_computing(result, "ivy_search")
         assert "results" not in result
@@ -350,47 +621,65 @@ class TestASearch:
 
     @pytest.mark.asyncio
     async def test_a_search_after_an_early_end_answers_and_says_so(self, tmp_path):
-        from tests.test_ivy_search import _register_and_capture
+        from tests.helpers.search_tool import registered_search
 
         ctx = McpServerState(root=str(tmp_path)).build_tool_context()
-        _counting_graph(ctx, _graph_holding())
+        _counting_graph(ctx, graph_holding())
         ctx.get_deep_index_window = lambda: _window(
             [tmp_path / "a.ivy", tmp_path / "b.ivy"], open_=False, reread=1
         )
 
-        result = await _register_and_capture(ctx)(q="hold timer")
+        result = await registered_search(ctx)(q="hold timer")
 
         assert "results" in result
         assert result["deep_index_ended_early"] == {"reread": 1, "of": 2}
 
     @pytest.mark.asyncio
     async def test_a_search_after_a_whole_run_carries_no_note(self, tmp_path):
-        from tests.test_ivy_search import _register_and_capture
+        from tests.helpers.search_tool import registered_search
 
         ctx = McpServerState(root=str(tmp_path)).build_tool_context()
-        _counting_graph(ctx, _graph_holding())
+        _counting_graph(ctx, graph_holding())
         ctx.get_deep_index_window = lambda: _window(
             [tmp_path / "a.ivy"], open_=False, reread=1
         )
 
-        result = await _register_and_capture(ctx)(q="hold timer")
+        result = await registered_search(ctx)(q="hold timer")
 
         assert "results" in result
         assert "deep_index_ended_early" not in result
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("ended", ["before", "after"])
+    async def test_an_early_end_is_said_on_either_side_of_the_graph(
+        self, tmp_path, ended
+    ):
+        from tests.helpers.search_tool import registered_search
+
+        ctx = McpServerState(root=str(tmp_path)).build_tool_context()
+        swapped = _window_that_changes_at_the_graph(ctx, graph_holding(), ended)
+
+        result = await registered_search(ctx)(q="hold timer")
+
+        assert swapped and "results" in result
+        assert result["deep_index_ended_early"] == {"reread": 1, "of": 2}
 
 
 class TestTheScopeMode:
     @pytest.mark.asyncio
     async def test_a_scope_reading_inside_the_window_is_still_computing(self, tmp_path):
-        from tests.test_analysis_scope_reply import _context, _rel
-        from tests.test_analysis_scope_reply import _scope as _scope_mode
-        from tests.test_analysis_scope_reply import _workspace
+        from tests.helpers.scope_analysis import (
+            analysed_scope,
+            demo_path,
+            demo_workspace,
+            graph_context,
+        )
 
-        root, graph = _workspace(tmp_path)
-        ctx = _context(root, graph)
-        ctx.get_deep_index_window = lambda: _window([root / _rel("zzz_base")])
+        root, graph = demo_workspace(tmp_path)
+        ctx = graph_context(root, graph)
+        ctx.get_deep_index_window = lambda: _window([root / demo_path("zzz_base")])
 
-        data = await _scope_mode(ctx, _rel("stack_two"))
+        data = await analysed_scope(ctx, demo_path("stack_two"))
 
         _assert_still_computing(data, "ivy_analysis")
         assert "endpoint_mirrors" not in data
@@ -399,30 +688,54 @@ class TestTheScopeMode:
 
     @pytest.mark.asyncio
     async def test_a_scope_reading_after_an_early_end_says_so(self, tmp_path):
-        from tests.test_analysis_scope_reply import _context, _rel
-        from tests.test_analysis_scope_reply import _scope as _scope_mode
-        from tests.test_analysis_scope_reply import _workspace
+        from tests.helpers.scope_analysis import (
+            analysed_scope,
+            demo_path,
+            demo_workspace,
+            graph_context,
+        )
 
-        root, graph = _workspace(tmp_path)
-        ctx = _context(root, graph)
+        root, graph = demo_workspace(tmp_path)
+        ctx = graph_context(root, graph)
         ctx.get_deep_index_window = lambda: _window(
-            [root / _rel("zzz_base"), root / _rel("lone_test")],
+            [root / demo_path("zzz_base"), root / demo_path("lone_test")],
             open_=False,
             reread=1,
         )
 
-        data = await _scope_mode(ctx, _rel("stack_two"))
+        data = await analysed_scope(ctx, demo_path("stack_two"))
 
         assert data["endpoint_mirror_count"] == 2
         assert data["deep_index_ended_early"] == {"reread": 1, "of": 2}
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("ended", ["before", "after"])
+    async def test_an_early_end_is_said_on_either_side_of_the_graph(
+        self, tmp_path, ended
+    ):
+        from tests.helpers.scope_analysis import (
+            analysed_scope,
+            demo_path,
+            demo_workspace,
+            graph_context,
+        )
+
+        root, graph = demo_workspace(tmp_path)
+        ctx = graph_context(root, graph)
+        swapped = _window_that_changes_at_the_graph(ctx, graph, ended)
+
+        data = await analysed_scope(ctx, demo_path("stack_two"))
+
+        assert swapped and data["endpoint_mirror_count"] == 2
+        assert data["deep_index_ended_early"] == {"reread": 1, "of": 2}
+
 
 def _with_harness(root):
-    """The held test's graph, plus a verification harness that is not placed as a test."""
+    """The held test's graph, plus a verification harness not placed as a test."""
     (root / _HARNESS).write_text("#lang ivy1.7\n\naction h\n\nexport h\n")
-    return _graph_holding(
-        _scope(root, HELD, [HELD, FRAME]),
-        _scope(root, _HARNESS, [_HARNESS], kind="harness"),
+    return graph_holding(
+        quic_test_scope(root, HELD, [HELD, FRAME]),
+        quic_test_scope(root, _HARNESS, [_HARNESS], kind="harness"),
     )
 
 
@@ -431,10 +744,10 @@ class TestCoverage:
     async def test_a_test_entry_point_inside_the_window_is_still_computing(
         self, quic_workspace
     ):
-        app, ctx = _app_with_graph(quic_workspace, _held_graph(quic_workspace))
+        app, ctx = app_with_graph(quic_workspace, held_graph(quic_workspace))
         ctx.get_deep_index_window = lambda: _window([quic_workspace / HELD])
 
-        data = await _mode(app, "stats", HELD)
+        data = await coverage_mode(app, "stats", HELD)
 
         _assert_still_computing(data, "ivy_coverage")
         assert "scope_reading" not in data
@@ -444,12 +757,12 @@ class TestCoverage:
     async def test_a_harness_inside_the_window_is_refused_not_read_as_one_file(
         self, quic_workspace
     ):
-        app, ctx = _app_with_graph(quic_workspace, _with_harness(quic_workspace))
+        app, ctx = app_with_graph(quic_workspace, _with_harness(quic_workspace))
         ctx.get_deep_index_window = lambda: _window(
             [quic_workspace / HELD, quic_workspace / _HARNESS]
         )
 
-        data = await _mode(app, "stats", _HARNESS)
+        data = await coverage_mode(app, "stats", _HARNESS)
 
         _assert_still_computing(data, "ivy_coverage")
         assert "scope_reading" not in data
@@ -460,11 +773,11 @@ class TestCoverage:
     async def test_a_stack_file_and_a_folder_inside_the_window_still_answer(
         self, quic_workspace
     ):
-        app, ctx = _app_with_graph(quic_workspace, _held_graph(quic_workspace))
+        app, ctx = app_with_graph(quic_workspace, held_graph(quic_workspace))
         ctx.get_deep_index_window = lambda: _window([quic_workspace / HELD])
 
-        one_file = await _mode(app, "stats", FRAME)
-        folder = await _mode(app, "stats", STACK)
+        one_file = await coverage_mode(app, "stats", FRAME)
+        folder = await coverage_mode(app, "stats", STACK)
 
         assert one_file["scope_reading"]["read_as"] == "file"
         assert folder["scope_reading"]["read_as"] == "directory"
@@ -478,19 +791,45 @@ class TestCoverage:
     async def test_a_test_scope_read_after_an_early_end_says_so(
         self, quic_workspace, mode
     ):
-        app, ctx = _app_with_graph(quic_workspace, _held_graph(quic_workspace))
+        app, ctx = app_with_graph(quic_workspace, held_graph(quic_workspace))
         ctx.get_deep_index_window = lambda: _window(
             [quic_workspace / HELD, quic_workspace / _HARNESS],
             open_=False,
             reread=1,
         )
 
-        held = await _mode(app, mode, HELD)
-        one_file = await _mode(app, mode, FRAME)
+        held = await coverage_mode(app, mode, HELD)
+        one_file = await coverage_mode(app, mode, FRAME)
 
         assert held["scope_reading"]["read_as"] == "test_scope"
         assert held["deep_index_ended_early"] == {"reread": 1, "of": 2}
         assert "deep_index_ended_early" not in one_file
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", ["stats", "matrix", "gaps", "diff"])
+    @pytest.mark.parametrize("ended", ["before", "after"])
+    async def test_an_early_end_is_said_on_either_side_of_the_reading(
+        self, quic_workspace, mode, ended
+    ):
+        """A Re-index starts, or the run ends, between the graph and the note."""
+        app, ctx = app_with_graph(quic_workspace, held_graph(quic_workspace))
+        files = [quic_workspace / HELD, quic_workspace / _HARNESS]
+        early = _window(files, open_=False, reread=1)
+        windows = [early, _window(files)] if ended == "before" else [None, early]
+        await coverage_mode(app, "stats", HELD)  # the baseline of a diff
+        ctx.get_deep_index_window = lambda: windows[0]
+        report = ctx.counted_text_report
+
+        def _report_once_the_graph_is_read():
+            windows[0] = windows[1]
+            return report()
+
+        ctx.counted_text_report = _report_once_the_graph_is_read
+
+        data = await coverage(app, mode=mode, relative_path=HELD)
+
+        assert windows[0] is windows[1]
+        assert data["deep_index_ended_early"] == {"reread": 1, "of": 2}
 
 
 class TestModelInfo:
@@ -498,16 +837,22 @@ class TestModelInfo:
     async def test_the_redirect_inside_the_window_is_pending_and_names_the_deep_index(
         self, tmp_path
     ):
-        from tests.test_model_info_redirect import _call, _register, _show_stub
+        from tests.helpers.model_info_tool import (
+            registered_model_info,
+            show_stub,
+            shown_model,
+        )
 
         graph = MagicMock()
-        ivy_model_info, ctx = _register(tmp_path, AsyncMock(return_value=graph))
+        ivy_model_info, ctx = registered_model_info(
+            tmp_path, AsyncMock(return_value=graph)
+        )
         ctx.get_deep_index_window = lambda: _window(
             [tmp_path / "t1.ivy", tmp_path / "t2.ivy", tmp_path / "t3.ivy"],
             reread=2,
         )
 
-        data = await _call(ivy_model_info, _show_stub())
+        data = await shown_model(ivy_model_info, show_stub())
 
         assert data["redirect"] == (
             "pending (requirement graph waiting for the deep index, 2 of 3 test "
@@ -519,19 +864,48 @@ class TestModelInfo:
 
     @pytest.mark.asyncio
     async def test_the_redirect_after_an_early_end_says_so(self, tmp_path):
-        from tests.test_model_info_redirect import _call, _register, _show_stub
+        from tests.helpers.model_info_tool import (
+            registered_model_info,
+            show_stub,
+            shown_model,
+        )
 
         graph = MagicMock()
         graph.check_target.return_value = None
-        ivy_model_info, ctx = _register(tmp_path, AsyncMock(return_value=graph))
+        ivy_model_info, ctx = registered_model_info(
+            tmp_path, AsyncMock(return_value=graph)
+        )
         ctx.get_deep_index_window = lambda: _window(
             [tmp_path / "t1.ivy", tmp_path / "t2.ivy"], open_=False, reread=0
         )
 
-        data = await _call(ivy_model_info, _show_stub())
+        data = await shown_model(ivy_model_info, show_stub())
 
         assert "redirect" not in data
         assert data["deep_index_ended_early"] == {"reread": 0, "of": 2}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("ended", ["before", "after"])
+    async def test_an_early_end_is_said_on_either_side_of_the_graph(
+        self, tmp_path, ended
+    ):
+        from tests.helpers.model_info_tool import (
+            registered_model_info,
+            show_stub,
+            shown_model,
+        )
+
+        graph = MagicMock()
+        graph.check_target.return_value = None
+        ivy_model_info, ctx = registered_model_info(
+            tmp_path, AsyncMock(return_value=graph)
+        )
+        swapped = _window_that_changes_at_the_graph(ctx, graph, ended)
+
+        data = await shown_model(ivy_model_info, show_stub())
+
+        assert swapped and "redirect" not in data
+        assert data["deep_index_ended_early"] == {"reread": 1, "of": 2}
 
 
 class TestTheCoverageHints:
@@ -546,7 +920,7 @@ class TestTheCoverageHints:
     async def test_a_stack_file_a_pending_test_holds_is_marked_and_keeps_its_hints(
         self, quic_workspace
     ):
-        app, ctx = _app_with_graph(quic_workspace, _held_graph(quic_workspace))
+        app, ctx = app_with_graph(quic_workspace, held_graph(quic_workspace))
         before = await self._coverage_layer(app)
         ctx.get_deep_index_window = lambda: _window(
             [quic_workspace / HELD, quic_workspace / _HARNESS]
@@ -568,7 +942,7 @@ class TestTheCoverageHints:
     async def test_a_stack_file_whose_tests_are_read_is_not_marked(
         self, quic_workspace
     ):
-        app, ctx = _app_with_graph(quic_workspace, _held_graph(quic_workspace))
+        app, ctx = app_with_graph(quic_workspace, held_graph(quic_workspace))
         ctx.get_deep_index_window = lambda: _window(
             [quic_workspace / HELD, quic_workspace / _HARNESS],
             attempted=[quic_workspace / HELD],
@@ -582,7 +956,7 @@ class TestTheCoverageHints:
 
     @pytest.mark.asyncio
     async def test_the_coverage_layer_after_an_early_end_says_so(self, quic_workspace):
-        app, ctx = _app_with_graph(quic_workspace, _held_graph(quic_workspace))
+        app, ctx = app_with_graph(quic_workspace, held_graph(quic_workspace))
         ctx.get_deep_index_window = lambda: _window(
             [quic_workspace / HELD, quic_workspace / _HARNESS], open_=False, reread=1
         )
@@ -591,3 +965,17 @@ class TestTheCoverageHints:
 
         assert after["deep_index_ended_early"] == {"reread": 1, "of": 2}
         assert after["partial"] is False
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("ended", ["before", "after"])
+    async def test_an_early_end_is_said_on_either_side_of_the_graph(
+        self, quic_workspace, ended
+    ):
+        graph = held_graph(quic_workspace)
+        app, ctx = app_with_graph(quic_workspace, graph)
+        swapped = _window_that_changes_at_the_graph(ctx, graph, ended)
+
+        data = await self._coverage_layer(app)
+
+        assert swapped and data["success"] is True
+        assert data["deep_index_ended_early"] == {"reread": 1, "of": 2}

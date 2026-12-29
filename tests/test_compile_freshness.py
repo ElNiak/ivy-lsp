@@ -25,22 +25,6 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 import pytest
-from test_analysis_pipeline import _WallClock
-from test_bulk_t3_window_estimate import (
-    _bulk_records,
-    _finished,
-    _Notifications,
-    _Submitter,
-    _until,
-)
-from test_compile_queue_manager import (
-    WAIT,
-    _Collector,
-    _join_waiters,
-    _ParentConn,
-    _queue,
-    _wait_started,
-)
 
 from ivy_lsp.core.adapters.compiler_adapter import CompilerAdapter
 from ivy_lsp.core.adapters.null_adapter import NullAstEnrichmentAdapter
@@ -52,6 +36,24 @@ from ivy_lsp.core.semantic import analysis_pipeline as ap
 from ivy_lsp.core.semantic.analysis_pipeline import AnalysisPipeline
 from ivy_lsp.core.semantic.model import SemanticModel
 from ivy_lsp.infra.config import reset_config
+from tests.helpers.bulk_compile import (
+    AwaitedNotifications,
+    BulkSubmitter,
+    bulk_records,
+    finished_records,
+    until,
+)
+from tests.helpers.clocks import WallClock
+from tests.helpers.compile_queue import (
+    WAIT,
+    ParentConn,
+    ResultCollector,
+    compile_queue,
+    join_waiters,
+    on_disk,
+    wait_started,
+)
+from tests.helpers.log_records import without_session_notice
 from tests.helpers.null_parser import NullParserAdapter
 
 pytestmark = pytest.mark.unit
@@ -195,12 +197,6 @@ def _workspace(tmp_path, text: str = OLD) -> str:
     return str(top)
 
 
-def _write(tmp_path, name: str, text: str) -> str:
-    path = tmp_path / name
-    path.write_text(text)
-    return str(path)
-
-
 def _compiled(filepath: str, *actions: str, duration: float = 0.0):
     """A success holding *actions*, as the compile child sends it."""
     return CompiledModuleIR(
@@ -245,11 +241,11 @@ def test_an_older_on_save_compile_delivered_during_a_newer_save_gives_nothing(
 ):
     top = _workspace(tmp_path)
     graph = _CountingGraph()
-    with _queue(timeout=5.0) as (mgr, h), holds.unwinding():
+    with compile_queue(timeout=5.0) as (mgr, h), holds.unwinding():
         pipeline = _pipeline(mgr, graph)
         h.plan(top, payload=_compiled(top, "old.b"))  # runs until finished
         _save(pipeline, graph, top, OLD)
-        _wait_started(h, top)
+        wait_started(h, top)
 
         # The newer save has written the disk and re-indexed the file; its
         # compile is still in its first walk, so it has not registered.
@@ -259,13 +255,13 @@ def test_an_older_on_save_compile_delivered_during_a_newer_save_gives_nothing(
         first_walk.wait_entered()
 
         h.procs_for(top)[0].channel.finish()
-        _join_waiters()
+        join_waiters()
         assert graph.actions == {}
         assert _rows(pipeline) == []
 
         first_walk.release()
         newer.join()
-        _join_waiters()
+        join_waiters()
     assert set(graph.actions) == {"/new.a"}
     assert _rows(pipeline) == [(top, True, None)]
 
@@ -275,13 +271,13 @@ def test_an_older_bulk_compile_delivered_during_a_newer_save_counts_stale(
 ):
     top = _workspace(tmp_path)
     graph = _CountingGraph()
-    notes = _Notifications()
-    with _queue(timeout=5.0) as (mgr, h), holds.unwinding():
+    notes = AwaitedNotifications()
+    with compile_queue(timeout=5.0) as (mgr, h), holds.unwinding():
         pipeline = _pipeline(mgr, graph, notes)
         h.plan(top, payload=_compiled(top, "old.b"))  # runs until finished
-        with _bulk_records() as records:
-            _Submitter(pipeline, [top]).join()
-            _wait_started(h, top)
+        with bulk_records() as records:
+            BulkSubmitter(pipeline, [top]).join()
+            wait_started(h, top)
 
             h.plan(top, finish_after=0.0, payload=_compiled(top, "new.a"))
             first_walk = holds.walk(NEW)
@@ -294,9 +290,9 @@ def test_an_older_bulk_compile_delivered_during_a_newer_save_counts_stale(
 
             first_walk.release()
             newer.join()
-            _join_waiters()
+            join_waiters()
 
-    (rec,) = _finished(records)
+    (rec,) = finished_records(records)
     assert (rec["data"]["succeeded"], rec["data"]["by_cause"]) == (0, {"stale": 1})
     assert set(graph.actions) == {"/new.a"}
 
@@ -315,7 +311,7 @@ def test_an_older_compile_finished_before_a_newer_save_is_judged_by_its_content(
     top = _workspace(tmp_path)
     graph = _CountingGraph()
     received = threading.Event()
-    real_recv = _ParentConn.recv
+    real_recv = ParentConn.recv
 
     def recv_after_its_gate(conn):
         # Between the child's result and the waiter's look at its marker.
@@ -325,19 +321,19 @@ def test_an_older_compile_finished_before_a_newer_save_is_judged_by_its_content(
             gate.wait(WAIT)
         return real_recv(conn)
 
-    monkeypatch.setattr(_ParentConn, "recv", recv_after_its_gate)
+    monkeypatch.setattr(ParentConn, "recv", recv_after_its_gate)
     # Each save's row reads its duration from when it was asked.
-    clock = _WallClock(100.0)
+    clock = WallClock(100.0)
     monkeypatch.setattr(ap, "time", clock)
     recv_gate = threading.Event()
-    with _queue(timeout=5.0) as (mgr, h), holds.unwinding():
+    with compile_queue(timeout=5.0) as (mgr, h), holds.unwinding():
         pipeline = _pipeline(mgr, graph)
         older = {"payload": _compiled(top, "old.b")}
         if shape == "result-sent":
             older["recv_gate"] = recv_gate
         h.plan(top, **older)
         _save(pipeline, graph, top, OLD)
-        _wait_started(h, top)
+        wait_started(h, top)
         clock.now = 200.0
 
         try:
@@ -348,7 +344,7 @@ def test_an_older_compile_finished_before_a_newer_save_is_judged_by_its_content(
                 second_walk.wait_entered()
                 h.plan(top, finish_after=0.0, payload=_compiled(top, newer_action))
                 _save(pipeline, graph, top, newer_text)
-                _until(lambda: _rows(pipeline), "the newer save's result never landed")
+                until(lambda: _rows(pipeline), "the newer save's result never landed")
                 second_walk.release()
             else:
                 h.procs_for(top)[0].channel.finish()
@@ -357,7 +353,7 @@ def test_an_older_compile_finished_before_a_newer_save_is_judged_by_its_content(
                 # It registers while the older compile still holds the slot.
                 _save(pipeline, graph, top, newer_text)
                 recv_gate.set()
-            _join_waiters()
+            join_waiters()
         finally:
             recv_gate.set()
 
@@ -381,15 +377,15 @@ def test_an_older_submission_registering_after_a_newer_one_is_withdrawn(
     tmp_path, holds
 ):
     top = _workspace(tmp_path)
-    got = _Collector()
-    with _queue(timeout=5.0) as (mgr, h), holds.unwinding():
+    got = ResultCollector()
+    with compile_queue(timeout=5.0) as (mgr, h), holds.unwinding():
         first_walk = holds.walk(OLD)
         asked_first = holds.call(
             lambda: mgr.compile_async(OLD, top, got.callback("first")), "asks-first"
         )
         first_walk.wait_entered()
         mgr.compile_async(NEW, top, got.callback("later"))  # registers; runs
-        _wait_started(h, top)
+        wait_started(h, top)
 
         first_walk.release()
         asked_first.join()
@@ -412,7 +408,7 @@ def test_the_row_keeps_the_later_asked_save_when_the_earlier_registers_last(
 ):
     top = _workspace(tmp_path)
     graph = _CountingGraph()
-    with _queue(timeout=5.0) as (mgr, h), holds.unwinding():
+    with compile_queue(timeout=5.0) as (mgr, h), holds.unwinding():
         pipeline = _pipeline(mgr, graph)
         first_walk = holds.walk(OLD)
         earlier = holds.call(lambda: _save(pipeline, graph, top, OLD), "save-old")
@@ -420,14 +416,14 @@ def test_the_row_keeps_the_later_asked_save_when_the_earlier_registers_last(
 
         h.plan(top, payload=_compiled(top, "new.a"))  # runs until finished
         _save(pipeline, graph, top, NEW)
-        _wait_started(h, top)
+        wait_started(h, top)
         # What the earlier save would compile, if it ever started.
         h.plan(top, finish_after=0.0, payload=_compiled(top, "old.b"))
 
         first_walk.release()
         earlier.join()
         h.procs_for(top)[0].channel.finish()
-        _join_waiters()
+        join_waiters()
     assert _rows(pipeline) == [(top, True, None)]
     assert set(graph.actions) == {"/new.a"}
 
@@ -438,20 +434,20 @@ def test_the_row_keeps_the_later_asked_save_when_the_earlier_registers_last(
 def test_the_row_follows_the_later_asked_save_when_the_wall_clock_steps_back(
     tmp_path, monkeypatch
 ):
-    clock = _WallClock(200.0)
+    clock = WallClock(200.0)
     monkeypatch.setattr(ap, "time", clock)
     top = _workspace(tmp_path)
     graph = _CountingGraph()
-    with _queue(timeout=5.0) as (mgr, h):
+    with compile_queue(timeout=5.0) as (mgr, h):
         pipeline = _pipeline(mgr, graph)
         h.plan(top, payload=_compiled(top, "old.b"))  # runs until superseded
         _save(pipeline, graph, top, OLD)
-        _wait_started(h, top)
+        wait_started(h, top)
 
         clock.now = 100.0
         h.plan(top, finish_after=0.0, payload=_compiled(top, "new.a"))
         _save(pipeline, graph, top, NEW)
-        _join_waiters()
+        join_waiters()
     # Whichever result arrives last, the earlier save's superseded record
     # never replaces the later save's success.
     assert _rows(pipeline) == [(top, True, None)]
@@ -473,10 +469,10 @@ def test_a_compile_of_text_the_disk_did_not_hold_is_never_checked_against_it(
     elif disk == "undecodable":
         path.write_bytes(UNDECODABLE)
     top = str(path)
-    got = _Collector()
-    with _queue(timeout=5.0) as (mgr, h):
+    got = ResultCollector()
+    with compile_queue(timeout=5.0) as (mgr, h):
         mgr.compile_async(NEW, top, got.callback("overlay"))
-        _wait_started(h, top)
+        wait_started(h, top)
         path.write_text("#lang ivy1.7\ninclude lib\nexport action c\n")
         h.procs_for(top)[0].channel.finish()
         overlay = got.one("overlay")
@@ -488,10 +484,10 @@ def test_a_file_held_at_submission_that_cannot_be_read_at_delivery_has_moved(
     tmp_path, delivery
 ):
     top = _workspace(tmp_path, NEW)
-    got = _Collector()
-    with _queue(timeout=5.0) as (mgr, h):
+    got = ResultCollector()
+    with compile_queue(timeout=5.0) as (mgr, h):
         mgr.compile_async(NEW, top, got.callback("held"))
-        _wait_started(h, top)
+        wait_started(h, top)
         if delivery == "removed":
             Path(top).unlink()
         else:
@@ -521,10 +517,10 @@ def test_a_crlf_file_is_compared_as_its_submitter_read_it(tmp_path, read, edited
         with open(top) as f:  # as the bulk run reads a file
             source = f.read()
         assert "\r" not in source
-    got = _Collector()
-    with _queue(timeout=5.0) as (mgr, h):
+    got = ResultCollector()
+    with compile_queue(timeout=5.0) as (mgr, h):
         mgr.compile_async(source, top, got.callback("crlf"))
-        _wait_started(h, top)
+        wait_started(h, top)
         if edited:
             path.write_bytes(CRLF_EDITED)
         h.procs_for(top)[0].channel.finish()
@@ -540,18 +536,18 @@ def test_a_withdrawn_bulk_submission_counts_stale_and_stays_out_of_the_mean(
     tmp_path, holds
 ):
     top = _workspace(tmp_path)
-    ok = _write(tmp_path, "ok.ivy", "#lang ivy1.7\ntype k\n")
-    later = _write(tmp_path, "later.ivy", "#lang ivy1.7\ntype z\n")
+    ok = on_disk(tmp_path, "ok.ivy", "#lang ivy1.7\ntype k\n")
+    later = on_disk(tmp_path, "later.ivy", "#lang ivy1.7\ntype z\n")
     graph = _CountingGraph()
-    notes = _Notifications()
-    with _queue(timeout=5.0, max_concurrent=2) as (mgr, h), holds.unwinding():
+    notes = AwaitedNotifications()
+    with compile_queue(timeout=5.0, max_concurrent=2) as (mgr, h), holds.unwinding():
         pipeline = _pipeline(mgr, graph, notes)
         h.plan(ok, finish_after=0.0, payload=_compiled(ok, duration=1.0))
         # The run's estimate walks the file first; the next walk is its
         # submission's first.
         first_walk = holds.walk(OLD, skip=1)
-        with _bulk_records() as records:
-            run = _Submitter(pipeline, [ok, top])
+        with bulk_records() as records:
+            run = BulkSubmitter(pipeline, [ok, top])
             first_walk.wait_entered()
             h.plan(top, finish_after=0.0, payload=_compiled(top, "new.a"))
             _save(pipeline, graph, top, NEW)
@@ -563,10 +559,10 @@ def test_a_withdrawn_bulk_submission_counts_stale_and_stays_out_of_the_mean(
             notes.wait_finals()
             # The next run's estimate reads the mean this one left.
             h.plan(later, finish_after=0.0)
-            _Submitter(pipeline, [later]).join()
+            BulkSubmitter(pipeline, [later]).join()
             notes.wait_finals(2)
 
-    first, _ = _finished(records)
+    first, _ = finished_records(records)
     assert first["data"]["by_cause"] == {"stale": 1}
     assert (first["data"]["succeeded"], first["data"]["cache_hits"]) == (1, 0)
     estimate = notes.finals[1].estimate
@@ -588,8 +584,8 @@ def test_a_cache_hit_asked_before_a_registered_newer_submission_withdraws_itself
     tmp_path, holds
 ):
     top = _workspace(tmp_path)
-    got = _Collector()
-    with _queue(timeout=5.0, cache_ttl=600.0) as (mgr, h), holds.unwinding():
+    got = ResultCollector()
+    with compile_queue(timeout=5.0, cache_ttl=600.0) as (mgr, h), holds.unwinding():
         _stored(mgr, h, top)
         first_walk = holds.walk(OLD)
         hit = holds.call(
@@ -597,7 +593,7 @@ def test_a_cache_hit_asked_before_a_registered_newer_submission_withdraws_itself
         )
         first_walk.wait_entered()
         mgr.compile_async(NEW, top, got.callback("later"))  # registers; runs
-        _wait_started(h, top, index=1)
+        wait_started(h, top, index=1)
 
         first_walk.release()
         hit.join()
@@ -618,8 +614,8 @@ def test_compile_sync_returns_the_superseded_result_of_its_withdrawal(
     tmp_path, holds, asked_first
 ):
     top = _workspace(tmp_path)
-    got = _Collector()
-    with _queue(timeout=5.0, cache_ttl=600.0) as (mgr, h), holds.unwinding():
+    got = ResultCollector()
+    with compile_queue(timeout=5.0, cache_ttl=600.0) as (mgr, h), holds.unwinding():
         if asked_first == "cache-hit":
             _stored(mgr, h, top)
         later_index = len(h.procs_for(top))
@@ -627,7 +623,7 @@ def test_compile_sync_returns_the_superseded_result_of_its_withdrawal(
         call = holds.call(lambda: mgr.compile_sync(OLD, top), "asks-first")
         first_walk.wait_entered()
         mgr.compile_async(NEW, top, got.callback("later"))  # registers; runs
-        _wait_started(h, top, index=later_index)
+        wait_started(h, top, index=later_index)
         # What the first call would compile, if it ever started.
         h.plan(top, finish_after=0.0)
 
@@ -642,8 +638,8 @@ def test_a_cache_hit_whose_file_moved_during_its_walk_is_delivered_changed(
     tmp_path, holds
 ):
     top = _workspace(tmp_path)
-    got = _Collector()
-    with _queue(timeout=5.0, cache_ttl=600.0) as (mgr, h), holds.unwinding():
+    got = ResultCollector()
+    with compile_queue(timeout=5.0, cache_ttl=600.0) as (mgr, h), holds.unwinding():
         _stored(mgr, h, top)
         first_walk = holds.walk(OLD)
         hit = holds.call(lambda: mgr.compile_async(OLD, top, got.callback("hit")), "c")
@@ -667,7 +663,7 @@ def test_an_on_save_cache_hit_whose_file_moved_records_and_enriches_nothing(
 ):
     top = _workspace(tmp_path)
     graph = _CountingGraph()
-    with _queue(timeout=5.0, cache_ttl=600.0) as (mgr, h), holds.unwinding():
+    with compile_queue(timeout=5.0, cache_ttl=600.0) as (mgr, h), holds.unwinding():
         _stored(mgr, h, top, payload=_compiled(top, "old.b"))
         pipeline = _pipeline(mgr, graph)
         first_walk = holds.walk(OLD)
@@ -696,7 +692,7 @@ def test_an_on_save_cache_hit_whose_callback_raises_leaves_the_save_its_tier2_re
     def no_graph():
         raise RuntimeError("Simulated graph failure")
 
-    with _queue(timeout=5.0, cache_ttl=600.0) as (mgr, h):
+    with compile_queue(timeout=5.0, cache_ttl=600.0) as (mgr, h):
         _stored(mgr, h, top, payload=_compiled(top, "old.b"))
         pipeline = AnalysisPipeline(
             model=SemanticModel(),
@@ -714,7 +710,8 @@ def test_an_on_save_cache_hit_whose_callback_raises_leaves_the_save_its_tier2_re
 
     assert got is handed
     assert (state["tier3Running"], state["tier3CurrentFile"]) == (False, None)
-    warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    records = without_session_notice(caplog.records)
+    warnings = [r for r in records if r.levelno >= logging.WARNING]
     assert len(warnings) == 1
     assert top in warnings[0].getMessage()
     assert warnings[0].exc_info is not None
@@ -725,19 +722,19 @@ def test_a_bulk_cache_hit_whose_file_moved_counts_stale_and_a_cache_hit(
     tmp_path, holds
 ):
     top = _workspace(tmp_path)
-    ok = _write(tmp_path, "ok.ivy", "#lang ivy1.7\ntype k\n")
-    later = _write(tmp_path, "later.ivy", "#lang ivy1.7\ntype z\n")
+    ok = on_disk(tmp_path, "ok.ivy", "#lang ivy1.7\ntype k\n")
+    later = on_disk(tmp_path, "later.ivy", "#lang ivy1.7\ntype z\n")
     graph = _CountingGraph()
-    notes = _Notifications()
-    with _queue(timeout=5.0, cache_ttl=600.0) as (mgr, h), holds.unwinding():
+    notes = AwaitedNotifications()
+    with compile_queue(timeout=5.0, cache_ttl=600.0) as (mgr, h), holds.unwinding():
         _stored(mgr, h, top, payload=_compiled(top, "old.b", duration=5.0))
         pipeline = _pipeline(mgr, graph, notes)
         h.plan(ok, finish_after=0.0, payload=_compiled(ok, duration=1.0))
         # The run's estimate walks the file first; the next walk is its
         # submission's first.
         first_walk = holds.walk(OLD, skip=1)
-        with _bulk_records() as records:
-            run = _Submitter(pipeline, [ok, top])
+        with bulk_records() as records:
+            run = BulkSubmitter(pipeline, [ok, top])
             first_walk.wait_entered()
             Path(top).write_text(NEW)  # a newer save's disk write
 
@@ -745,10 +742,10 @@ def test_a_bulk_cache_hit_whose_file_moved_counts_stale_and_a_cache_hit(
             run.join()
             notes.wait_finals()
             h.plan(later, finish_after=0.0)
-            _Submitter(pipeline, [later]).join()
+            BulkSubmitter(pipeline, [later]).join()
             notes.wait_finals(2)
 
-    first, _ = _finished(records)
+    first, _ = finished_records(records)
     assert first["data"]["by_cause"] == {"stale": 1}
     assert (first["data"]["succeeded"], first["data"]["cache_hits"]) == (1, 1)
     assert graph.actions == {}
@@ -762,11 +759,11 @@ def test_a_bulk_cache_hit_whose_file_moved_counts_stale_and_a_cache_hit(
 def test_every_delivered_result_carries_its_order_in_asking_order(tmp_path, holds):
     # A stall's order is checked by the compile-queue tests' stall test, which
     # holds the stall budgets it needs.
-    a = _write(tmp_path, "a.ivy", "#lang ivy1.7\ntype a\n")
+    a = on_disk(tmp_path, "a.ivy", "#lang ivy1.7\ntype a\n")
     b, c = str(tmp_path / "b.ivy"), str(tmp_path / "c.ivy")
     asked_first, asked_later = "#lang ivy1.7\ntype b\n", "#lang ivy1.7\ntype b2\n"
-    got = _Collector()
-    with _queue(timeout=5.0, cache_ttl=600.0) as (mgr, h), holds.unwinding():
+    got = ResultCollector()
+    with compile_queue(timeout=5.0, cache_ttl=600.0) as (mgr, h), holds.unwinding():
         h.plan(a, finish_after=0.0)
         mgr.compile_async("#lang ivy1.7\ntype a\n", a, got.callback("compile"))
         compiled = got.one("compile")
@@ -815,19 +812,19 @@ def test_a_result_stale_only_by_its_file_on_disk_names_the_disk_at_debug(
 ):
     top = _workspace(tmp_path)
     graph = _CountingGraph()
-    with _queue(timeout=5.0) as (mgr, h):
+    with compile_queue(timeout=5.0) as (mgr, h):
         pipeline = _pipeline(mgr, graph)
         h.plan(top, payload=_compiled(top, "old.b"))  # runs until finished
         with caplog.at_level(logging.DEBUG, logger=ap.logger.name):
             if path == "on-save":
                 _save(pipeline, graph, top, OLD)
             else:
-                _Submitter(pipeline, [top]).join()
-            _wait_started(h, top)
+                BulkSubmitter(pipeline, [top]).join()
+            wait_started(h, top)
             # The file on disk moves; its include closure does not.
             Path(top).write_text(NEW)
             h.procs_for(top)[0].channel.finish()
-            _join_waiters()
+            join_waiters()
 
     assert any(
         r.levelno == logging.DEBUG

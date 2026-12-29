@@ -1,8 +1,7 @@
 """Tests for ``ivy_rfc(format="metadata")`` and the un-offered-mode rule.
 
 Pins ticket 13 ruling 1 (via engine-landing 46: metadata from the RFC Editor
-record), ruling 4 (a ``format`` the tool cannot perform is refused), and
-ticket 16 ruling 1 (no silent broad handler in a file the landing touches).
+record) and ruling 4 (a ``format`` the tool cannot perform is refused).
 Hermetic: every fetch is patched, no test reaches the network.
 """
 
@@ -10,9 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 from datetime import datetime, timezone
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -21,10 +18,9 @@ from ivy_lsp.core.rfc.cache import RfcCache
 from ivy_lsp.core.rfc.fetcher import FetchError
 from ivy_lsp.core.rfc.service import RFC_OFFLINE_REFUSAL, RfcService
 from ivy_lsp.core.rfc.staleness import check_staleness
-from ivy_lsp.mcp.tools.rfc_tools import _rfc_get_impl
-from tests._silent_handlers import find_silent_broad_handlers
 from tests.helpers.fake_urlopen import URLOPEN, requested_url, respond_with
 from tests.helpers.mcp_helpers import get_mcp_app
+from tests.helpers.rfc_tool import rfc_reply
 
 RECORD = {
     "doc_id": "RFC4271",
@@ -50,8 +46,9 @@ EXPECTED_METADATA = {
 SERVICE_FETCH = "ivy_lsp.core.rfc.service.fetch_rfc_record"
 
 
-def _ctx(service) -> SimpleNamespace:
-    return SimpleNamespace(rfc_service=service)
+async def _metadata(service: RfcService) -> dict:
+    """RFC 4271's metadata reply over *service*."""
+    return await rfc_reply(service, mode="get", number="4271", format="metadata")
 
 
 def _must_not_fetch(*_args, **_kwargs):
@@ -64,7 +61,7 @@ class TestMetadataPopulated:
         """Ticket 13 ruling 1 via engine-landing 46: real metadata, no stub note."""
         service = RfcService(cache_dir=str(tmp_path))
         with patch(SERVICE_FETCH, return_value=RECORD):
-            result = await _rfc_get_impl("4271", "metadata", _ctx(service))
+            result = await _metadata(service)
 
         assert result["status"] == "ok"
         assert result["number"] == "rfc4271"
@@ -97,7 +94,7 @@ class TestRecordFetchDate:
     async def test_online_result_names_the_fetch_date_beside_the_format(self, tmp_path):
         service = RfcService(cache_dir=str(tmp_path))
         with patch(SERVICE_FETCH, return_value=RECORD):
-            result = await _rfc_get_impl("4271", "metadata", _ctx(service))
+            result = await _metadata(service)
 
         fetched_at = result["record_fetched_at"]
         assert fetched_at == _as_result_writes_it(_stored_fetch_time(tmp_path))
@@ -108,15 +105,13 @@ class TestRecordFetchDate:
     @pytest.mark.asyncio
     async def test_cached_record_keeps_the_date_of_its_fetch(self, tmp_path):
         with patch(SERVICE_FETCH, return_value=RECORD):
-            await _rfc_get_impl(
-                "4271", "metadata", _ctx(RfcService(cache_dir=str(tmp_path)))
-            )
+            await _metadata(RfcService(cache_dir=str(tmp_path)))
         stored = _stored_fetch_time(tmp_path, age_by=600)
 
         service = RfcService(cache_dir=str(tmp_path))
         with patch(SERVICE_FETCH, side_effect=_must_not_fetch):
-            from_disk = await _rfc_get_impl("4271", "metadata", _ctx(service))
-            from_memory = await _rfc_get_impl("4271", "metadata", _ctx(service))
+            from_disk = await _metadata(service)
+            from_memory = await _metadata(service)
         assert from_disk["record_fetched_at"] == _as_result_writes_it(stored)
         assert from_memory["record_fetched_at"] == _as_result_writes_it(stored)
 
@@ -125,14 +120,12 @@ class TestRecordFetchDate:
         self, tmp_path
     ):
         with patch(SERVICE_FETCH, return_value=RECORD):
-            await _rfc_get_impl(
-                "4271", "metadata", _ctx(RfcService(cache_dir=str(tmp_path)))
-            )
+            await _metadata(RfcService(cache_dir=str(tmp_path)))
         stored = _stored_fetch_time(tmp_path, age_by=7200)
 
         offline = RfcService(cache_dir=str(tmp_path), offline=True)
         with patch(SERVICE_FETCH, side_effect=_must_not_fetch):
-            result = await _rfc_get_impl("4271", "metadata", _ctx(offline))
+            result = await _metadata(offline)
         assert result["status"] == "ok"
         assert result["metadata"] == EXPECTED_METADATA
         assert result["record_fetched_at"] == _as_result_writes_it(stored)
@@ -140,14 +133,12 @@ class TestRecordFetchDate:
     @pytest.mark.asyncio
     async def test_aged_record_is_fetched_again_online(self, tmp_path):
         with patch(SERVICE_FETCH, return_value=RECORD):
-            await _rfc_get_impl(
-                "4271", "metadata", _ctx(RfcService(cache_dir=str(tmp_path)))
-            )
+            await _metadata(RfcService(cache_dir=str(tmp_path)))
         aged = _stored_fetch_time(tmp_path, age_by=7200)
 
         online = RfcService(cache_dir=str(tmp_path))
         with patch(SERVICE_FETCH, return_value=RECORD) as fetch:
-            result = await _rfc_get_impl("4271", "metadata", _ctx(online))
+            result = await _metadata(online)
         assert fetch.call_count == 1
         assert _stored_fetch_time(tmp_path) > aged
         assert result["record_fetched_at"] == _as_result_writes_it(
@@ -168,7 +159,7 @@ class TestMetadataUnavailable:
         """Ticket 13 ruling 1 via engine-landing 46: never partial metadata."""
         service = RfcService(cache_dir=str(tmp_path), offline=True)
         with patch(SERVICE_FETCH, side_effect=_must_not_fetch):
-            result = await _rfc_get_impl("4271", "metadata", _ctx(service))
+            result = await _metadata(service)
         self._assert_environment_missing(result)
         assert result["message"] == RFC_OFFLINE_REFUSAL
 
@@ -177,28 +168,28 @@ class TestMetadataUnavailable:
         """Ticket 13 ruling 1 via engine-landing 46: a failed fetch is an ERROR."""
         service = RfcService(cache_dir=str(tmp_path))
         with patch(SERVICE_FETCH, side_effect=FetchError("boom")):
-            result = await _rfc_get_impl("4271", "metadata", _ctx(service))
+            result = await _metadata(service)
         self._assert_environment_missing(result)
 
 
 class TestRecordCacheTiers:
     @pytest.mark.asyncio
     async def test_memory_then_disk_then_text_miss(self, tmp_path):
-        """Ticket 13 ruling 1 via engine-landing 46: a record tier beside the text tier."""
+        """The records have a tier of their own beside the text tier."""
         service = RfcService(cache_dir=str(tmp_path))
         with patch(SERVICE_FETCH, return_value=RECORD):
-            first = await _rfc_get_impl("4271", "metadata", _ctx(service))
+            first = await _metadata(service)
         assert first["metadata"] == EXPECTED_METADATA
 
         # (a) memory tier on the same service
         with patch(SERVICE_FETCH, side_effect=FetchError("boom")):
-            second = await _rfc_get_impl("4271", "metadata", _ctx(service))
+            second = await _metadata(service)
         assert second["metadata"] == EXPECTED_METADATA
 
         # (b) disk tier on a new service over the same directory
         fresh = RfcService(cache_dir=str(tmp_path))
         with patch(SERVICE_FETCH, side_effect=FetchError("boom")):
-            third = await _rfc_get_impl("4271", "metadata", _ctx(fresh))
+            third = await _metadata(fresh)
         assert third["metadata"] == EXPECTED_METADATA
         assert (tmp_path / "rfc4271" / "record.json").exists()
 
@@ -217,7 +208,7 @@ class TestStalenessMetadata:
 
     @pytest.mark.asyncio
     async def test_failure_returns_empty_and_warns(self, caplog):
-        """Ticket 13 ruling 1 via engine-landing 46: the {} contract stays, now visible."""
+        """A failure still gives {}, and a warning makes it visible."""
         with patch(SERVICE_FETCH, side_effect=FetchError("boom")):
             with caplog.at_level(logging.DEBUG, logger="ivy_lsp.core.rfc.staleness"):
                 report = await self._record_check(RfcService())
@@ -322,37 +313,8 @@ class TestFormatRefusal:
 
     @pytest.mark.asyncio
     async def test_format_refusal_precedes_service_guard(self):
-        """Ruling 4: the format check runs ahead of the service-not-initialized guard."""
-        result = await _rfc_get_impl("4271", "toc", _ctx(None))
+        """The format check runs before the guard for a service that is not set up."""
+        result = await rfc_reply(None, mode="get", number="4271", format="toc")
         assert result["success"] is False
         assert "'format'" in result["message"]
         assert "RFC service not initialized" not in result["message"]
-
-
-class TestNoSilentBroadHandlers:
-    """Ticket 16 ruling 1: no silent broad ``except`` in a file 11 touches."""
-
-    @pytest.mark.parametrize(
-        "relpath",
-        [
-            ("mcp", "tools", "rfc_tools.py"),
-            ("core", "rfc", "staleness.py"),
-            ("core", "rfc", "fetcher.py"),
-            ("core", "rfc", "service.py"),
-            ("core", "rfc", "cache.py"),
-            ("core", "rfc", "manifest_texts.py"),
-            ("mcp", "tools", "workspace.py"),
-        ],
-        ids=[
-            "rfc_tools.py",
-            "staleness.py",
-            "fetcher.py",
-            "service.py",
-            "cache.py",
-            "manifest_texts.py",
-            "workspace.py",
-        ],
-    )
-    def test_file_has_no_silent_broad_handlers(self, relpath):
-        path = os.path.join(os.path.dirname(__file__), "..", "ivy_lsp", *relpath)
-        assert find_silent_broad_handlers(path) == []

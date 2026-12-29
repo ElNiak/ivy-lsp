@@ -5,7 +5,6 @@ from __future__ import annotations
 import logging
 
 import pytest
-from _silent_handlers import find_silent_broad_handlers
 
 from ivy_lsp.core.semantic.summaries import (
     DEGRADATION_CAUSES,
@@ -53,9 +52,3 @@ def test_summary_level_info_when_nothing_failed_else_warning():
     assert summary_level(0) == logging.INFO
     assert summary_level(1) == logging.WARNING
     assert summary_level(200) == logging.WARNING
-
-
-def test_summaries_has_no_silent_broad_handlers():
-    import ivy_lsp.core.semantic.summaries as mod
-
-    assert find_silent_broad_handlers(mod.__file__) == []

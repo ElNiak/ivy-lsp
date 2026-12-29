@@ -17,6 +17,7 @@ warned about, with an explicit opt-in to override.
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import logging
 import os
@@ -27,6 +28,7 @@ from pathlib import Path
 import pytest
 
 from ivy_lsp.lsp.index_builder import IndexBuilder  # noqa: E402
+from tests.helpers.log_records import without_session_notice  # noqa: E402
 
 pytestmark = pytest.mark.unit
 
@@ -273,6 +275,361 @@ class TestTheMcpRefusalNamesTheFullBuildInAShell:
         assert summary["errors"] == [_mcp_refusal(dirs["demo"])]
         command = summary["errors"][0].split(FULL_BUILD_POINTER, 1)[1]
         assert shlex.split(command) == _full_build_words(dirs["demo"])
+
+
+@pytest.fixture
+def forced_tier_setting(monkeypatch):
+    """Return a function that sets the ``force_tier`` setting for one test."""
+    from ivy_lsp.infra.config import reset_config
+
+    def set_tier(tier: int) -> None:
+        monkeypatch.setenv("IVY_LSP_FORCE_TIER", str(tier))
+        reset_config()
+
+    return set_tier
+
+
+def _manifest(proto_dir: str) -> dict:
+    return json.loads((Path(proto_dir) / ".ivy-index" / "manifest.json").read_text())
+
+
+def _row_tiers(proto_dir: str) -> set:
+    return {row["parse_tier"] for row in _manifest(proto_dir)["files"].values()}
+
+
+def _forced_refusal(tier: int, label: str) -> str:
+    return (
+        f"The force_tier setting is {tier}, so this build would replace this "
+        f"protocol's existing 'ast' index with '{label}'. Nothing was written. "
+        "Set force_tier to 0 (IVY_LSP_FORCE_TIER, or .ivy-lsp.yaml) to keep "
+        "full-parse fidelity; a running server reads it only at its start."
+    )
+
+
+FAST_AND_FORCED_REFUSAL = (
+    "A fast build would replace this protocol's existing 'ast' index with "
+    "'lexer'. Nothing was written. Re-run without fast and set force_tier to 0 "
+    "(IVY_LSP_FORCE_TIER, or .ivy-lsp.yaml) to keep full-parse fidelity; a "
+    "running server reads it only at its start."
+)
+
+
+class TestAForcedTierIsRecordedAsTheTierItIs:
+    @pytest.mark.parametrize(
+        "setting,label", [(0, "ast"), (1, "ast"), (2, "lexer"), (3, "regex")]
+    )
+    def test_the_manifest_the_rows_and_the_summary_name_it(
+        self, workspace, forced_tier_setting, setting, label
+    ):
+        ws_root, proto_dir, config = workspace
+        forced_tier_setting(setting)
+
+        summary = IndexBuilder(ws_root, config).build_protocol(proto_dir)
+
+        assert summary["status"] == "ok"
+        assert summary["default_parse_tier"] == label
+        assert summary["parse_tiers"] == {label: 1}
+        manifest = _manifest(proto_dir)
+        assert manifest["default_parse_tier"] == label
+        assert manifest["files"]["types.ivy"]["parse_tier"] == label
+
+    def test_a_setting_that_starts_at_the_parser_changes_nothing(
+        self, workspace, forced_tier_setting
+    ):
+        """Unchanged files keep their rows, and a refused fast build its text."""
+        ws_root, proto_dir, config = workspace
+        IndexBuilder(ws_root, config).build_protocol(proto_dir)
+        row = _manifest(proto_dir)["files"]["types.ivy"]
+        forced_tier_setting(1)
+
+        fast = IndexBuilder(ws_root, config, fast=True).build_protocol(proto_dir)
+        IndexBuilder(ws_root, config).build_protocol(proto_dir)
+
+        assert fast["errors"] == [REFUSAL_TEXT]
+        assert _manifest(proto_dir)["files"]["types.ivy"] == row
+
+    @pytest.mark.parametrize("setting", [2, 3])
+    def test_a_fast_build_is_a_lexer_build_whatever_the_setting(
+        self, workspace, forced_tier_setting, setting
+    ):
+        ws_root, proto_dir, config = workspace
+        forced_tier_setting(setting)
+        IndexBuilder(ws_root, config, fast=True).build_protocol(proto_dir)
+        assert _manifest(proto_dir)["default_parse_tier"] == "lexer"
+        assert _row_tiers(proto_dir) == {"lexer"}
+
+    def test_no_stored_row_of_another_tier_stays_under_the_forced_label(
+        self, workspace, forced_tier_setting
+    ):
+        ws_root, proto_dir, config = workspace
+        IndexBuilder(ws_root, config).build_protocol(proto_dir)
+        forced_tier_setting(2)
+
+        summary = IndexBuilder(
+            ws_root, config, allow_tier_downgrade=True
+        ).build_protocol(proto_dir)
+
+        assert summary["parse_tiers"] == {"lexer": 1}
+        manifest = _manifest(proto_dir)
+        assert manifest["default_parse_tier"] == "lexer"
+        assert manifest["files"]["types.ivy"]["parse_tier"] == "lexer"
+
+    def test_a_forced_build_drops_a_parse_error_an_earlier_build_stored(
+        self, workspace, forced_tier_setting
+    ):
+        """The forced build never tried the parser, so it has no error to report."""
+        ws_root, proto_dir, config = workspace
+        (Path(proto_dir) / "types.ivy").write_text("#lang ivy1.7\n\ntype t\naction (\n")
+        first = IndexBuilder(ws_root, config).build_protocol(proto_dir)
+        assert first["parse_errors"] == 1
+        forced_tier_setting(2)
+
+        summary = IndexBuilder(
+            ws_root, config, allow_tier_downgrade=True
+        ).build_protocol(proto_dir)
+
+        assert summary["parse_errors"] == 0
+        assert "parse_error" not in _manifest(proto_dir)["files"]["types.ivy"]
+
+    def test_back_at_the_default_the_parser_reads_every_file_again(
+        self, workspace, forced_tier_setting
+    ):
+        ws_root, proto_dir, config = workspace
+        forced_tier_setting(2)
+        IndexBuilder(ws_root, config).build_protocol(proto_dir)
+        forced_tier_setting(0)
+
+        summary = IndexBuilder(ws_root, config).build_protocol(proto_dir)
+
+        assert summary["status"] == "ok"
+        assert summary["parse_tiers"] == {"ast": 1}
+        assert _tier_on_disk(proto_dir) == "ast"
+
+
+class _PoolInThisProcess:
+    """A process pool that starts no process, which a sandbox may refuse."""
+
+    def __init__(self, **_options):
+        """Take what the builder asks of a pool."""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        return None
+
+    def submit(self, call, **arguments):
+        future = concurrent.futures.Future()
+        future.set_result(call(**arguments))
+        return future
+
+    def shutdown(self, **_options):
+        """No worker is left to end."""
+
+
+def _refused_pool(**_options):
+    raise PermissionError("no process pool in a unit test")
+
+
+class TestTheLabelAndTheRowsComeFromOneReadingOfTheSetting:
+    """``.ivy-lsp.yaml`` is edited after a build has read it, before any file is.
+
+    A worker is a new process, so it would read the edited file: the edit drops
+    this process's configuration, and whatever reads the setting again sees the
+    new value, as such a worker would.
+    """
+
+    @pytest.fixture
+    def edited_during_the_build(self, workspace, monkeypatch):
+        """Return a function that sets the tier before and after the edit."""
+        from ivy_lsp.infra.config import get_config, reset_config
+        from ivy_lsp.lsp import index_cache
+
+        ws_root, proto_dir, _config = workspace
+        # Four files or more go to the pool.
+        for number in range(4):
+            (Path(proto_dir) / f"more{number}.ivy").write_text(SAMPLE_IVY)
+        monkeypatch.setenv("IVY_WORKSPACE_ROOT", ws_root)
+        monkeypatch.delenv("IVY_LSP_FORCE_TIER", raising=False)
+        classify = index_cache.classify_files
+
+        def write(tier: int) -> None:
+            (Path(ws_root) / ".ivy-lsp.yaml").write_text(f"force_tier: {tier}\n")
+            reset_config()
+
+        def edit(before: int, after: int) -> None:
+            def edit_then_classify(*args, **kwargs):
+                write(after)
+                assert get_config().force_tier == after
+                return classify(*args, **kwargs)
+
+            write(before)
+            monkeypatch.setattr(index_cache, "classify_files", edit_then_classify)
+
+        return edit
+
+    @pytest.mark.parametrize(
+        "before,after,label", [(0, 2, "ast"), (2, 0, "lexer"), (3, 2, "regex")]
+    )
+    @pytest.mark.parametrize(
+        "pool,mode",
+        [
+            (None, "sequential"),
+            (_PoolInThisProcess, "parallel"),
+            (_refused_pool, "sequential_fallback"),
+        ],
+        ids=["no pool", "a pool", "a refused pool"],
+    )
+    def test_an_edit_during_the_build_changes_neither(
+        self,
+        workspace,
+        edited_during_the_build,
+        monkeypatch,
+        pool,
+        mode,
+        before,
+        after,
+        label,
+    ):
+        ws_root, proto_dir, config = workspace
+        if pool is not None:
+            monkeypatch.setattr(concurrent.futures, "ProcessPoolExecutor", pool)
+        edited_during_the_build(before, after)
+
+        summary = IndexBuilder(
+            ws_root, config, workers=1 if pool is None else 2
+        ).build_protocol(proto_dir)
+
+        assert (summary["status"], summary["execution_mode"]) == ("ok", mode)
+        assert _manifest(proto_dir)["default_parse_tier"] == label
+        assert _row_tiers(proto_dir) == {label}
+
+
+class TestAForcedBuildDoesNotReplaceAFullParse:
+    @pytest.mark.parametrize("setting,label", [(2, "lexer"), (3, "regex")])
+    def test_it_is_refused_and_writes_nothing(
+        self, workspace, forced_tier_setting, caplog, setting, label
+    ):
+        ws_root, proto_dir, config = workspace
+        IndexBuilder(ws_root, config).build_protocol(proto_dir)
+        before = _manifest(proto_dir)
+        forced_tier_setting(setting)
+
+        with caplog.at_level(logging.ERROR, logger="ivy_lsp.lsp.index_builder"):
+            summary = IndexBuilder(ws_root, config, force=True).build_protocol(
+                proto_dir
+            )
+
+        assert summary["status"] == "refused_tier_downgrade"
+        assert summary["errors"] == [_forced_refusal(setting, label)]
+        records = without_session_notice(caplog.records)
+        assert [r.getMessage() for r in records] == [
+            f"[demo] refusing rebuild under force_tier {setting}: would downgrade "
+            f"an existing 'ast' index to '{label}'. Set force_tier to 0."
+        ]
+        assert _manifest(proto_dir) == before
+
+    def test_the_command_line_override_permits_it(
+        self, workspace, forced_tier_setting, capsys, monkeypatch
+    ):
+        from ivy_lsp.lsp.index_builder import cli_index
+
+        ws_root, proto_dir, config = workspace
+        IndexBuilder(ws_root, config).build_protocol(proto_dir)
+        monkeypatch.setattr(
+            "ivy_lsp.lsp.index_builder.detect_ivy_workspace",
+            lambda start_dir: config,
+        )
+        forced_tier_setting(2)
+
+        assert cli_index([proto_dir]) == 1
+        assert _tier_on_disk(proto_dir) == "ast"
+        assert cli_index([proto_dir, "--allow-tier-downgrade"]) == 0
+        assert _tier_on_disk(proto_dir) == "lexer"
+
+    @pytest.mark.parametrize("setting,label", [(2, "lexer"), (3, "regex")])
+    def test_a_forced_index_is_rebuilt_under_the_same_setting(
+        self, workspace, forced_tier_setting, setting, label
+    ):
+        """Only a full parse is protected, so the setting keeps working."""
+        ws_root, proto_dir, config = workspace
+        forced_tier_setting(setting)
+        for _ in range(2):
+            summary = IndexBuilder(ws_root, config).build_protocol(proto_dir)
+            assert summary["status"] == "ok"
+        assert _tier_on_disk(proto_dir) == label
+
+    def test_a_fast_build_names_both_things_to_change(
+        self, workspace, forced_tier_setting
+    ):
+        """Without fast alone, the next build would be refused for the setting."""
+        ws_root, proto_dir, config = workspace
+        IndexBuilder(ws_root, config).build_protocol(proto_dir)
+        forced_tier_setting(3)
+
+        summary = IndexBuilder(ws_root, config, fast=True).build_protocol(proto_dir)
+
+        assert summary["status"] == "refused_tier_downgrade"
+        assert summary["errors"] == [FAST_AND_FORCED_REFUSAL]
+
+
+class TestTheMcpReplyOfAForcedBuild:
+    @pytest.mark.parametrize("fast", [False, True])
+    async def test_a_refusal_does_not_point_to_a_build_the_setting_refuses_too(
+        self, workspace, forced_tier_setting, fast
+    ):
+        ws_root, proto_dir, config = workspace
+        IndexBuilder(ws_root, config).build_protocol(proto_dir)
+        forced_tier_setting(2)
+
+        reply = await _ivy_index(ws_root, {"protocol": "demo", "fast": fast})
+
+        (summary,) = reply["summaries"]
+        text = FAST_AND_FORCED_REFUSAL if fast else _forced_refusal(2, "lexer")
+        assert summary["errors"] == [text]
+        assert reply["outcome"]["detail"] == text
+
+    async def test_a_setting_that_starts_at_the_parser_keeps_the_shell_route(
+        self, workspace, forced_tier_setting
+    ):
+        """Under 1 a full build in a shell still parses, so it is worth naming."""
+        ws_root, proto_dir, config = workspace
+        IndexBuilder(ws_root, config).build_protocol(proto_dir)
+        forced_tier_setting(1)
+
+        reply = await _ivy_index(ws_root, {"protocol": "demo", "fast": True})
+
+        (summary,) = reply["summaries"]
+        assert summary["errors"] == [_mcp_refusal(proto_dir)]
+        assert reply["outcome"]["detail"] == _mcp_refusal(proto_dir)
+
+    async def test_a_build_forced_to_the_lexer_keeps_its_qualifier(
+        self, workspace, forced_tier_setting
+    ):
+        """The call asked for the parser and got the lexer: still marked weaker."""
+        ws_root, _proto_dir, _config = workspace
+        forced_tier_setting(2)
+
+        reply = await _ivy_index(ws_root, {"protocol": "demo"})
+
+        outcome = reply["outcome"]
+        assert outcome["status"] == "PASS"
+        assert outcome["confidence"]["level"] == "potentially_spurious"
+        assert outcome["confidence"]["qualifiers"] == ["lexer_tier_parse"]
+        assert outcome["evidence"]["witness"]["default_parse_tier"] == "lexer"
+        assert "force_tier" in outcome["detail"]
+
+    @pytest.mark.parametrize("setting,fast", [(0, False), (0, True), (2, True)])
+    async def test_a_build_the_setting_did_not_weaken_is_genuine(
+        self, workspace, forced_tier_setting, setting, fast
+    ):
+        ws_root, _proto_dir, _config = workspace
+        forced_tier_setting(setting)
+
+        reply = await _ivy_index(ws_root, {"protocol": "demo", "fast": fast})
+
+        assert reply["outcome"]["confidence"]["qualifiers"] == []
+        assert "force_tier" not in reply["outcome"]["detail"]
 
 
 class TestDefaultWorkers:

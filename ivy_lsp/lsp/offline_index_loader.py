@@ -2,27 +2,25 @@
 
 from __future__ import annotations
 
-import logging
 import os
 import time
 from typing import Any, Dict, Optional, Set
 
-from ivy_lsp.infra.observability import LogCategory, LogEvent, StructuredLogAdapter
+from ivy_lsp.infra.observability import (
+    LogCategory,
+    LogEvent,
+    StructuredLogAdapter,
+    get_logger,
+)
+from ivy_lsp.infra.utils.path_normalize import PathResolver
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 slog = StructuredLogAdapter(logger, {})
 
 
-def _patch_symbol_file_paths(sym: Any, abs_path: str) -> None:
-    """Recursively set ``file_path`` on *sym* and all descendants."""
-    stack = [sym]
-    while stack:
-        s = stack.pop()
-        s.file_path = abs_path
-        stack.extend(s.children)
-
-
-def _stored_row_digests(proto_idx: Any) -> Dict[str, str]:
+def _stored_row_digests(
+    proto_idx: Any, files: Set[str], paths: PathResolver
+) -> Dict[str, str]:
     """Return the manifest's digest of each file a stored model holds rows for.
 
     The manifest is written by the same build as the model, so its digest of a
@@ -31,42 +29,42 @@ def _stored_row_digests(proto_idx: Any) -> Dict[str, str]:
     so it is never reported as changed on disk.
 
     Args:
-        proto_idx: A loaded protocol index, with its ``index_dir``, ``manifest``
-            and ``semantic_model``.
+        proto_idx: A loaded protocol index, with its ``index_dir`` and
+            ``manifest``.
+        files: The files its stored model holds rows for, by their real paths.
+        paths: What reads a stored name as the file's real path.
 
     Returns:
         File path -> the digest of the file's bytes the index was built from.
     """
-    protocol_dir = os.path.dirname(proto_idx.index_dir)
     files_meta = (getattr(proto_idx, "manifest", None) or {}).get("files", {})
     digests: Dict[str, str] = {}
-    for filepath in proto_idx.semantic_model.files:
-        meta = files_meta.get(os.path.relpath(filepath, protocol_dir))
+    for rel, meta in files_meta.items():
         digest = meta.get("sha256") if isinstance(meta, dict) else None
-        if digest:
+        filepath = paths.canonicalize(rel)
+        if digest and filepath in files:
             digests[filepath] = digest
     return digests
 
 
-def _own_built_files(proto_idx: Any) -> Set[str]:
-    """Return the files a protocol index's build read, as absolute paths.
+def _own_built_files(proto_idx: Any, files: Set[str], paths: PathResolver) -> Set[str]:
+    """Return the files a protocol index's build read, by their real paths.
 
-    Every file the manifest's own ``files`` map lists, joined to the
-    protocol's directory and normalised (the form its include edges are
-    loaded under), plus every file its stored model holds rows for. The
+    Every file the manifest's own ``files`` map lists, in the form its include
+    edges are loaded under, plus every file its stored model holds rows for. The
     manifest's ``foreign_files`` are left out.
 
     Args:
-        proto_idx: A loaded protocol index, with its ``index_dir``, ``manifest``
-            and ``semantic_model``.
+        proto_idx: A loaded protocol index, with its ``index_dir`` and
+            ``manifest``.
+        files: The files its stored model holds rows for, by their real paths.
+        paths: What reads a stored name as the file's real path.
 
     Returns:
-        The files' absolute paths.
+        The files' real paths.
     """
-    protocol_dir = os.path.dirname(proto_idx.index_dir)
     files_meta = (getattr(proto_idx, "manifest", None) or {}).get("files", {})
-    built = {os.path.normpath(os.path.join(protocol_dir, rel)) for rel in files_meta}
-    return built | set(proto_idx.semantic_model.files)
+    return {paths.canonicalize(rel) for rel in files_meta} | files
 
 
 def populate_from_offline_index(
@@ -108,16 +106,27 @@ def populate_from_offline_index(
     total_edges = 0
 
     frozen_indexes = dict(protocol_indexes)
+    # A stored name is read as the file's real path, by which every event names
+    # the file, whether the protocol's folder or the file itself is a link.
+    paths_of = {
+        proto_name: PathResolver(os.path.dirname(proto_idx.index_dir))
+        for proto_name, proto_idx in frozen_indexes.items()
+    }
+    # A file and a link to it are two names of one file: one set of rows.
+    read_files: Set[str] = set()
 
     for proto_name, proto_idx in frozen_indexes.items():
-        protocol_dir = os.path.dirname(proto_idx.index_dir)
+        paths = paths_of[proto_name]
 
         for rel_path, sym_dicts in proto_idx.symbols.items():
-            abs_path = os.path.join(protocol_dir, rel_path)
+            abs_path = paths.canonicalize(rel_path)
+            if abs_path in read_files:
+                continue
+            read_files.add(abs_path)
             for sd in sym_dicts:
                 try:
                     sym = IvySymbol.from_dict(sd)
-                    _patch_symbol_file_paths(sym, abs_path)
+                    sym.set_file(abs_path)
                     indexer._symbol_table.add_symbol(sym)
                     total_symbols += 1
                 except Exception:
@@ -137,18 +146,18 @@ def populate_from_offline_index(
                 )
 
         # A stored path into another protocol or the standard library starts
-        # with "..": normalized, it is the key that protocol's own rows and
-        # edges are loaded under, the form every path here is joined into.
+        # with "..", from the real folder: its real path is the key that
+        # protocol's own rows and edges are loaded under.
         edges = proto_idx.includes.to_edges()
         for from_rel, to_rels in edges.items():
-            abs_from = os.path.normpath(os.path.join(protocol_dir, from_rel))
+            abs_from = paths.canonicalize(from_rel)
             for to_rel in to_rels:
-                abs_to = os.path.normpath(os.path.join(protocol_dir, to_rel))
+                abs_to = paths.canonicalize(to_rel)
                 indexer._include_graph.add_edge(abs_from, abs_to)
                 total_edges += 1
 
         for rel_path, export_info in proto_idx.exports.items():
-            abs_path = os.path.join(protocol_dir, rel_path)
+            abs_path = paths.canonicalize(rel_path)
             patched = type(export_info)(
                 file=abs_path,
                 exports=list(export_info.exports),
@@ -175,9 +184,15 @@ def populate_from_offline_index(
                 semantic_model = SemanticModel()
                 logger.info("Lazy-initialized SemanticModel for offline cache merge")
             try:
-                built_files = _own_built_files(proto_idx)
-                semantic_model.merge_from(proto_idx.semantic_model)
-                semantic_model.note_stored_rows(_stored_row_digests(proto_idx))
+                placed = proto_idx.semantic_model.placed_in(
+                    os.path.dirname(proto_idx.index_dir)
+                )
+                paths = paths_of[proto_name]
+                built_files = _own_built_files(proto_idx, placed.files, paths)
+                semantic_model.merge_from(placed)
+                semantic_model.note_stored_rows(
+                    _stored_row_digests(proto_idx, placed.files, paths)
+                )
                 loaded_model_protocols += 1
                 analysed_files |= built_files
             except Exception:

@@ -13,11 +13,7 @@ from ivy_lsp.lsp.document_symbols import (  # noqa: E402
     get_document_symbols,
     ivy_symbol_to_document_symbol,
 )
-from ivy_lsp.lsp.navigation.definition import (  # noqa: E402
-    _DECL_RE,
-    _INCLUDE_RE,
-    goto_definition,
-)
+from ivy_lsp.lsp.navigation.definition import goto_definition  # noqa: E402
 from ivy_lsp.lsp.navigation.hover import format_hover_content  # noqa: E402
 from ivy_lsp.lsp.navigation.references import find_references  # noqa: E402
 
@@ -337,40 +333,3 @@ class TestDocumentSymbolConversion:
         """None/empty input -> empty list."""
         assert get_document_symbols(None) == []
         assert get_document_symbols([]) == []
-
-
-# ---------------------------------------------------------------------------
-# Regex patterns
-# ---------------------------------------------------------------------------
-
-
-class TestRegexPatterns:
-    def test_include_re_basic(self):
-        assert _INCLUDE_RE.match("include types") is not None
-
-    def test_include_re_with_indent(self):
-        m = _INCLUDE_RE.match("  include order")
-        assert m is not None
-        assert m.group(1) == "order"
-
-    def test_include_re_non_include(self):
-        assert _INCLUDE_RE.match("action send") is None
-
-    def test_decl_re_all_keywords(self):
-        for kw in [
-            "action",
-            "relation",
-            "function",
-            "individual",
-            "type",
-            "module",
-            "object",
-            "isolate",
-        ]:
-            m = _DECL_RE.match(f"{kw} my_name")
-            assert m is not None, f"Failed for keyword: {kw}"
-            assert m.group(1) == "my_name"
-
-    def test_decl_re_non_declaration(self):
-        assert _DECL_RE.match("require x > 0") is None
-        assert _DECL_RE.match("ensure true") is None

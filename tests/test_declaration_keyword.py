@@ -1,23 +1,25 @@
 """Every reading records the keyword a declaration is written with.
 
 A row's ``decl_keyword`` is the keyword its declaration is written with (``relation``,
-``var``, ``parameter``, ``instance``, ...), one word of a closed vocabulary. Ivy's parser
-reads it on the declaration's own line wherever one parser class covers several
-keywords (``relation``, ``function``, ``individual`` and ``var`` are one class; so are an
-``object``, a bodied ``isolate`` and an ``instance``; an ``invariant`` and a
+``var``, ``parameter``, ``instance``, ...), one word of a closed vocabulary. Ivy's
+parser reads it on the declaration's own line wherever one parser class covers several
+keywords (``relation``, ``function``, ``individual`` and ``var`` are one class; so are
+an ``object``, a bodied ``isolate`` and an ``instance``; an ``invariant`` and a
 ``conjecture``; the two halves of an ``around``), else it takes the class's word; a
 member expanded from an instance reads the class's word, never ``instance``. The lexer
-scan stores the word it scanned and the regular-expression scan the word of its
-pattern. A ``relation`` or ``function`` written with an ``=`` body stores ``derived`` on
-every reading; a ``parameter`` with a default stays ``parameter``. The action Ivy's
-parser generates for a monitor's body stores its monitor's word, never ``action``.
+scan stores the word it scanned and the regular-expression scan the word of its pattern.
+A ``relation`` or ``function`` written with an ``=`` body stores ``derived`` on every
+reading; a ``parameter`` with a default stays ``parameter``. The action Ivy's parser
+generates for a monitor's body stores its monitor's word, never ``action``. A struct's
+field, whose line holds no keyword, stores ``field`` on Ivy's parser's reading, and a
+variant's type row ``variant`` (engine-landing 414).
 
 The field travels with the row: ``to_dict`` writes it, ``from_dict`` requires it, and
 the worker hand-off and the file cache carry it; a cached row without it is a miss.
 
 Hover writes the field where it wrote the editor kind's word (``relation slept``, not
-``individual slept : bool``); a relation drops Ivy's `` : bool``. The outline shows it as
-the detail of a row with none. Completion writes it before the detail
+``individual slept : bool``); a relation drops Ivy's `` : bool``. The outline shows it
+as the detail of a row with none. Completion writes it before the detail
 (``relation (X:t) : bool``), but shows a detail that already states its declaration as
 it is and reads an enum as hover renders it (``type = {red, blue}``). A row with no
 recorded keyword reads as before.
@@ -37,6 +39,7 @@ from ivy_lsp.core.parsing.ast_to_symbols import ast_to_symbols
 from ivy_lsp.core.parsing.parser_session import IvyParserWrapper
 from ivy_lsp.core.parsing.symbols import IvySymbol
 from ivy_lsp.core.parsing.tiered_extractor import TieredExtractor
+from ivy_lsp.infra.engine_code import running_engine
 from ivy_lsp.lsp.completion import get_completions
 from ivy_lsp.lsp.document_symbols import ivy_symbol_to_document_symbol
 from ivy_lsp.lsp.navigation.hover import format_hover_content
@@ -99,9 +102,9 @@ BODIES = {
 # ``o_c[afterN]``).
 PARSER_KEYWORDS = {
     "an enum": [(3, "c", "type")],
-    "a struct": [(3, "s", "type")],
+    "a struct": [(3, "s", "type"), (4, "f", "field")],
     "an individual": [(3, "y", "individual")],
-    "an individual list": [(3, "a1", "individual")],
+    "an individual list": [(3, "a1", "individual"), (3, "a2", "individual")],
     "a relation": [(3, "r", "relation")],
     "a 0-ary relation": [(3, "s", "relation")],
     "a relation list": [(3, "r1", "relation"), (3, "r2", "relation")],
@@ -176,10 +179,10 @@ LEXER_SCAN_KEYWORDS = {
     "an enum": [(3, "c", "type")],
     "a struct": [(3, "s", "type")],
     "an individual": [(3, "y", "individual")],
-    "an individual list": [(3, "a1", "individual")],
+    "an individual list": [(3, "a1", "individual"), (3, "a2", "individual")],
     "a relation": [(3, "r", "relation")],
     "a 0-ary relation": [(3, "s", "relation")],
-    "a relation list": [(3, "r1", "relation")],
+    "a relation list": [(3, "r1", "relation"), (3, "r2", "relation")],
     "a function": [(3, "f", "function")],
     "a boolean function": [(3, "g", "function")],
     "a function with a body": [(3, "h", "derived")],
@@ -245,10 +248,10 @@ REGULAR_EXPRESSION_SCAN_KEYWORDS = {
     "an enum": [(3, "c", "type")],
     "a struct": [(3, "s", "type")],
     "an individual": [(3, "y", "individual")],
-    "an individual list": [(3, "a1", "individual")],
+    "an individual list": [(3, "a1", "individual"), (3, "a2", "individual")],
     "a relation": [(3, "r", "relation")],
     "a 0-ary relation": [(3, "s", "relation")],
-    "a relation list": [(3, "r1", "relation")],
+    "a relation list": [(3, "r1", "relation"), (3, "r2", "relation")],
     "a function": [(3, "f", "function")],
     "a boolean function": [(3, "g", "function")],
     "a function with a body": [(3, "h", "derived")],
@@ -272,7 +275,8 @@ REGULAR_EXPRESSION_SCAN_KEYWORDS = {
     "a dotted relation": [(3, "a", "object"), (4, "a.r", "relation")],
 }
 
-# Slice 2a's closed vocabulary (66 R4, 103 reading 4).
+# Slice 2a's closed vocabulary (66 R4, 103 reading 4), and engine-landing 414's
+# ``field`` (a struct field's row) and ``variant`` (a variant's type row).
 VOCABULARY = frozenset(
     {
         "relation",
@@ -310,6 +314,8 @@ VOCABULARY = frozenset(
         "destructor",
         "constructor",
         "native",
+        "field",
+        "variant",
     }
 )
 
@@ -377,7 +383,7 @@ class TestTheControls:
 
 
 class TestTheVocabulary:
-    def test_the_vocabulary_is_slice_2as(self):
+    def test_the_vocabulary_is_the_expected_one(self):
         from ivy_lsp.core.parsing.symbols import DECL_KEYWORDS
 
         assert DECL_KEYWORDS == VOCABULARY
@@ -419,7 +425,8 @@ class TestIvysParser:
         "body, name, want",
         [
             (
-                "module m(u,v) = {\n    individual mi : u\n}\ninstance i : m(t,\n    t)",
+                "module m(u,v) = {\n    individual mi : u\n}\n"
+                "instance i : m(t,\n    t)",
                 "i",
                 "instance",
             ),
@@ -804,12 +811,22 @@ class TestTheRoutes:
         assert got["inv1"] == "invariant"
         assert got["ax1"] == "axiom"
 
+    @pytest.fixture
+    def told_engine(self, monkeypatch):
+        """Tell this process its engine commit: only then is a row stored."""
+        monkeypatch.setenv("IVY_ENGINE_MODE", "pinned")
+        monkeypatch.setenv("IVY_ENGINE_COMMIT", "a" * 40)
+        running_engine.cache_clear()
+        yield
+        running_engine.cache_clear()
+
+    @pytest.mark.usefixtures("told_engine")
     def test_the_file_cache_carries_it(self, tmp_path):
         path = tmp_path / "c.ivy"
         path.write_text(HEAD + "relation r(X:t)\n")
         rows = _parser_rows("relation r(X:t)")
         cache = PersistentFileCache(str(tmp_path), cache_dir=str(tmp_path / "cache"))
-        cache.put(str(path), None, rows)
+        cache.put(str(path), None, rows, includes=[], requirements=[])
         cache.close()
         again = PersistentFileCache(str(tmp_path), cache_dir=str(tmp_path / "cache"))
         try:
@@ -819,11 +836,13 @@ class TestTheRoutes:
         finally:
             again.close()
 
+    @pytest.mark.usefixtures("told_engine")
     def test_a_cached_row_without_it_is_a_miss(self, tmp_path):
         path = tmp_path / "c.ivy"
         path.write_text(HEAD + "relation r(X:t)\n")
         cache = PersistentFileCache(str(tmp_path), cache_dir=str(tmp_path / "cache"))
-        cache.put(str(path), None, _parser_rows("relation r(X:t)"))
+        rows = _parser_rows("relation r(X:t)")
+        cache.put(str(path), None, rows, includes=[], requirements=[])
         cache.close()
         (db_path,) = (tmp_path / "cache").glob("*/index.db")
         db = sqlite3.connect(str(db_path))

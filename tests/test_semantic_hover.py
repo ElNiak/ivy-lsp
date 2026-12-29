@@ -4,54 +4,15 @@ from unittest.mock import MagicMock
 
 from lsprotocol import types as lsp
 
+from ivy_lsp.core.adapters.ast_enrichment_adapter import AstEnrichmentAdapter
+from ivy_lsp.core.adapters.null_adapter import NullCompilerAdapter
+from ivy_lsp.core.parsing.parser_session import IvyParserWrapper
 from ivy_lsp.core.parsing.symbols import IvySymbol
+from ivy_lsp.core.semantic.analysis_pipeline import AnalysisPipeline
 from ivy_lsp.core.semantic.edges import SemanticEdgeType
 from ivy_lsp.core.semantic.model import SemanticModel
 from ivy_lsp.core.semantic.nodes import RfcAnnotation, RfcRequirement, SymbolNode
-from ivy_lsp.lsp.navigation.hover import (
-    _enrich_with_semantic_model,
-    format_hover_content,
-    get_hover_info,
-)
-
-
-class TestEnrichWithSemanticModel:
-    def test_returns_original_when_no_model(self):
-        result = _enrich_with_semantic_model(
-            "base content",
-            "test.ivy",
-            lsp.Position(0, 0),
-            None,
-        )
-        assert result == "base content"
-
-    def test_adds_rfc_requirement_text(self):
-        model = SemanticModel()
-        ann = RfcAnnotation(
-            id="test.ivy:2:0",
-            file="test.ivy",
-            line=2,
-            tags=["rfc9000:4.1"],
-        )
-        req = RfcRequirement(
-            id="rfc9000:4.1",
-            rfc="RFC9000",
-            section="4.1",
-            text="senders MUST NOT send data beyond limit",
-            level="MUST",
-        )
-        model.add_node(ann)
-        model.add_node(req)
-
-        result = _enrich_with_semantic_model(
-            "base",
-            "test.ivy",
-            lsp.Position(2, 0),
-            model,
-        )
-        assert "RFC9000" in result
-        assert "4.1" in result
-        assert "MUST" in result
+from ivy_lsp.lsp.navigation.hover import format_hover_content, get_hover_info
 
 
 class TestGetHoverInfoWithModel:
@@ -90,6 +51,54 @@ class TestGetHoverInfoWithModel:
         )
         assert hover is not None
         return hover.contents.value
+
+    def test_shows_the_row_alone_without_a_model(self):
+        row = IvySymbol(
+            name="cid",
+            kind=lsp.SymbolKind.Class,
+            range=(0, 0, 0, 8),
+            file_path="test.ivy",
+        )
+
+        value = self._hover([row], None, "test.ivy", ["type cid"], 0, 5)
+
+        assert value == format_hover_content(row)
+
+    def test_adds_rfc_requirement_text(self):
+        """The cursor's line has an annotation: the text of its requirement follows."""
+        row = IvySymbol(
+            name="cid",
+            kind=lsp.SymbolKind.Class,
+            range=(0, 0, 0, 8),
+            file_path="test.ivy",
+        )
+        model = SemanticModel()
+        ann = RfcAnnotation(
+            id="test.ivy:2:0",
+            file="test.ivy",
+            line=2,
+            tags=["rfc9000:4.1"],
+        )
+        req = RfcRequirement(
+            id="rfc9000:4.1",
+            rfc="RFC9000",
+            section="4.1",
+            text="senders MUST NOT send data beyond limit",
+            level="MUST",
+        )
+        model.add_node(ann)
+        model.add_node(req)
+        source_lines = ["type cid", "relation r(X:cid)", "relation s(X:cid)"]
+
+        annotated = self._hover([row], model, "test.ivy", source_lines, 2, 13)
+
+        assert annotated.startswith(format_hover_content(row))
+        assert (
+            "**RFC9000 4.1** (MUST): senders MUST NOT send data beyond limit"
+            in annotated
+        )
+        beside = self._hover([row], model, "test.ivy", source_lines, 1, 13)
+        assert beside == format_hover_content(row)
 
     def test_passes_model_to_enrichment(self):
         sym = IvySymbol(
@@ -157,7 +166,7 @@ class TestGetHoverInfoWithModel:
             line=5,
         )
         model.add_node(node)
-        model.add_edge("other:1", SemanticEdgeType.CONSTRAINS, node.id)
+        model.add_edge("other:1", SemanticEdgeType.CALLS, node.id)
         source_lines = ["", "", "", "", "", "action foo = {}"]
 
         value = self._hover([row], model, "test.ivy", source_lines, 5, 8)
@@ -236,3 +245,27 @@ class TestGetHoverInfoWithModel:
         assert "action handle(f:update_subcode, src:bgp_id)\n" in value
         assert value == format_hover_content(second)
         assert "f:header_subcode" not in value
+
+    def test_the_fallback_prints_a_tier2_action_as_declared(self):
+        """With no row for the word, the fallback reads Tier 2's node.
+
+        The node comes from Ivy's real parse, whose formal names carry ``fml:``;
+        the signature shows them as declared, with every return.
+        """
+        path = "/w/tier2_send.ivy"
+        source = (
+            "#lang ivy1.7\ntype cid\naction send(src:cid, dst:cid) returns (ok:bool)\n"
+        )
+        parser = IvyParserWrapper()
+        result = parser.parse(source, path)
+        assert result.success, result.errors
+        model = SemanticModel()
+        AnalysisPipeline(
+            model, parser, AstEnrichmentAdapter(), NullCompilerAdapter()
+        ).run_tier2(source, path, parse_result=result, rfc_annotations=[])
+        assert [n.tier for n in model.get_nodes_by_name("send")] == ["tier2"]
+
+        value = self._hover([], model, path, source.splitlines(), 2, 8)
+
+        assert "action send(src:cid, dst:cid) returns (ok:bool)\n" in value
+        assert "fml:" not in value

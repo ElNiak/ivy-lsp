@@ -147,7 +147,11 @@ async def _delegate(reply, tool="ivy_verify", ctx=None, kwargs=None, over_http=F
         on_http() if over_http else contextlib.nullcontext(),
     ):
         return await _try_sidecar_delegation(
-            tool, kwargs or {"relative_path": "t.ivy"}, 900.0, ctx=ctx
+            tool,
+            kwargs or {"relative_path": "t.ivy"},
+            900.0,
+            ctx=ctx,
+            call_id="test-call-8",
         )
 
 

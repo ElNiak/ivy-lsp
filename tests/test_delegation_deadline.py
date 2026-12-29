@@ -17,6 +17,8 @@ import dataclasses
 import logging
 import os
 import re
+import threading
+import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import anyio
@@ -28,6 +30,7 @@ from ivy_lsp.infra.config import get_config, reset_config
 from ivy_lsp.mcp import client as sidecar_client
 from ivy_lsp.mcp.client import LostInFlight, call_sidecar_once
 from ivy_lsp.mcp.tools import _runner_deadline, _try_sidecar_delegation, safe_tool
+from tests.helpers.http_host import served
 from tests.helpers.reply import http_ctx, reply_header
 
 pytestmark = pytest.mark.unit
@@ -38,9 +41,12 @@ _TOOLS_LOGGER = "ivy_lsp.mcp.tools"
 # Env names whose presence would change a deadline these tests compute.
 _ENV_PREFIXES = ("IVY_LSP_TOOL_TIMEOUT_", "IVY_LSP_SIDECAR_")
 _ENV_NAMES = ("IVY_LSP_DELEGATION_MARGIN", "IVY_WORKSPACE_ROOT")
+# The lost-in-flight text for a tool a retry recovers (ivy_verify is one): the
+# retry clause replaces its final period.
 _R8 = (
     "Connection to the Ivy engine was lost {n} s into {tool}; the call may still "
-    "complete on the engine."
+    "complete on the engine — retrying the same call within 900 s returns its "
+    "result if it does, while the engine keeps running and no Ivy file changes."
 )
 
 
@@ -237,8 +243,12 @@ async def test_a_reply_inside_the_scaled_deadline_returns_and_a_later_one_is_los
 
     with _sidecar(_session(call_tool=call_tool)):
         got_inside, got_late = await asyncio.gather(
-            _try_sidecar_delegation("ivy_verify", {"reply_after": 4.0}, runner),
-            _try_sidecar_delegation("ivy_verify", {"reply_after": 6.0}, runner),
+            _try_sidecar_delegation(
+                "ivy_verify", {"reply_after": 4.0}, runner, call_id="test-call-15"
+            ),
+            _try_sidecar_delegation(
+                "ivy_verify", {"reply_after": 6.0}, runner, call_id="test-call-16"
+            ),
         )
 
     # The reply itself, re-rendered with the route's line in front.
@@ -433,7 +443,10 @@ async def test_the_transport_reads_with_the_delegation_deadline():
     kwargs = {"timeout": 900}
     with _sidecar(_session(reply=reply)) as transport:
         result = await _try_sidecar_delegation(
-            "ivy_verify", kwargs, _runner_deadline("ivy_verify", kwargs)
+            "ivy_verify",
+            kwargs,
+            _runner_deadline("ivy_verify", kwargs),
+            call_id="test-call-17",
         )
 
     assert result.content[0].text.endswith(reply.content[0].text)
@@ -469,10 +482,13 @@ async def test_a_lost_reply_is_incomplete_and_never_runs_locally():
     assert result.isError is True
     message = (
         "Connection to the Ivy engine was lost 612 s into ivy_verify; the call "
-        "may still complete on the engine."
+        "may still complete on the engine — retrying the same call within 900 s "
+        "returns its result if it does, while the engine keeps running and no "
+        "Ivy file changes."
     )
     header = reply_header(result)
     assert header["message"] == message
+    assert header["recoverable"] is True
     assert header["success"] is False
     assert header["outcome"]["status"] == "INCOMPLETE"
     assert header["outcome"]["reason"] == "still_computing"
@@ -483,7 +499,7 @@ async def test_a_lost_reply_is_incomplete_and_never_runs_locally():
     assert data["message"] == message
     assert data["tool"] == "ivy_verify"
     assert data["elapsed_s"] == 612.4
-    assert "recoverable" not in data
+    assert data["recoverable"] is True
     assert data["outcome"]["status"] == "INCOMPLETE"
 
 
@@ -549,7 +565,9 @@ async def test_a_cancel_of_the_caller_during_the_post_send_wait_propagates(caplo
     sidecar_client.set_sidecar_port(_PORT)
     sent = asyncio.Event()
     with _sidecar(_session(call_tool=_signalling_call_tool(sent))):
-        task = asyncio.ensure_future(_try_sidecar_delegation("ivy_verify", {}, 900.0))
+        task = asyncio.ensure_future(
+            _try_sidecar_delegation("ivy_verify", {}, 900.0, call_id="test-call-18")
+        )
         await asyncio.wait_for(sent.wait(), timeout=5.0)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -577,23 +595,134 @@ async def test_a_cancelled_scope_around_the_caller_propagates_through_the_wait()
     assert returned == []
 
 
-async def test_a_cancel_of_the_caller_is_never_swallowed_by_the_teardown_grace():
-    # The caller is cancelled during the post-send wait; the teardown then runs
-    # 1 s, longer than the 0.2 s grace. The grace bounds only a teardown that
-    # follows a known outcome, so it never cuts, and swallows, this cancel.
-    sent = asyncio.Event()
-    with (
-        _grace(0.2),
-        _sidecar(
-            _session(call_tool=_signalling_call_tool(sent)),
-            transport_exit=_sleep_then(1.0, False),
-        ),
-    ):
+@pytest.mark.parametrize("step", ["initialize", "call_tool"])
+async def test_a_cancel_of_the_caller_is_never_swallowed_by_the_teardown_grace(step):
+    # The caller is cancelled during the handshake, before the call is sent, or
+    # during the post-send wait, and the teardown then hangs. The 0.2 s grace cuts
+    # the teardown and must not swallow the cancel.
+    reached = asyncio.Event()
+    session = _session()
+    getattr(session, step).side_effect = _signalling_call_tool(reached)
+    with _grace(0.2), _sidecar(session, transport_exit=_hang):
+        task = asyncio.ensure_future(call_sidecar_once(_PORT, "ivy_verify", {}, 900.0))
+        await asyncio.wait_for(reached.wait(), timeout=5.0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=5.0)
+    assert session.call_tool.called is (step == "call_tool")
+
+
+async def test_a_cut_by_a_scope_around_the_call_is_quick_and_says_nothing(caplog):
+    # The shape of a progress poll, whose budget is a scope around the call. The
+    # connection was opened in that scope and closes with it, so not even a host
+    # that answers nothing holds the poll for the 8 s of the teardown's grace.
+    from mcp.server.fastmcp import FastMCP
+
+    caplog.set_level(logging.DEBUG, logger=_CLIENT_LOGGER)
+    app = FastMCP("host")
+    frozen, thaw = threading.Event(), threading.Event()
+
+    @app.tool()
+    async def ivy_slow() -> str:
+        frozen.set()
+        thaw.wait(20)
+        return "late"
+
+    async with served(app) as port:
+        try:
+            with anyio.CancelScope() as scope:
+
+                async def cut_once_frozen():
+                    await asyncio.to_thread(frozen.wait, 10)
+                    scope.cancel()
+                    return time.monotonic()
+
+                cutter = asyncio.ensure_future(cut_once_frozen())
+                await call_sidecar_once(port, "ivy_slow", {}, 60.0)
+            took = time.monotonic() - await cutter
+        finally:
+            thaw.set()
+
+    assert frozen.is_set() and scope.cancelled_caught
+    assert took < 5.0
+    assert _client_records(caplog, logging.WARNING) == []
+
+
+def _numbered(session, request_id: int):
+    """Give the mock session the SDK's counter of requests."""
+    session._request_id = request_id
+    return session
+
+
+async def _cancelled_after_the_send(session, sent: asyncio.Event) -> None:
+    """Send a call through *session*, cancel its caller, wait for the cancel."""
+    with _grace(0.3), _sidecar(session):
         task = asyncio.ensure_future(call_sidecar_once(_PORT, "ivy_verify", {}, 900.0))
         await asyncio.wait_for(sent.wait(), timeout=5.0)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
-            await task
+            await asyncio.wait_for(task, timeout=5.0)
+
+
+async def test_a_cancel_of_the_caller_is_forwarded_under_the_calls_id():
+    sent = asyncio.Event()
+    session = _numbered(_session(call_tool=_signalling_call_tool(sent)), 7)
+    await _cancelled_after_the_send(session, sent)
+
+    (notification,) = session.send_notification.await_args.args
+    assert notification.root.method == "notifications/cancelled"
+    assert notification.root.params.requestId == 7
+    # The ping proves the sidecar read it before the connection closes.
+    assert [c[0] for c in session.method_calls[-2:]] == [
+        "send_notification",
+        "send_ping",
+    ]
+
+
+@pytest.mark.parametrize(
+    "answer", [_hang, RuntimeError("the stream is closed")], ids=["none", "failed"]
+)
+async def test_a_cancel_that_may_not_have_arrived_is_said(answer, caplog):
+    sent = asyncio.Event()
+    session = _numbered(_session(call_tool=_signalling_call_tool(sent)), 7)
+    session.send_ping.side_effect = answer
+    await _cancelled_after_the_send(session, sent)
+
+    (warning,) = _client_records(caplog, logging.WARNING)
+    assert "ivy_verify: the cancel may not have reached" in warning.getMessage()
+
+
+async def test_the_deadline_forwards_no_cancel():
+    """The sidecar's run goes on, and a repeat of the call is answered from it."""
+    session = _numbered(_session(call_tool=_hang), 7)
+    with _sidecar(session):
+        assert isinstance(
+            await call_sidecar_once(_PORT, "ivy_verify", {}, 0.05), LostInFlight
+        )
+    session.send_notification.assert_not_awaited()
+
+
+@pytest.mark.parametrize("cut", ["deadline", "teardown grace"])
+async def test_a_cancel_that_lands_beside_a_cut_is_not_absorbed(cut):
+    """Both are due in one turn of the event loop, the cut first."""
+    bound = 0.1
+
+    async def hang_until_both_are_due(*_args, **_kwargs):
+        loop = asyncio.get_running_loop()
+        loop.call_later(bound + 0.05, asyncio.current_task().cancel)
+        loop.call_soon(time.sleep, bound + 0.1)
+        await asyncio.sleep(3600)
+
+    if cut == "deadline":
+        parts = _sidecar(_session(call_tool=hang_until_both_are_due))
+    else:
+        parts = _sidecar(
+            _session(reply=_reply()), transport_exit=hang_until_both_are_due
+        )
+    with _grace(bound), parts:
+        call = asyncio.ensure_future(call_sidecar_once(_PORT, "ivy_verify", {}, bound))
+        with pytest.raises(asyncio.CancelledError):
+            await call
 
 
 # ---------------------------------------------------------------------------
@@ -636,6 +765,7 @@ def test_effective_tool_timeouts_maps_every_row_and_env_budget(monkeypatch):
     expected = {tool: seconds * 2 for tool, seconds in TOOL_TIMEOUTS.items()}
     expected["ivy_verify"] = 1000.0  # an env budget is not scaled
     expected["ivy_assumptions"] = (cfg.compile_timeout + 60) * 2  # derived, scaled
+    expected["ivy_compile"] = (cfg.compile_timeout + 60) * 2  # derived, scaled
     expected["default"] = DEFAULT_TIMEOUT * 2
     expected["ivy_future_tool"] = 5000.0  # an env budget with no table row
     assert cfg.effective_tool_timeouts() == expected

@@ -1,5 +1,7 @@
 """Tests for shared ivy_check output parser and unified error extraction."""
 
+import pytest
+
 from ivy_lsp.infra.utils.ivy_output import (
     extract_error_summary,
     find_ivy_files,
@@ -223,6 +225,68 @@ def test_parse_ivy_output_staging_mixed_formats():
     assert any("quic_packet.ivy" in f for f in files)
 
 
+# --- errors printed with the line in brackets ---
+
+
+@pytest.mark.parametrize(
+    "recorded, expected",
+    [
+        (
+            "starting ivy_check...\n"
+            "dup2.ivy(4): error: redefining r (from dup2.ivy: line 3)\n"
+            "dup2.ivy(6): error: redefining q (from dup2.ivy: line 5)",
+            [
+                ("dup2.ivy", 4, "redefining r (from dup2.ivy: line 3)"),
+                ("dup2.ivy", 6, "redefining q (from dup2.ivy: line 5)"),
+            ],
+        ),
+        (
+            "starting ivy_check...\nsyntax.ivy(4): error: token '=': syntax error",
+            [("syntax.ivy", 4, "token '=': syntax error")],
+        ),
+        (
+            "starting ivy_check...\n"
+            "rel20.ivy(14): error: redefining v (from rel20.ivy: line 13)",
+            [("rel20.ivy", 14, "redefining v (from rel20.ivy: line 13)")],
+        ),
+        (
+            "starting ivy_check...\na (2).ivy(5): error: token ':=': syntax error",
+            [("a (2).ivy", 5, "token ':=': syntax error")],
+        ),
+    ],
+    ids=[
+        "two-redefinitions",
+        "syntax-error",
+        "two-digit-line",
+        "brackets-in-the-file-name",
+    ],
+)
+def test_an_error_with_its_line_in_brackets_gives_a_diagnostic(recorded, expected):
+    """Each output is what Ivy 1.7's checker printed for a model with that fault."""
+    assert parse_ivy_output(recorded) == [
+        {
+            "file": file,
+            "line": line,
+            "severity": "error",
+            "message": message,
+            "source": "ivy_check",
+        }
+        for file, line, message in expected
+    ]
+
+
+@pytest.mark.parametrize("place", [": line 5", ":5"], ids=["verbose", "standard"])
+def test_brackets_in_a_message_leave_the_errors_own_place(place):
+    """The bracketed form is read only when no other form fits the line."""
+    (found,) = parse_ivy_output(f"a.ivy{place}: error: expected b(3): error: c")
+
+    assert (found["file"], found["line"], found["message"]) == (
+        "a.ivy",
+        5,
+        "expected b(3): error: c",
+    )
+
+
 # --- extract_error_summary tests ---
 
 
@@ -354,6 +418,177 @@ def test_format_ivy_error_with_msg_attribute():
 def test_format_ivy_error_plain_string():
     """Plain strings pass through unchanged."""
     assert format_ivy_error("some error text") == "some error text"
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "ValueError",
+        "ivy.ivy_utils.IvyError",
+        "mod.make.<locals>.BadError",
+        "mod.make.<locals>.Inner.BadError",
+        "KeyboardInterrupt",
+        "subprocess.TimeoutExpired",
+        "mod.make.<locals>.Bad",
+    ],
+)
+def test_an_exceptions_line_is_read_by_the_whole_name_of_its_class(name):
+    """A class that a function defines has ``<locals>`` in its name."""
+    (found,) = parse_ivy_output(f"Traceback (most recent call last):\n{name}: boom\n")
+
+    assert found["message"] == f"{name}: boom"
+    assert (found["severity"], found["source"]) == ("error", "python_exception")
+
+
+_FRAMES = """\
+Traceback (most recent call last):
+  File "/ivy/ivy_compiler.py", line 2272, in read_module
+    header: str = f.readline()
+"""
+
+
+def test_each_exception_of_a_chain_is_read():
+    between = "\nDuring handling of the above exception, another one occurred:\n\n"
+    output = f"{_FRAMES}queue.Empty: one\n{between}{_FRAMES}queue.Full: two\n"
+
+    found = [d["message"] for d in parse_ivy_output(output)]
+
+    assert found == ["queue.Empty: one", "queue.Full: two"]
+
+
+_LAST_FRAME = """\
+  File "/ivy/ivy_utils.py", line 9, in read
+    raise queue.Empty(name)
+"""
+
+
+@pytest.mark.parametrize("printed", ["OK", "warning: odd", "error: odd", "queue.Full"])
+def test_a_line_printed_between_two_frames_does_not_end_a_traceback(printed):
+    output = f"{_FRAMES}{printed}\n{_LAST_FRAME}queue.Empty: one\nwarning: odd\n"
+
+    assert [d["message"] for d in parse_ivy_output(output)] == ["queue.Empty: one"]
+    assert extract_error_summary(output, []) == "queue.Empty: one"
+
+
+@pytest.mark.parametrize(
+    "quoted, after",
+    [
+        ('  File "child.py", line 3, in read\n    zz\n', ""),
+        ('  File "child.py", line 3\n    zz\n', ""),
+        ('  File "child.py", line 3\n    zz\n', "OK\n"),
+        ('  File "child.py", line 3\n    zz\n', "warning: odd\n"),
+    ],
+    ids=["a-frame", "a-place", "a-place-then-ok", "a-place-then-a-warning"],
+)
+def test_a_message_that_quotes_a_frame_is_still_the_end(quoted, after):
+    """A line printed between two frames before that is still no end."""
+    output = f"{_FRAMES}OK\n{_LAST_FRAME}queue.Empty: child said\n{quoted}{after}"
+
+    assert [d["message"] for d in parse_ivy_output(output)] == [
+        "queue.Empty: child said"
+    ]
+    assert extract_error_summary(output, []) == "queue.Empty: child said"
+
+
+def test_a_syntax_error_with_no_traceback_hides_no_exception_before_it():
+    place = '  File "x.py", line 3\n    zz zz\n       ^^\n'
+    output = f"{_FRAMES}queue.Empty: one\n{place}SyntaxError: invalid syntax\n"
+
+    assert [d["message"] for d in parse_ivy_output(output)] == [
+        "queue.Empty: one",
+        "SyntaxError: invalid syntax",
+    ]
+
+
+@pytest.mark.parametrize("prefix", ["    ", "[worker 1] ", "error: "])
+def test_a_traceback_behind_a_prefix_is_read_without_it(prefix):
+    """A line without the prefix is no part of it, wherever it is printed."""
+    frames = [prefix + line for line in f"{_FRAMES}{_LAST_FRAME}".splitlines()]
+    output = "\n".join([*frames, "OK", f"{prefix}queue.Empty: one", "queue.Full: two"])
+
+    assert [d["message"] for d in parse_ivy_output(output)] == ["queue.Empty: one"]
+    assert extract_error_summary(output, []) == "queue.Empty: one"
+
+
+def test_a_frame_behind_another_prefix_is_no_part_of_a_traceback():
+    one = [f"[1] {line}" for line in f"{_FRAMES}queue.Empty: one".splitlines()]
+    two = [f"[2] {line}" for line in _LAST_FRAME.splitlines()]
+    output = "\n".join([*one, *two, "[1] odd: line"])
+
+    assert [d["message"] for d in parse_ivy_output(output)] == ["queue.Empty: one"]
+
+
+@pytest.mark.parametrize(
+    "shown, end",
+    [
+        ("    if 'Traceback (most recent call last):' in said:\n", "one"),
+        ("", "'Traceback (most recent call last):'"),
+    ],
+    ids=["in-the-source", "in-the-message"],
+)
+def test_a_mention_of_a_traceback_hides_no_exception(shown, end):
+    frame = _LAST_FRAME.splitlines(keepends=True)[0]
+    output = f"{_FRAMES}{frame}{shown}queue.Empty: {end}\n"
+
+    assert [d["message"] for d in parse_ivy_output(output)] == [f"queue.Empty: {end}"]
+
+
+def test_a_prefix_on_the_first_line_alone_hides_no_exception():
+    output = f"error: {_FRAMES}queue.Empty: one\n"
+
+    assert [d["message"] for d in parse_ivy_output(output)] == ["queue.Empty: one"]
+
+
+def test_the_summary_of_an_error_with_no_file_is_its_message():
+    output = f"{_FRAMES}KeyboardInterrupt: stopped\n"
+
+    summary = extract_error_summary(output, parse_ivy_output(output))
+
+    assert summary == "KeyboardInterrupt: stopped"
+
+
+def test_the_summary_of_an_exception_with_an_empty_message_ends_with_no_space():
+    output = f"{_FRAMES}queue.Empty: \n"
+
+    assert extract_error_summary(output, parse_ivy_output(output)) == "queue.Empty:"
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        "error: undefined isolate: nosuch\n",
+        f"{_FRAMES}AssertionError\nerror: undefined isolate: nosuch\n",
+        f"{_FRAMES}ivy.ivy_utils.IvyUndefined\n",
+        f"{_FRAMES}queue.Empty: \n",
+        "ValueError: \n",
+        f"[ivy] {_FRAMES.splitlines()[0]} elided\nerror: undefined isolate: nosuch\n",
+    ],
+    ids=[
+        "no-traceback",
+        "after-a-tracebacks-end",
+        "an-exception-with-no-message",
+        "an-empty-message",
+        "an-empty-message-with-no-traceback",
+        "after-a-mention-of-a-traceback",
+    ],
+)
+def test_a_line_that_is_no_exceptions_message_gives_no_diagnostic(output):
+    assert parse_ivy_output(output) == []
+
+
+@pytest.mark.parametrize(
+    "ends, summary",
+    [
+        (["AssertionError"], "AssertionError"),
+        (["queue.Empty", "KeyboardInterrupt"], "KeyboardInterrupt"),
+        (["ValueError: bad"], "ValueError: bad"),
+    ],
+    ids=["one", "the-last-of-a-chain", "with-a-message"],
+)
+def test_a_summary_with_no_diagnostic_names_the_last_exception(ends, summary):
+    output = "\n".join(_FRAMES + end for end in ends) + "\nstarting ivy_check..."
+
+    assert extract_error_summary(output, []) == summary
 
 
 def test_format_ivy_error_exception():
@@ -990,11 +1225,15 @@ def test_parse_error_without_a_filename_sits_at_its_line():
 
 
 def test_parse_error_in_an_included_file_names_that_file():
-    """Its line belongs to the included file, not to the open document."""
+    """Its line belongs to the included file; the document shows its include's."""
     err = _IvyParseError(169, ";", "syntax error", filename="/ws/bgp/other.ivy")
-    diag = _published(err)
-    assert diag.range.start.line == 0
-    assert diag.message == "other.ivy:169: syntax error (unexpected token ';')"
+    diag = _published(err, "#lang ivy1.7\n\ninclude other\n")
+    assert diag.range.start.line == 2
+    assert diag.message == "The included file other.ivy has an error on line 169."
+    (place,) = diag.related_information
+    assert place.location.uri == "file:///ws/bgp/other.ivy"
+    assert place.location.range.start.line == 168
+    assert place.message == "syntax error (unexpected token ';')"
 
 
 def test_unexpected_end_of_input_sits_at_the_last_line():
@@ -1022,3 +1261,104 @@ def test_symbol_tuple_keeps_its_first_location_and_message():
     diag = _published(err)
     assert diag.range.start.line == 11
     assert diag.message == format_ivy_error(err)
+
+
+# --- errors with no line, and a file named twice ---
+
+
+def _errors(recorded: str) -> list[tuple[str, int, str]]:
+    """The file, line and message of each diagnostic, every one an Ivy error."""
+    found = parse_ivy_output(recorded)
+    assert {(d["severity"], d["source"]) for d in found} <= {("error", "ivy_check")}
+    return [(d["file"], d["line"], d["message"]) for d in found]
+
+
+@pytest.mark.parametrize(
+    "recorded, expected",
+    [
+        (
+            "eof.ivy: error: unexpected end of input",
+            ("eof.ivy", 0, "unexpected end of input"),
+        ),
+        ("k_macro.ivy: error: redefining z", ("k_macro.ivy", 0, "redefining z")),
+        ("k_schema.ivy: error: redefining z", ("k_schema.ivy", 0, "redefining z")),
+        (
+            "/ws/e (2).ivy: error: unexpected end of input",
+            ("/ws/e (2).ivy", 0, "unexpected end of input"),
+        ),
+    ],
+    ids=["unclosed-block", "macro", "schema", "path-with-a-space"],
+)
+def test_an_error_with_no_line_gives_a_diagnostic(recorded, expected):
+    """Each output is what Ivy 1.7's checker prints for a model with that fault."""
+    assert _errors(f"starting ivy_check...\n{recorded}") == [expected]
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "clang: error: linker command failed with exit code 1",
+        "ld: error: undefined symbol: z3::solver",
+        "ivy_check: error: unrecognized arguments",
+        "error: foo.ivy: error: not at the start",
+        "note: see eof.ivy: error: quoted in another line",
+        "eof.ivy.cpp: error: no such file",
+        "eof.ivy: warning: no line given",
+        "error: ping is not an exported action of any isolate",
+    ],
+)
+def test_a_line_that_no_model_starts_gives_no_diagnostic(line):
+    assert parse_ivy_output(line) == []
+
+
+@pytest.mark.parametrize(
+    "recorded, expected",
+    [
+        (
+            "bq.ivy: bq.ivy: line 3: error: unterminated back-quote",
+            [("bq.ivy", 3, "unterminated back-quote")],
+        ),
+        (
+            "temporal.ivy: temporal.ivy: line 4: error: non-temporal formula expected\n"
+            "temporal.ivy: temporal.ivy: line 5: error: non-temporal formula expected",
+            [
+                ("temporal.ivy", 4, "non-temporal formula expected"),
+                ("temporal.ivy", 5, "non-temporal formula expected"),
+            ],
+        ),
+        (
+            "outerbq.ivy: bq.ivy: line 3: error: unterminated back-quote",
+            [("bq.ivy", 3, "unterminated back-quote")],
+        ),
+    ],
+    ids=["one-error", "two-errors", "an-included-file"],
+)
+def test_the_file_of_an_error_is_the_last_one_named(recorded, expected):
+    """Each output is what Ivy 1.7's checker prints for a model with that fault.
+
+    Ivy puts the checked file before an error that names its own file already.
+    """
+    assert _errors(f"starting ivy_check...\n{recorded}") == expected
+
+
+@pytest.mark.parametrize(
+    "printed, line",
+    [
+        ("outer.ivy: a.ivy:5: error: m", 5),
+        ("outer.ivy: a.ivy(5): error: m", 5),
+        ("outer.ivy: a.ivy: error: m", 0),
+        ("ivy.ivy_utils.IvyError: outer.ivy: a.ivy: line 5: error: m", 5),
+    ],
+    ids=["standard", "brackets", "no-line", "traceback"],
+)
+def test_the_file_is_the_last_one_named_in_every_form(printed, line):
+    """Not recorded: the checked file's name put before each form that is read."""
+    (found,) = parse_ivy_output(printed)
+    assert (found["file"], found["line"], found["message"]) == ("a.ivy", line, "m")
+
+
+def test_the_summary_of_an_error_with_no_line_names_the_file_alone():
+    printed = "eof.ivy: error: unexpected end of input"
+    assert extract_error_summary(printed, parse_ivy_output(printed)) == (
+        "eof.ivy: unexpected end of input"
+    )

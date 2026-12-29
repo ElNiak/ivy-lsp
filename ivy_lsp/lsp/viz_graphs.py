@@ -3,31 +3,37 @@
 from __future__ import annotations
 
 import json
-import logging
 import time
 from collections import defaultdict
 from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional, Set, Tuple
 
-import ivy_lsp.lsp.visualization as visualization_module
 from ivy_lsp.core.analysis.requirement_graph import EdgeType
 from ivy_lsp.core.protocols import IvyServerProtocol
+from ivy_lsp.infra.observability import get_logger
+from ivy_lsp.infra.utils import response_cap
 from ivy_lsp.lsp.visualization import (
-    _cap_response,
     _filter_by_protocol,
     _filter_by_scope,
     _get_requirement_graph,
     _resolve_scope,
 )
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 # Without a numeric maxItems, edges and transitions are cut here to prevent an
 # O(n^2) blowup in large models, and every node is kept. Over MAX_RESPONSE_BYTES
 # the graph backstop returns a smaller ranked view instead: it can cut nodes
 # (60 Q12) and can hold more pairs than this cap (75 R3). Layers have no
 # default cap: a numeric maxItems > 0 cuts them, and over MAX_RESPONSE_BYTES
-# _cap_response cuts them and writes totalCount.
+# cap_response cuts them and writes total_layers.
 _DEFAULT_PAIR_LIST_CAP = 500
+
+# What a view with no requirement graph advises. The first call that needs the graph
+# requests its build, so no other call has to come before the repeated one.
+_NOT_READY_HINT = (
+    "The requirement graph is not ready. Repeating the same call is enough: it "
+    "shows the view once the graph is built."
+)
 
 
 # ---------------------------------------------------------------------------
@@ -241,7 +247,7 @@ def _fits_response_limit(response: dict) -> bool:
     """Return whether *response* serializes within ``MAX_RESPONSE_BYTES``.
 
     The limit is read through the module at call time (75 D5), so one constant
-    governs this backstop and ``_cap_response``.
+    governs this backstop and :func:`~ivy_lsp.infra.utils.response_cap.cap_response`.
 
     Args:
         response: A handler's response.
@@ -249,7 +255,7 @@ def _fits_response_limit(response: dict) -> bool:
     Returns:
         True when ``json.dumps(response)`` is within the limit.
     """
-    return len(json.dumps(response)) <= visualization_module.MAX_RESPONSE_BYTES
+    return len(json.dumps(response)) <= response_cap.MAX_RESPONSE_BYTES
 
 
 class _ActivePairs:
@@ -428,7 +434,7 @@ def _largest_fitting_response(
 
     # Every view from max(nodes, pairs) up is the same full view.
     start = min(start, max(len(ranked_nodes), len(ordered_pairs)))
-    limit = visualization_module.MAX_RESPONSE_BYTES
+    limit = response_cap.MAX_RESPONSE_BYTES
     payloads = [pair.payload for pair in ordered_pairs]
     for n, size in _view_sizes(ranked_nodes, payloads, pair_key, scope_info, start):
         if size > limit:
@@ -474,16 +480,51 @@ def _ranked_graph_response(
     the no-``maxItems`` path that view is exactly the ``maxItems=N`` view, so
     it can hold more pairs than the default cut.
 
+    A caller that sets ``keepWhole`` (the MCP tool, never the editor) gets
+    every node and every pair too, under ``_uncut``, when the view it returns
+    is cut and the whole fits the response limit: the MCP reply keeps them as
+    its whole result. The nodes there are copies, so a
+    caller rewriting the view's nodes in place leaves them as they are.
+
     Args:
         ranked_nodes: Every node, in ranked order.
         ordered_pairs: Every pair, in order.
         pair_key: The pair list's key, ``"edges"`` or ``"transitions"``.
-        params: The request params; ``maxItems`` is read from here.
+        params: The request params; ``maxItems`` and ``keepWhole`` are read
+            from here.
         scope_info: The resolved scope, for ``scopeInfo``.
 
     Returns:
         The response, with its counters.
     """
+    result = _ranked_view_response(
+        ranked_nodes, ordered_pairs, pair_key, params, scope_info
+    )
+    if params.get("keepWhole") and result.get("truncated"):
+        whole = _graph_response(
+            ranked_nodes,
+            ordered_pairs,
+            pair_key,
+            (ranked_nodes, ordered_pairs),
+            scope_info,
+        )
+        if _fits_response_limit(whole):
+            # The key is the MCP tools' whole_result.UNCUT_KEY.
+            result["_uncut"] = {
+                "nodes": [dict(node) for node in whole["nodes"]],
+                pair_key: whole[pair_key],
+            }
+    return result
+
+
+def _ranked_view_response(
+    ranked_nodes: List[Dict[str, Any]],
+    ordered_pairs: List[_Pair],
+    pair_key: str,
+    params: dict,
+    scope_info: dict,
+) -> Dict[str, Any]:
+    """:func:`_ranked_graph_response`'s view, without the uncut lists."""
     max_items = _parse_max_items(params)
     if max_items is None:
         view = (ranked_nodes, ordered_pairs[:_DEFAULT_PAIR_LIST_CAP])
@@ -513,16 +554,17 @@ def _source_position(req: Any) -> Tuple[str, int, int, str]:
         req: A ``RequirementNode``.
 
     Returns:
-        ``(file, line, col, formula_text)``.
+        ``(file, line, start_col, formula_text)``.
     """
-    return (req.file, req.line, req.col, req.formula_text)
+    return (req.file, req.line, req.start_col, req.formula_text)
 
 
 def handle_action_dependency_graph(server: IvyServerProtocol, params: dict) -> dict:
     """Handle ivy/actionDependencyGraph request.
 
     Builds a graph where actions are nodes and edges represent shared
-    state variables (action A writes a var that action B reads).
+    state variables (action A's bodies write a var that a requirement on
+    action B reads).
     """
     graph = _get_requirement_graph(server)
     if graph is None:
@@ -531,7 +573,7 @@ def handle_action_dependency_graph(server: IvyServerProtocol, params: dict) -> d
             "edges": [],
             "scopeInfo": {"testFile": None, "scoped": False},
             "reason": "requirement_graph_not_available",
-            "hint": "The requirement graph is built lazily. Try calling ivy_coverage(mode='stats') or ivy_verify first, then retry.",
+            "hint": _NOT_READY_HINT,
         }
 
     try:
@@ -569,12 +611,12 @@ def handle_action_dependency_graph(server: IvyServerProtocol, params: dict) -> d
         readers: Dict[str, Set[str]] = defaultdict(set)
 
         for action_id in actions_filtered:
+            for var_node in snap.get_state_vars_written_by_action(action_id):
+                writers[var_node.id].add(action_id)
             reqs = snap.get_requirements_for_action(action_id)
             for req in reqs:
                 for etype, target_id in snap.outgoing.get(req.id, []):
-                    if etype == EdgeType.WRITES:
-                        writers[target_id].add(action_id)
-                    elif etype == EdgeType.READS:
+                    if etype == EdgeType.READS:
                         readers[target_id].add(action_id)
 
         # 75 D1: collect every variable a (writer, reader) pair shares; the
@@ -660,7 +702,8 @@ def handle_state_machine_view(server: IvyServerProtocol, params: dict) -> dict:
 
     Models the Ivy specification as a state machine where:
     - State variables are state nodes
-    - Actions are transitions between state nodes (via READS/WRITES edges)
+    - Actions are transitions between state nodes, from what their requirements
+      read to what their bodies write
     - Guards are require/assume clauses on the action's monitors
     - Invariants are properties that constrain active state variables
     """
@@ -671,7 +714,7 @@ def handle_state_machine_view(server: IvyServerProtocol, params: dict) -> dict:
             "transitions": [],
             "scopeInfo": {"testFile": None, "scoped": False},
             "reason": "requirement_graph_not_available",
-            "hint": "The requirement graph is built lazily. Try calling ivy_coverage(mode='stats') or ivy_verify first, then retry.",
+            "hint": _NOT_READY_HINT,
         }
 
     try:
@@ -693,10 +736,14 @@ def handle_state_machine_view(server: IvyServerProtocol, params: dict) -> dict:
 
         active_vars: Set[str] = set()
         for action_id in actions_filtered:
+            active_vars.update(
+                var_node.id
+                for var_node in snap.get_state_vars_written_by_action(action_id)
+            )
             reqs = snap.get_requirements_for_action(action_id)
             for req in reqs:
                 for etype, target_id in snap.outgoing.get(req.id, []):
-                    if etype in (EdgeType.READS, EdgeType.WRITES):
+                    if etype == EdgeType.READS:
                         active_vars.add(target_id)
 
         for var_id, var_node in snap.state_vars.items():
@@ -738,15 +785,17 @@ def handle_state_machine_view(server: IvyServerProtocol, params: dict) -> dict:
             reqs = snap.get_requirements_for_action(action_id)
 
             read_vars: Set[str] = set()
-            write_vars: Set[str] = set()
+            write_vars = {
+                var_node.id
+                for var_node in snap.get_state_vars_written_by_action(action_id)
+                if var_node.id in active_var_ids
+            }
             guard_reqs: List[Any] = []
 
             for req in reqs:
                 for etype, target_id in snap.outgoing.get(req.id, []):
                     if etype == EdgeType.READS and target_id in active_var_ids:
                         read_vars.add(target_id)
-                    elif etype == EdgeType.WRITES and target_id in active_var_ids:
-                        write_vars.add(target_id)
                 if req.kind in ("require", "assume"):
                     guard_reqs.append(req)
 
@@ -816,7 +865,9 @@ def _extract_module(qualified_name: str) -> str:
 def handle_layered_overview(server: IvyServerProtocol, params: dict) -> dict:
     """Handle ivy/layeredOverview request.
 
-    Groups symbols, actions, state vars, and requirements by file or module.
+    Groups symbols, actions, state vars, and requirements by file or module. A
+    test's scope and a protocol keep the actions and the state variables declared in
+    their files.
     """
     graph = _get_requirement_graph(server)
     if graph is None:
@@ -824,7 +875,7 @@ def handle_layered_overview(server: IvyServerProtocol, params: dict) -> dict:
             "layers": [],
             "scopeInfo": {"testFile": None, "scoped": False},
             "reason": "requirement_graph_not_available",
-            "hint": "The requirement graph is built lazily. Try calling ivy_coverage(mode='stats') or ivy_verify first, then retry.",
+            "hint": _NOT_READY_HINT,
         }
 
     try:
@@ -837,6 +888,10 @@ def handle_layered_overview(server: IvyServerProtocol, params: dict) -> dict:
         actions_filtered = _filter_by_scope(actions_filtered, scope_info)
         actions_filtered = _filter_by_protocol(
             actions_filtered, params.get("protocolFilter")
+        )
+        state_vars_filtered = _filter_by_protocol(
+            _filter_by_scope(dict(snap.state_vars), scope_info),
+            params.get("protocolFilter"),
         )
 
         by_group: Dict[str, Dict[str, Any]] = {}
@@ -859,7 +914,7 @@ def handle_layered_overview(server: IvyServerProtocol, params: dict) -> dict:
             by_group[key]["actions"].append(action_node.name)
             by_group[key]["requirements"] += len(reqs)
 
-        for _, var_node in snap.state_vars.items():
+        for var_node in state_vars_filtered.values():
             key = (
                 var_node.file
                 if group_by == "file"
@@ -893,7 +948,7 @@ def handle_layered_overview(server: IvyServerProtocol, params: dict) -> dict:
             result["total_layers"] = len(layers)
             result["layers"] = layers[:max_items]
             result["truncated"] = True
-        return _cap_response(result, "layers")
+        return response_cap.cap_response(result, "layers", total_key="total_layers")
     except Exception as exc:
         logger.exception("handle_layered_overview failed")
         return {

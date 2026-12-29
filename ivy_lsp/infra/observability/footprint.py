@@ -8,12 +8,22 @@ memory and count of the process's living descendants (its pool workers, its
 compile worker, and Ivy's subprocesses). Current memory and the descendants
 come from psutil; without it the row says so, and the server runs on
 (ivy-lsp-performance 14, plan-time ruling P3).
+
+On macOS a row also carries the physical footprint that libproc reports:
+resident memory plus the pages the memory compressor holds, which a resident
+size leaves out. It records the process's own footprint, the kernel's
+lifetime peak of it, and the summed footprint of the living descendants.
+Where libproc cannot be loaded or cannot read the process (on Linux, for
+one), those three fields are None and ``phys_footprint_unavailable`` says
+why.
 """
 
 from __future__ import annotations
 
 import atexit
+import ctypes
 import logging
+import os
 import resource
 import sys
 import threading
@@ -25,6 +35,83 @@ logger = logging.getLogger(__name__)
 SAMPLE_INTERVAL_S = 60.0
 
 _UNAVAILABLE = "psutil is not installed in the engine's environment"
+
+#: macOS's libproc, whose ``proc_pid_rusage`` reads a process's physical
+#: footprint: its resident pages plus the pages the memory compressor holds,
+#: which a resident size leaves out.
+_LIBPROC_PATH = "/usr/lib/libproc.dylib"
+_RUSAGE_INFO_V4 = 4
+_UNREADABLE = "libproc's proc_pid_rusage could not read this process"
+
+
+class _RusageInfoV4(ctypes.Structure):
+    """``struct rusage_info_v4`` as macOS's ``sys/resource.h`` declares it.
+
+    The kernel writes the whole structure, so every field is declared.
+    """
+
+    _fields_ = [("ri_uuid", ctypes.c_uint8 * 16)] + [
+        (name, ctypes.c_uint64)
+        for name in (
+            "ri_user_time",
+            "ri_system_time",
+            "ri_pkg_idle_wkups",
+            "ri_interrupt_wkups",
+            "ri_pageins",
+            "ri_wired_size",
+            "ri_resident_size",
+            "ri_phys_footprint",
+            "ri_proc_start_abstime",
+            "ri_proc_exit_abstime",
+            "ri_child_user_time",
+            "ri_child_system_time",
+            "ri_child_pkg_idle_wkups",
+            "ri_child_interrupt_wkups",
+            "ri_child_pageins",
+            "ri_child_elapsed_abstime",
+            "ri_diskio_bytesread",
+            "ri_diskio_byteswritten",
+            "ri_cpu_time_qos_default",
+            "ri_cpu_time_qos_maintenance",
+            "ri_cpu_time_qos_background",
+            "ri_cpu_time_qos_utility",
+            "ri_cpu_time_qos_legacy",
+            "ri_cpu_time_qos_user_initiated",
+            "ri_cpu_time_qos_user_interactive",
+            "ri_billed_system_time",
+            "ri_serviced_system_time",
+            "ri_logical_writes",
+            "ri_lifetime_max_phys_footprint",
+            "ri_instructions",
+            "ri_cycles",
+            "ri_billed_energy",
+            "ri_serviced_energy",
+            "ri_interval_max_phys_footprint",
+            "ri_runnable_time",
+        )
+    ]
+
+
+def _open_proc_pid_rusage() -> tuple[Any, str | None]:
+    """Return libproc's ``proc_pid_rusage``, or None and why it is unavailable."""
+    if sys.platform != "darwin":
+        return None, f"libproc's proc_pid_rusage does not exist on {sys.platform}"
+    try:
+        return ctypes.CDLL(_LIBPROC_PATH).proc_pid_rusage, None
+    except (OSError, AttributeError) as exc:
+        return None, f"libproc's proc_pid_rusage could not be loaded: {exc}"
+
+
+def _read_physical_footprint(proc_pid_rusage: Any, pid: int) -> tuple[int, int] | None:
+    """Return *pid*'s physical footprint and its lifetime peak in bytes, or None.
+
+    Each read fills its own structure: the interval thread and the exit path
+    can read at the same moment.
+    """
+    info = _RusageInfoV4()
+    if proc_pid_rusage(pid, _RUSAGE_INFO_V4, ctypes.byref(info)) != 0:
+        return None
+    return int(info.ri_phys_footprint), int(info.ri_lifetime_max_phys_footprint)
 
 
 def peak_rss_bytes() -> int:
@@ -57,6 +144,7 @@ class FootprintSampler:
         self._interval_s = interval_s
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._proc_pid_rusage, self._footprint_unavailable = _open_proc_pid_rusage()
         try:
             import psutil
         except ImportError:
@@ -109,16 +197,27 @@ class FootprintSampler:
             "cpu_user_s": round(usage.ru_utime, 3),
             "cpu_system_s": round(usage.ru_stime, 3),
         }
+        reader = self._proc_pid_rusage
+        unavailable = self._footprint_unavailable
+        own = None if reader is None else _read_physical_footprint(reader, os.getpid())
+        if reader is not None and own is None:
+            reader, unavailable = None, _UNREADABLE
+        sample["phys_footprint_bytes"] = None if own is None else own[0]
+        sample["peak_phys_footprint_bytes"] = None if own is None else own[1]
+        if unavailable is not None:
+            sample["phys_footprint_unavailable"] = unavailable
         if self._process is None:
             sample.update(
                 rss_bytes=None,
                 children_rss_bytes=None,
+                children_phys_footprint_bytes=None,
                 children=None,
                 unavailable=_UNAVAILABLE,
             )
             return sample
         sample["rss_bytes"] = self._process.memory_info().rss
         children_rss = 0
+        children_footprint = None if reader is None else 0
         children = 0
         for child in self._process.children(recursive=True):
             try:
@@ -126,7 +225,12 @@ class FootprintSampler:
             except self._psutil.Error:
                 continue  # it ended, or is not ours to read
             children += 1
+            if children_footprint is not None:
+                reading = _read_physical_footprint(reader, child.pid)
+                if reading is not None:  # None: it ended since
+                    children_footprint += reading[0]
         sample["children_rss_bytes"] = children_rss
+        sample["children_phys_footprint_bytes"] = children_footprint
         sample["children"] = children
         return sample
 

@@ -3,23 +3,29 @@
 Provides ``prepareCallHierarchy``, ``incomingCalls``, and ``outgoingCalls``
 handlers.
 
-In Ivy:
+When a :class:`~ivy_lsp.core.semantic.model.SemanticModel` is available the
+handlers first query its ``CALLS`` edges:
+
+* **Incoming calls** to action ``foo`` are the actions with a ``CALLS`` edge
+  into ``foo``.
+* **Outgoing calls** from action ``foo`` are the actions ``foo`` has a
+  ``CALLS`` edge to. A ``call`` in a ``before foo`` / ``after foo`` monitor or
+  an ``implement foo`` is ``foo``'s own, so it is among ``foo``'s outgoing
+  calls; no monitor is ever an incoming caller.
+
+Only when the model path yields no results do the handlers fall back to the
+brute-force regex scanning of the source text:
 
 * **Incoming calls** to action ``foo`` are: other actions whose bodies
   reference ``foo``, plus ``before foo`` / ``after foo`` monitor blocks.
 * **Outgoing calls** from action ``foo`` are: action names referenced in
   ``foo``'s body and in its associated ``before``/``after`` blocks.
-
-When a :class:`~ivy_lsp.core.semantic.model.SemanticModel` is available the
-handlers first query ``CALLS`` / ``MONITORS`` edges and only fall back to
-the brute-force regex scanning when the model path yields no results.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
-import logging
 import re
 from collections import defaultdict
 from pathlib import Path
@@ -29,16 +35,18 @@ from lsprotocol import types as lsp
 
 from ivy_lsp.core.parsing.symbols import is_monitor_symbol
 from ivy_lsp.core.semantic.node_filters import nodes_of_type
+from ivy_lsp.infra.observability import get_logger
 from ivy_lsp.infra.utils import uri_to_path
 from ivy_lsp.infra.utils.name_utils import get_last_component
 from ivy_lsp.infra.utils.position_utils import make_range, word_at_position
 from ivy_lsp.infra.utils.scope_ranking import FileScope, rank_label_rows
 from ivy_lsp.infra.utils.symbol_resolver import lookup_in_file_scope
+from ivy_lsp.lsp.client_address import at_client_addresses
 
 if TYPE_CHECKING:
     from ivy_lsp.core.semantic.model import SemanticModel
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -93,13 +101,26 @@ def _get_action_symbols(indexer) -> Dict[str, List]:
 
 
 def _find_symbol_node_id(
-    model: SemanticModel, name: str, filepath: str
+    model: SemanticModel, name: str, filepath: str, start_line: Optional[int] = None
 ) -> Optional[str]:
-    """Find a :class:`SymbolNode` ID in *model* matching *name* and *file*."""
+    """Find a :class:`SymbolNode` ID in *model* matching *name* and *file*.
+
+    The node of the name in the file on the item's 0-based *start_line* comes
+    first, so of two same-named actions in one file the item's own is found;
+    with none there, or no line, the first of the name in the file, then the
+    first of the name anywhere.
+    """
     from ivy_lsp.core.semantic.nodes import SymbolNode
 
     last = get_last_component(name)
     candidates = nodes_of_type(model.get_nodes_by_name(last), SymbolNode)
+    if start_line is not None:
+        # A node's line is 1-based; an item's is 0-based.
+        for sn in candidates:
+            if (sn.name == last or sn.qualified_name == name) and (
+                sn.file == filepath and sn.line == start_line + 1
+            ):
+                return sn.id
     # Prefer match scoped to the file.
     for sn in candidates:
         if (sn.name == last or sn.qualified_name == name) and (
@@ -135,7 +156,8 @@ def _node_to_call_hierarchy_item(
         uri = p.as_uri() if p.is_absolute() else ""
     else:
         uri = ""
-    line = getattr(node, "line", 0)
+    # A node's line is 1-based; an LSP range's is 0-based.
+    line = max(getattr(node, "line", 0) - 1, 0)
 
     r = make_range(line, 0, line, len(name))
     return lsp.CallHierarchyItem(
@@ -215,13 +237,14 @@ def _query_model_edges(
     direction: str,
     edge_types: frozenset,
     make_result,
+    start_line: Optional[int] = None,
 ) -> Optional[list]:
     """Query the semantic model for call hierarchy edges.
 
     Returns a list of results when edges are found, or ``None`` to signal
     that the caller should fall back to regex scanning.
     """
-    node_id = _find_symbol_node_id(model, item_name, item_filepath)
+    node_id = _find_symbol_node_id(model, item_name, item_filepath, start_line)
     if node_id is None:
         return None
     get_edges = model.get_incoming if direction == "incoming" else model.get_outgoing
@@ -244,11 +267,15 @@ def get_incoming_calls(
     item_name: str,
     item_filepath: str,
     model: Optional[SemanticModel] = None,
+    start_line: Optional[int] = None,
 ) -> List[lsp.CallHierarchyIncomingCall]:
     """Find all actions/monitors that reference *item_name*.
 
-    When *model* is provided the semantic graph is queried first; the
-    regex-based scanner is used as a fallback.
+    When *model* is provided its ``CALLS`` edges are queried first, where a
+    call in a monitor or an ``implement`` of X is X's; the regex-based
+    scanner, which also names monitor blocks, is used as a fallback. The
+    item's 0-based *start_line* picks its node among same-named ones in its
+    file.
     """
     if model is not None:
         from ivy_lsp.core.semantic.edges import SemanticEdgeType
@@ -258,11 +285,12 @@ def get_incoming_calls(
             item_name,
             item_filepath,
             direction="incoming",
-            edge_types=frozenset({SemanticEdgeType.CALLS, SemanticEdgeType.MONITORS}),
+            edge_types=frozenset({SemanticEdgeType.CALLS}),
             make_result=lambda item: lsp.CallHierarchyIncomingCall(
                 from_=item,
                 from_ranges=[item.range],
             ),
+            start_line=start_line,
         )
         if results is not None:
             return results
@@ -362,11 +390,13 @@ def get_outgoing_calls(
     item_name: str,
     item_filepath: str,
     model: Optional[SemanticModel] = None,
+    start_line: Optional[int] = None,
 ) -> List[lsp.CallHierarchyOutgoingCall]:
     """Find all actions referenced in the body of *item_name*.
 
     When *model* is provided the semantic graph is queried first; the
-    regex-based scanner is used as a fallback.
+    regex-based scanner is used as a fallback. The item's 0-based
+    *start_line* picks its node among same-named ones in its file.
     """
     if model is not None:
         from ivy_lsp.core.semantic.edges import SemanticEdgeType
@@ -381,6 +411,7 @@ def get_outgoing_calls(
                 to=item,
                 from_ranges=[item.range],
             ),
+            start_line=start_line,
         )
         if results is not None:
             return results
@@ -516,13 +547,14 @@ def register(server) -> None:
             filepath = data.get("filepath", uri_to_path(item.uri))
             sem_model = getattr(server, "semantic_model", None)
             loop = asyncio.get_running_loop()
+            line = item.range.start.line
             return await loop.run_in_executor(
                 None,
-                get_incoming_calls,
-                server.indexer,
-                name,
-                filepath,
-                sem_model,
+                lambda: at_client_addresses(
+                    server,
+                    get_incoming_calls(server.indexer, name, filepath, sem_model, line),
+                    item.uri,
+                ),
             )
         except Exception:
             logger.warning("incomingCalls handler failed", exc_info=True)
@@ -546,13 +578,14 @@ def register(server) -> None:
             filepath = data.get("filepath", uri_to_path(item.uri))
             sem_model = getattr(server, "semantic_model", None)
             loop = asyncio.get_running_loop()
+            line = item.range.start.line
             return await loop.run_in_executor(
                 None,
-                get_outgoing_calls,
-                server.indexer,
-                name,
-                filepath,
-                sem_model,
+                lambda: at_client_addresses(
+                    server,
+                    get_outgoing_calls(server.indexer, name, filepath, sem_model, line),
+                    item.uri,
+                ),
             )
         except Exception:
             logger.warning("outgoingCalls handler failed", exc_info=True)

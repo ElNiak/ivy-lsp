@@ -1,10 +1,10 @@
 """A Language Server request is recorded from its dispatch to its answer.
 
-ivy-lsp-performance 14 (its ticket 04's R1, R6, R7 and R13, and the plan-time ruling P1):
-every request writes a ``request_start`` row at dispatch and a ``request_end`` row when its
-response is sent, whatever kind of handler answers it, with the status the answer carries
-and the waits its work met; a notification names its document; a push delivered to the
-client writes a ``publish`` row timed from the document's latest open, change or save.
+Every request writes a ``request_start`` row at dispatch and a ``request_end`` row
+when its response is sent, whatever kind of handler answers it, with the status the
+answer carries and the waits its work met; a notification names its document; a push
+delivered to the client writes a ``publish`` row timed from the document's latest open,
+change or save.
 """
 
 from __future__ import annotations
@@ -129,7 +129,7 @@ async def test_a_request_writes_a_start_row_at_dispatch_and_an_end_row_at_its_an
     assert end["duration_ms"] >= 150
 
 
-async def test_a_threaded_request_runs_under_its_call_id_and_its_end_row_carries_its_lock_wait(
+async def test_a_threaded_request_runs_under_its_call_id_and_ends_with_its_lock_wait(
     monkeypatch, tmp_path
 ):
     events = enable_session_rows(monkeypatch, tmp_path)
@@ -220,7 +220,7 @@ async def test_a_cancelled_request_ends_with_status_cancelled(monkeypatch, tmp_p
     assert end["status"] == "cancelled"
 
 
-async def test_a_request_for_a_method_no_handler_serves_names_its_document_and_ends_in_error(
+async def test_a_request_no_handler_serves_names_its_document_and_ends_in_error(
     monkeypatch, tmp_path
 ):
     events = enable_session_rows(monkeypatch, tmp_path)
@@ -302,6 +302,20 @@ def test_a_delivered_push_writes_a_publish_row_timed_from_the_documents_latest_s
     (row,) = rows_of(read_rows(events), "publish")
     assert row["payload"] == {"uri": _URI, "diagnostics": 2, "errors": 1}
     assert row["duration_ms"] >= 80
+
+
+def test_a_publish_row_counts_the_diagnostics_the_mode_sent(monkeypatch, tmp_path):
+    monkeypatch.setenv("IVY_LSP_DIAGNOSTIC_MODE", "basic")
+    events = enable_session_rows(monkeypatch, tmp_path)
+    wire = _Wire()
+    server = _server(wire)
+
+    server.text_document_publish_diagnostics(_params())
+
+    (row,) = rows_of(read_rows(events), "publish")
+    assert row["payload"] == {"uri": _URI, "diagnostics": 1, "errors": 1}
+    (push,) = (m for m in wire.sent if m["method"].endswith("publishDiagnostics"))
+    assert [d["message"] for d in push["params"]["diagnostics"]] == ["an error"]
 
 
 def test_a_push_withheld_from_a_client_that_pulls_writes_no_publish_row(

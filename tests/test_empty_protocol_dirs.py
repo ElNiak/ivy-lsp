@@ -299,7 +299,7 @@ async def test_ivy_index_status_all_reports_them_empty(tree):
     ctx = ToolContext(root=str(tree), staging_dir=None)
     app = create_mcp_app(ctx)
 
-    result = await app.call_tool("ivy_index", {"status": True, "protocol": "all"})
+    result = await app.call_tool("ivy_index", {"action": "status", "protocol": "all"})
 
     reports = {
         r["protocol"]: r["status"]
@@ -353,7 +353,6 @@ class TestWritersSkipSourceLessDirectories:
         model_builder.build_mcp_model(
             workspace_context=None,
             root=str(root),
-            include_paths=[],
             exclude_dirs=frozenset(),
             resolver=None,
             find_ivy_files_fn=_find,

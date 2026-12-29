@@ -4,7 +4,7 @@ Map #9 ticket 05, rulings 3 and 4. The MCP SDK logs every session
 whose stream the client closed as ``Session <id> crashed: <group>`` at ERROR
 (``mcp/server/streamable_http_manager.py:254-258``). The filter on that logger
 reclassifies the record by every leaf of the exception group and by the
-in-flight registry the tool runner keeps:
+calls in the progress registry (``ivy_lsp.infra.progress``):
 
 - every leaf ``ClosedResourceError``/``BrokenResourceError``, no call running
   and none in the completed tail -> DEBUG;
@@ -29,15 +29,13 @@ import re
 import socket
 import subprocess
 import sys
-import time
 from types import SimpleNamespace
 
 import anyio
 import pytest
-from _silent_handlers import find_silent_broad_handlers
 
+import ivy_lsp.infra.progress as progress_mod
 import ivy_lsp.mcp.sidecar as sidecar_mod
-import ivy_lsp.mcp.tools as tools_mod
 from ivy_lsp.mcp import client as sidecar_client
 from ivy_lsp.mcp.tools import safe_tool
 from tests.helpers.reply import reply_header
@@ -67,24 +65,25 @@ class _Capture(logging.Handler):
 
 
 @pytest.fixture
-def clean_manager_logger(monkeypatch):
+def clean_manager_logger():
     """Restore the SDK manager logger and empty the registry after the test.
 
-    Also forces local execution (no sidecar port) and a fresh concurrency
-    semaphore, so a ``safe_tool`` call runs its body in this test's loop.
+    Also forces local execution (no sidecar port), so a ``safe_tool`` call runs
+    its body in this test's loop.
     """
-    registry = tools_mod.in_flight
+    registry = progress_mod.progress
     target = logging.getLogger(_MANAGER)
     saved_level, saved_propagate = target.level, target.propagate
     saved_filters, saved_handlers = list(target.filters), list(target.handlers)
-    monkeypatch.setattr(sidecar_client, "_sidecar_route", None)
-    monkeypatch.setattr(tools_mod, "_tool_semaphore", None)
+    saved_route = sidecar_client.get_sidecar_route()
+    sidecar_client.set_sidecar_route(None)
     registry.clear()
     try:
         target.setLevel(logging.DEBUG)
         target.propagate = False
         yield target
     finally:
+        sidecar_client.set_sidecar_route(saved_route)
         for flt in list(target.filters):
             if flt not in saved_filters:
                 target.removeFilter(flt)
@@ -213,7 +212,7 @@ async def test_a_crash_right_after_a_reply_may_have_lost_it(manager, monkeypatch
         record.message,
     ), record.message
 
-    monkeypatch.setattr(tools_mod, "_COMPLETED_TAIL_S", 0.01)
+    monkeypatch.setattr(progress_mod, "_COMPLETED_TAIL_S", 0.01)
     await asyncio.sleep(0.05)
     _log_crash(_closed_group())
 
@@ -261,7 +260,7 @@ async def test_both_lists_when_one_call_runs_and_another_just_returned(manager):
 def test_a_group_with_any_other_leaf_is_untouched(manager, call_running):
     """A real crash stays the ERROR the SDK wrote, byte for byte."""
     if call_running:
-        tools_mod.in_flight.enter("ivy_verify-1-1", "ivy_verify", time.monotonic())
+        progress_mod.progress.begin("ivy_verify-1-1", "call", "ivy_verify")
     group = BaseExceptionGroup(
         "unhandled errors in a TaskGroup",
         [anyio.ClosedResourceError(), ValueError("a real crash")],
@@ -309,7 +308,7 @@ async def test_the_registry_brackets_the_real_wrapper(manager, monkeypatch, endi
 
     task = asyncio.create_task(ivy_workspace())
     await asyncio.wait_for(entered.wait(), timeout=5)
-    during_running, during_tail = tools_mod.in_flight.snapshot()
+    during_running, during_tail = progress_mod.progress.snapshot()
 
     if ending == "cancelled":
         task.cancel()
@@ -321,7 +320,7 @@ async def test_the_registry_brackets_the_real_wrapper(manager, monkeypatch, endi
     else:
         release.set()
         result = await task
-    after_running, after_tail = tools_mod.in_flight.snapshot()
+    after_running, after_tail = progress_mod.progress.snapshot()
 
     call_id = rf"ivy_workspace-\d+-{id(task)}"
     [(tool, elapsed, running_id)] = during_running
@@ -351,7 +350,7 @@ def test_the_filter_installs_once(manager):
     sidecar_mod._install_closed_stream_filter()
     sidecar_mod._install_closed_stream_filter()
     target = logging.getLogger(_MANAGER)
-    tools_mod.in_flight.enter("ivy_verify-1-1", "ivy_verify", time.monotonic())
+    progress_mod.progress.begin("ivy_verify-1-1", "call", "ivy_verify")
 
     _log_crash(_closed_group())
 
@@ -399,20 +398,6 @@ async def test_the_sidecar_installs_the_filter_before_uvicorn_starts(
             )
 
     assert installed_at_config == [True]
-
-
-# --- ticket 16 ruling 1 -------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    "relpath",
-    [("mcp", "tools", "__init__.py"), ("mcp", "sidecar.py")],
-    ids=["tools/__init__.py", "sidecar.py"],
-)
-def test_file_has_no_silent_broad_handlers(relpath):
-    """Ticket 16 ruling 1: no silent broad ``except`` in a file 14 touches."""
-    path = os.path.join(os.path.dirname(__file__), "..", "ivy_lsp", *relpath)
-    assert find_silent_broad_handlers(path) == []
 
 
 # --- the module stays importable without the [mcp] extra ----------------------

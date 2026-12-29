@@ -7,14 +7,18 @@ Generates Hint-severity diagnostics for missing coverage:
 
 from __future__ import annotations
 
-import logging
-from typing import Any, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, List, Optional, Tuple
 
 from lsprotocol import types as lsp
 
+from ivy_lsp.core.analysis.orphan_basis import ORPHANED_HOOK_MESSAGE
 from ivy_lsp.core.diagnostics.rich_diagnostic import IvyDiagnostic
+from ivy_lsp.infra.observability import get_logger
 
-logger = logging.getLogger(__name__)
+if TYPE_CHECKING:
+    from ivy_lsp.core.analysis.orphan_basis import OrphanBasis
+
+logger = get_logger(__name__)
 
 
 def _node_span(
@@ -23,18 +27,13 @@ def _node_span(
 ) -> Tuple[int, Optional[int], Optional[int]]:
     """Compute (character, end_line, end_character) for a graph node.
 
-    Reads ``start_col`` (or ``col`` for RequirementNode) and ``end_col``
-    from the node. Returns ``(0, None, None)`` when no column info is
-    available, letting the diagnostic fall through to
-    ``_DEFAULT_END_COLUMN`` at ``to_lsp()`` conversion. The ``name``
-    fallback spans the named token when only ``start_col`` is populated.
+    Reads ``start_col`` and ``end_col`` from the node. Returns
+    ``(0, None, None)`` when no column info is available, letting the
+    diagnostic fall through to ``_DEFAULT_END_COLUMN`` at ``to_lsp()``
+    conversion. The ``name`` fallback spans the named token when only
+    ``start_col`` is populated.
     """
-    # TODO: rename RequirementNode.col -> start_col so this duck-type
-    # branch can collapse; rename touches 37+ call sites across the
-    # codebase and is a separate refactor.
-    start = getattr(node, "start_col", None)
-    if start is None:
-        start = getattr(node, "col", 0)
+    start = node.start_col
     end = getattr(node, "end_col", 0)
     if end > start:
         return start, node.line, end
@@ -46,19 +45,29 @@ def _node_span(
 def compute_coverage_hints(
     graph: Any,
     filepath: str,
+    *,
+    basis: Optional["OrphanBasis"] = None,
 ) -> List[IvyDiagnostic]:
     """Compute coverage hint diagnostics for a file.
 
     A compile-found action is not the file's own: it is listed in the graph
-    but never put on a line, so no hint names it. A ``noMonitor`` hint carries
-    the action's qualified name as ``data["action"]``, which its quick fix
-    inserts, and its ``suggested_fix`` names the action the same way.
+    but never put on a line, so no hint names it. Nor does one name an
+    instance expansion, an action or a state variable: a module's requirement
+    is the module's own, on the module's names, so the graph cannot say that
+    nothing constrains or guards what an ``instance`` copies. A ``noMonitor``
+    hint carries the action's qualified name as ``data["action"]``, which its
+    quick fix inserts, and its ``suggested_fix`` names the action the same way.
 
     Args:
         graph: A RequirementGraph instance (or ``None``). The hints read one
             copy of it (``snapshot()``), so every table and edge they use comes
             from one moment.
         filepath: Absolute path of the file to produce hints for.
+        basis: What a monitor's target is judged against
+            (:mod:`ivy_lsp.core.analysis.orphan_basis`). An
+            ``ivy.monitor.orphanedHook`` hint names a target no action
+            declaration in the workspace names; without a basis, or one that
+            judges nothing, no such hint is given.
 
     Returns:
         List of IvyDiagnostic instances with registry-validated codes.
@@ -77,6 +86,9 @@ def compute_coverage_hints(
     # -----------------------------------------------------------------
     for action_id, action_node in snap.actions.items():
         if action_node.file != filepath or action_id in compile_found:
+            continue
+        # The module's own action carries the hint, once for all its expansions.
+        if action_node.expansion:
             continue
         reqs = snap.get_requirements_for_action(action_id)
         if not reqs:
@@ -119,6 +131,9 @@ def compute_coverage_hints(
             if etype == EdgeType.READS:
                 guarded_vars.add(target_id)
 
+    # The module may guard an instance expansion's state: count it as guarded.
+    guarded_vars.update(vid for vid, var in snap.state_vars.items() if var.expansion)
+
     # Collect vars that are WRITES-targets (from any source).
     written_vars: set[str] = set()
     for _, etype, target_id in snap.edges:
@@ -135,51 +150,28 @@ def compute_coverage_hints(
         (
             a
             for aid, a in snap.actions.items()
-            if a.file == filepath and aid not in compile_found
+            if a.file == filepath and aid not in compile_found and not a.expansion
         ),
         key=lambda a: a.line,
     )
 
-    file_writes: list[tuple[int, str]] = []
-    prefix_match = filepath + ":"
-    for src, etype, dst in snap.edges:
-        if etype != EdgeType.WRITES or not src.startswith(prefix_match):
-            continue
-        marker = ":write:"
-        marker_idx = src.find(marker)
-        if marker_idx < 0:
-            continue
-        prefix = src[:marker_idx]
-        last_colon = prefix.rfind(":")
-        if last_colon <= 0:
-            continue
-        try:
-            write_line = int(prefix[last_colon + 1 :])
-        except ValueError:
-            continue
-        file_writes.append((write_line, dst))
-    file_writes.sort(key=lambda w: w[0])
+    # Each action's assignments that stand in this file, in its body or in a monitor of
+    # it: their lines and the state variables.
+    writes_here: dict[str, list[tuple[int, str]]] = {}
+    for (writer, var_id), sites in snap.write_sites.items():
+        for site_file, write_line in sites:
+            if site_file == filepath:
+                writes_here.setdefault(writer, []).append((write_line, var_id))
 
     vars_covered_by_action_emit: set[str] = set()
 
     if file_actions:
 
-        for i, action_node in enumerate(file_actions):
-            range_start = action_node.line
-            range_end = (
-                file_actions[i + 1].line if i + 1 < len(file_actions) else float("inf")
+        for action_node in file_actions:
+            written_here = sorted(writes_here.get(action_node.id, ()))
+            unguarded_vars = list(
+                dict.fromkeys(v for _line, v in written_here if v not in guarded_vars)
             )
-
-            seen: set[str] = set()
-            unguarded_vars: list[str] = []
-            for write_line, var_id in file_writes:
-                if write_line < range_start:
-                    continue
-                if write_line >= range_end:
-                    break
-                if var_id not in guarded_vars and var_id not in seen:
-                    seen.add(var_id)
-                    unguarded_vars.append(var_id)
 
             if unguarded_vars:
                 var_names = [
@@ -212,9 +204,9 @@ def compute_coverage_hints(
                     )
 
     # -----------------------------------------------------------------
-    # 2b. State vars written outside any in-file action's range — covered
+    # 2b. State vars that no action of this file writes here: covered
     # by neither the action-centric emit above nor a `require`. Catches
-    # writes from cross-file actions or module-level statements that the
+    # writes from cross-file actions, or in no action, that the
     # action-centric path cannot reach. Skip vars already covered by 2a
     # via vars_covered_by_action_emit.
     # -----------------------------------------------------------------
@@ -271,24 +263,16 @@ def compute_coverage_hints(
                 )
             )
 
-        # Orphaned hook: monitor targets a backfill-only action
-        if req.monitor_action:
-            action = snap.actions.get(graph.node_id_for(req.file, req.monitor_action))
-            # Backfill-only actions inherit the monitor's file/line,
-            # not a real declaration site.
-            if (
-                action is not None
-                and action.file == req.file
-                and action.line == req.line
-            ):
+        # Orphaned hook: no action declaration in the workspace names the
+        # target. The graph's node for it never decides: the graph makes one for
+        # a target no row declares.
+        if req.mixin_kind != "direct" and basis is not None:
+            if basis.is_orphan(req):
                 char, end_line, end_char = _node_span(req)
                 hints.append(
                     IvyDiagnostic(
                         code="ivy.monitor.orphanedHook",
-                        message=(
-                            f"Monitor targets action '{req.monitor_action}' "
-                            "which has no definition in the include closure."
-                        ),
+                        message=ORPHANED_HOOK_MESSAGE.format(target=req.monitor_action),
                         line=req.line,
                         character=char,
                         end_line=end_line,
@@ -303,7 +287,7 @@ def compute_coverage_hints(
     # 5. Unused state variables: no reads or writes in the graph
     # -----------------------------------------------------------------
     for var_id, var_node in snap.state_vars.items():
-        if var_node.file != filepath:
+        if var_node.file != filepath or var_node.expansion:
             continue
         has_outgoing = len(snap.get_outgoing_edges(var_id)) > 0
         has_incoming = len(snap.get_incoming_edges(var_id)) > 0

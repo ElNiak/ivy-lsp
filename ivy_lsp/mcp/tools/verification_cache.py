@@ -6,7 +6,6 @@ import asyncio
 import contextlib
 import copy
 import json
-import logging
 import os
 import re
 import tempfile
@@ -14,12 +13,13 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, NamedTuple
 
+from ivy_lsp.core.ivy_run import IvyRunner
 from ivy_lsp.core.patterns import INCLUDE_RE
-from ivy_lsp.core.verification import probe_public_actions
+from ivy_lsp.infra.observability import get_logger
 from ivy_lsp.infra.utils.hashing import file_sha256
 from ivy_lsp.mcp import outcome as _outcome
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 CACHE_MAX_SIZE = 100
 
@@ -681,8 +681,8 @@ def cache_per_isolate_results(
     ``check_results``, so both later layers leave that verdict alone --
     ``_with_verify_outcome`` skips a result with no check evidence, and
     ``safe_tool`` fills in a default only when the key is absent. Without it a
-    failing isolate reached ``default_outcome`` as ERROR / internal_error and
-    advised ``fix_environment``: restart a server, when the model is wrong.
+    failing isolate reached ``default_outcome`` as ERROR / internal_error,
+    which says to restart a server when the model is wrong.
     """
     for m in ISOLATE_STATUS_RE.finditer(raw_output):
         iso_name = m.group(1)
@@ -767,7 +767,7 @@ def get_cache_summary(cache: dict, max_size: int = CACHE_MAX_SIZE) -> dict[str, 
 # ---------------------------------------------------------------------------
 # The public-action probe's cache (Engine Landing 22, controller Ruling 1)
 #
-# The probe's runner is core's (`ivy_lsp.core.verification.probe_public_actions`);
+# The probe's runner is core's (`ivy_lsp.core.ivy_run.IvyRunner.probe`);
 # its cache is this layer's, because freshness is the closure fingerprint above
 # and core must not import mcp. Two helpers, and only two, touch it:
 # `cached_probe` (no subprocess, ever) and `probe_and_cache` (runs the probe).
@@ -778,7 +778,7 @@ def create_probe_cache() -> dict[str, CacheEntry]:
     """Create an empty public-action probe cache.
 
     It maps a file's absolute path to a `CacheEntry` whose ``result`` is one
-    ``ok`` result of ``probe_public_actions``, dated by the same closure
+    ``ok`` result of `IvyRunner.probe`, dated by the same closure
     fingerprint ``ivy_verify``'s own cache records, so `cache_is_fresh` judges
     the two alike. ``register_verification_tools`` makes one, beside
     ``_verify_cache``. Read it with `cached_probe` and fill it with
@@ -795,7 +795,7 @@ class ProbeLookup(NamedTuple):
 
     Attributes:
         result: A copy of the cached probe result (an ``ok`` result of
-            ``probe_public_actions``), or None when nothing is cached.
+            `IvyRunner.probe`), or None when nothing is cached.
         fresh: True when ``result`` still describes the files on disk. A
             stale ``result`` is handed back for its action names alone, the
             ``known_actions`` an ERROR ``unknown_action`` detail names
@@ -834,50 +834,47 @@ async def probe_and_cache(
     cache: dict[str, CacheEntry],
     abs_path: str,
     *,
+    runner: IvyRunner,
     closure: IncludeClosure,
     content_sha: str,
-    staging_dir: str | None,
-    resolver: Any,
     timeout: float,
 ) -> dict[str, Any]:
     """Run the public-action probe of *abs_path*, and cache its result if ``ok``.
 
-    Runs ``probe_public_actions(abs_path, staging_dir=, timeout=, resolver=)``
-    -- looked up in this module, so a test patches
-    ``verification_cache.probe_public_actions``. Only an ``ok`` result is
+    Runs ``runner.probe(abs_path, timeout=)``. Only an ``ok`` result is
     stored: a ``timeout``, ``load_failed`` or ``unparseable`` probe is returned
     and never cached, and leaves any entry already cached for the file as it
-    was. The stored entry replaces the file's previous one, moves to the young
-    end of the cache, and is bounded like ``_verify_cache`` (`evict_oldest`).
+    was. So is one in which Ivy died while it built an isolate, as no crash of a
+    check is kept either. The stored entry replaces the file's previous one,
+    moves to the young end of the cache, and is bounded like ``_verify_cache``
+    (`evict_oldest`).
 
     Args:
         cache: The probe cache, from `create_probe_cache`.
         abs_path: Absolute path of the file to probe.
+        runner: The runner the tool's checks go through, so the probe opens
+            the file as a check does.
         closure: The file's include closure, sampled **before** the probe
             runs, for the reason ``ivy_verify`` samples its own then: an
             include edited mid-probe must read as a change, not be recorded as
             the state the probe saw.
         content_sha: The file's digest (`content_sha_for`), sampled before the
             probe for the same reason.
-        staging_dir: The staging root the tool passes ``run_ivy_check``
-            (``ctx.staging_dir``).
-        resolver: The ``IncludeResolver`` the tool passes ``run_ivy_check``
-            (``ctx.include_resolver``).
         timeout: Seconds the probe may take, out of the caller's own budget
             (Engine Landing 67 R3).
 
     Returns:
-        The probe's result exactly as ``probe_public_actions`` returned it,
+        The probe's result exactly as the runner returned it,
         whatever its status.
     """
-    result = await probe_public_actions(
-        abs_path, staging_dir=staging_dir, timeout=timeout, resolver=resolver
-    )
-    if result.get("status") != "ok":
+    result = await runner.probe(abs_path, timeout=timeout)
+    isolates = result.get("isolates") or {}
+    crashed = any(entry.get("crashed") for entry in isolates.values())
+    if result.get("status") != "ok" or crashed:
         logger.debug(
             "[probe-cache] %s not cached: the probe ended %s",
             abs_path,
-            result.get("status"),
+            "in a crash" if crashed else result.get("status"),
         )
         return result
     cache.pop(abs_path, None)

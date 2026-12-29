@@ -211,12 +211,14 @@ class CachedLibrary:
         lines may have moved, so every file must be parsed again.
 
         Args:
-            protocol_dir: The protocol directory the record's paths are under.
+            protocol_dir: The protocol directory. The record's paths start where its
+                files lie, as the build writes them, also when the folder is a link.
         """
         if self._stored is None or self._record is None:
             return False
+        real_dir = os.path.realpath(protocol_dir)
         for path, digest in self._record["library_files"].items():
-            absolute = os.path.normpath(os.path.join(protocol_dir, path))
+            absolute = os.path.normpath(os.path.join(real_dir, path))
             if not digest or _digest(absolute) != digest:
                 return False
         return True

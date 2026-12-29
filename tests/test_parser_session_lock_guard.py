@@ -5,23 +5,19 @@ runs imports and global reads.  If any of those raises, Python never calls
 ``__exit__``, so the lock stayed held for the life of the process and every
 later parse failed with ``TimeoutError``.  These tests induce the failure at
 two points and assert the lock is released and a normal parse still works.
-
-Also asserts the ticket 16 ruling 1 rule for ``parser_session.py``: no silent
-broad ``except`` handler remains (``_stdlib_path`` logs a WARNING instead).
 """
 
 import logging
 import sys
-from pathlib import Path
 
 import pytest
-from _silent_handlers import find_silent_broad_handlers
 
 from ivy_lsp.core.parsing import parser_session
 from ivy_lsp.core.parsing.parser_session import (
     IvyParserWrapper,
     ParserSession,
     _ivy_state_lock,
+    parser_lock_holder,
 )
 
 _SOURCE = "#lang ivy1.7\n\ntype cid\n"
@@ -57,15 +53,10 @@ def test_enter_failure_releases_lock(monkeypatch, induce):
         with pytest.raises(exc_type):
             with ParserSession(timeout=1.0):
                 pytest.fail("__enter__ should have raised")
-        assert not _ivy_state_lock.locked()
+        assert parser_lock_holder() is None
 
     result = IvyParserWrapper().parse(_SOURCE, "t.ivy", timeout=1.0)
     assert result.success is True
-
-
-def test_parser_session_has_no_silent_broad_handlers():
-    path = Path(parser_session.__file__).resolve()
-    assert find_silent_broad_handlers(str(path)) == []
 
 
 def test_stdlib_path_logs_warning_on_failure(monkeypatch, caplog):
@@ -76,7 +67,10 @@ def test_stdlib_path_logs_warning_on_failure(monkeypatch, caplog):
 
     monkeypatch.setattr(iu, "get_std_include_dir", _boom)
     with caplog.at_level(logging.WARNING):
-        assert IvyParserWrapper()._stdlib_path("some_module") is None
+        source = "#lang ivy1.7\n\ninclude some_module\n"
+        result = IvyParserWrapper().parse(source, "t.ivy")
+    assert result.success is False
+    assert "module some_module.ivy not found" in str(result.errors[0])
 
     def _warnings(logger_name):
         return [

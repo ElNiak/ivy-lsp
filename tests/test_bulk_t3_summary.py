@@ -16,26 +16,26 @@ import threading
 import time
 from contextlib import contextmanager
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
-from _silent_handlers import find_silent_broad_handlers
 
-from ivy_lsp.core.adapters.null_adapter import (
-    NullAstEnrichmentAdapter,
-    NullCompilerAdapter,
-)
 from ivy_lsp.core.compilation import compiler_manager as cm
 from ivy_lsp.core.compilation import ir as ir_mod
 from ivy_lsp.core.compilation.compiler_manager import CompilerManager
 from ivy_lsp.core.compilation.ir import CompiledModuleIR
 from ivy_lsp.core.semantic import analysis_pipeline as ap
-from ivy_lsp.core.semantic.analysis_pipeline import AnalysisPipeline
-from ivy_lsp.core.semantic.model import SemanticModel
 from ivy_lsp.infra.config import reset_config
 from ivy_lsp.infra.observability import LogCategory
 from ivy_lsp.lsp import bulk_orchestrator as bo
-from tests.helpers.null_parser import NullParserAdapter
+from tests.helpers.bulk_compile import (
+    NotificationLog,
+    assert_rendered,
+    t3_summary_records,
+)
+from tests.helpers.bulk_server import bare_language_server, bulk_language_server
+from tests.helpers.fake_compile_process import FakeConn, FakeProcess
+from tests.helpers.null_pipeline import null_pipeline
 
 pytestmark = pytest.mark.unit
 
@@ -73,49 +73,6 @@ def test_ir_rejects_an_unknown_cause_and_a_cause_on_success():
 # -- CompilerManager sets the cause on each path -----------------------------
 
 
-class _FakeProcess:
-    """``multiprocessing.Process`` stand-in; ``start_error`` makes start() raise."""
-
-    start_error: BaseException | None = None
-
-    def __init__(self, *args, **kwargs):
-        self.pid = None
-
-    def start(self):
-        if self.start_error is not None:
-            raise self.start_error
-        self.pid = 1
-
-    def kill(self):
-        pass
-
-    def join(self, timeout=None):
-        pass
-
-    def is_alive(self):
-        return False
-
-
-class _FakeConn:
-    """Pipe end: ``poll`` answers *ready*; ``recv`` returns or raises *payload*."""
-
-    def __init__(self, ready=True, payload=None):
-        self._ready = ready
-        self._payload = payload
-
-    def poll(self, timeout):
-        # poll(0) is the drain after a kill: nothing is left to read.
-        return self._ready and timeout != 0
-
-    def recv(self):
-        if isinstance(self._payload, BaseException):
-            raise self._payload
-        return self._payload
-
-    def close(self):
-        pass
-
-
 class _RefusingSemaphore:
     """A compile semaphore whose acquire always times out."""
 
@@ -143,14 +100,14 @@ def _fake_compiler(*, payload=None, ready=True, start_error=None, refuse_queue=F
         records.append(kwargs)
         return real(logger, **kwargs)
 
-    process = type("_Process", (_FakeProcess,), {"start_error": start_error})
+    process = type("_Process", (FakeProcess,), {"start_error": start_error})
     try:
         with (
             patch.object(cm, "multiprocessing") as mp,
             patch.object(cm, "log_phase", side_effect=spy),
         ):
             ctx = mp.get_context.return_value
-            ctx.Pipe = lambda duplex=False: (_FakeConn(ready, payload), _FakeConn())
+            ctx.Pipe = lambda duplex=False: (FakeConn(ready, payload), FakeConn())
             ctx.Process = process
             yield mgr, records
     finally:
@@ -350,7 +307,7 @@ class _SyncManager:
     def get_cached(self, filepath):
         return None
 
-    def cached_count(self, filepaths):
+    def cached_count(self, filepaths, cancelled=None):
         return sum(1 for f in filepaths if self.get_cached(f) is not None)
 
     def get_stats(self):
@@ -403,97 +360,11 @@ class _DeferredManager:
     def get_cached(self, filepath):
         return None
 
-    def cached_count(self, filepaths):
+    def cached_count(self, filepaths, cancelled=None):
         return sum(1 for f in filepaths if self.get_cached(f) is not None)
 
     def get_stats(self):
         return {"cachedFiles": 0, "activeProcesses": 0, "maxConcurrent": 1}
-
-
-class _Notifications:
-    """Records every notification_callback call."""
-
-    def __init__(self):
-        self.calls = []
-
-    def __call__(
-        self,
-        completed,
-        total,
-        filepath,
-        success,
-        *,
-        succeeded,
-        failed,
-        final_counts,
-        estimate=None,
-        cache_hits=None,
-    ):
-        self.calls.append(
-            SimpleNamespace(
-                completed=completed,
-                total=total,
-                filepath=filepath,
-                success=success,
-                succeeded=succeeded,
-                failed=failed,
-                final_counts=final_counts,
-                estimate=estimate,
-                cache_hits=cache_hits,
-            )
-        )
-
-    @property
-    def finals(self):
-        return [c for c in self.calls if c.final_counts is not None]
-
-
-def _pipeline(manager, notify=None):
-    return AnalysisPipeline(
-        model=SemanticModel(),
-        parser_adapter=NullParserAdapter(),
-        enrichment_adapter=NullAstEnrichmentAdapter(),
-        compiler_adapter=NullCompilerAdapter(),
-        compiler_manager=manager,
-        notification_callback=notify,
-    )
-
-
-@contextmanager
-def _t3_records():
-    """Collect the bulk T3 summary records ``log_phase`` receives."""
-    records = []
-    real = ap.log_phase
-
-    def spy(logger, **kwargs):
-        if kwargs.get("phase") == "compile_bulk" and kwargs["message"].startswith(
-            "Bulk T3 compilation finished"
-        ):
-            records.append(kwargs)
-        return real(logger, **kwargs)
-
-    with patch.object(ap, "log_phase", side_effect=spy):
-        yield records
-
-
-def _assert_rendered(rec):
-    """The record's message is the rendering of its dict, at the summary level."""
-    data = rec["data"]
-    assert rec["message"] == ap.render_bulk_t3_summary(data)
-    assert rec["category"] == LogCategory.MILESTONE
-    assert rec["level"] == (logging.INFO if data["failed"] == 0 else logging.WARNING)
-    for key in (
-        "attempted",
-        "succeeded",
-        "failed",
-        "cache_hits",
-        "by_cause",
-        "duration_s",
-    ):
-        assert key in data
-    assert "cancelled" in data and "total" in data
-    assert data["failed"] == sum(data["by_cause"].values())
-    assert isinstance(data["duration_s"], float)
 
 
 def test_queue_timeout_ir_is_counted_failed_under_queue_timeout(tmp_path):
@@ -501,8 +372,8 @@ def test_queue_timeout_ir_is_counted_failed_under_queue_timeout(tmp_path):
     # a comes from the cache; b's stall arrives on a waiter thread, as every
     # queue_timeout does.
     manager = _DeferredManager(cached={"a.ivy"})
-    with _t3_records() as records:
-        _pipeline(manager).run_bulk_tier3([a, b])
+    with t3_summary_records() as records:
+        null_pipeline(manager).run_bulk_tier3([a, b])
         manager.deliver(_fail("queue_timeout", "Compilation queue timeout after 60s"))
 
     (rec,) = records
@@ -519,7 +390,7 @@ def test_queue_timeout_ir_is_counted_failed_under_queue_timeout(tmp_path):
         "Bulk T3 compilation finished: 1 ok, 1 failed (queue_timeout 1) "
         f"of 2 attempted (cache_hits 1) in {data['duration_s']} s"
     )
-    _assert_rendered(rec)
+    assert_rendered(rec)
 
 
 def test_by_cause_follows_the_vocabulary_and_sums_to_failed(tmp_path):
@@ -534,8 +405,8 @@ def test_by_cause_follows_the_vocabulary_and_sums_to_failed(tmp_path):
             "q.ivy": _fail("queue_timeout"),
         }
     )
-    with _t3_records() as records:
-        _pipeline(manager).run_bulk_tier3(paths)
+    with t3_summary_records() as records:
+        null_pipeline(manager).run_bulk_tier3(paths)
 
     (rec,) = records
     by_cause = rec["data"]["by_cause"]
@@ -551,14 +422,14 @@ def test_by_cause_follows_the_vocabulary_and_sums_to_failed(tmp_path):
         "1 ok, 5 failed (queue_timeout 1, compile_error 2, crashed 1, timed_out 1)"
         in (rec["message"])
     )
-    _assert_rendered(rec)
+    assert_rendered(rec)
 
 
 def test_warm_cache_run_logs_exactly_one_final(tmp_path):
     paths = [_write(tmp_path, f"t{i}.ivy") for i in range(3)]
-    notes = _Notifications()
-    pipeline = _pipeline(_SyncManager(), notes)
-    with _t3_records() as records:
+    notes = NotificationLog()
+    pipeline = null_pipeline(_SyncManager(), notes)
+    with t3_summary_records() as records:
         pipeline.run_bulk_tier3(paths)
 
     assert len(records) == 1
@@ -566,7 +437,7 @@ def test_warm_cache_run_logs_exactly_one_final(tmp_path):
         "Bulk T3 compilation finished: 3 ok, 0 failed of 3 attempted "
         "(cache_hits 3) in "
     )
-    _assert_rendered(records[0])
+    assert_rendered(records[0])
     assert [c.final_counts for c in notes.finals] == [
         {"attempted": 3, "succeeded": 3, "failed": 0}
     ]
@@ -576,11 +447,11 @@ def test_warm_cache_run_logs_exactly_one_final(tmp_path):
 def test_all_unreadable_run_finishes_once_with_nothing_attempted(tmp_path, caplog):
     missing = [str(tmp_path / "gone1.ivy"), str(tmp_path / "gone2.ivy")]
     manager = _SyncManager()
-    notes = _Notifications()
-    pipeline = _pipeline(manager, notes)
+    notes = NotificationLog()
+    pipeline = null_pipeline(manager, notes)
     with (
         caplog.at_level(logging.WARNING, logger=ap.logger.name),
-        _t3_records() as records,
+        t3_summary_records() as records,
     ):
         pipeline.run_bulk_tier3(missing)
 
@@ -590,7 +461,7 @@ def test_all_unreadable_run_finishes_once_with_nothing_attempted(tmp_path, caplo
         "Bulk T3 compilation finished: 0 ok, 0 failed of 0 of 2 attempted "
         f"(cache_hits 0) in {rec['data']['duration_s']} s"
     )
-    _assert_rendered(rec)
+    assert_rendered(rec)
     assert manager.calls == []
     (final,) = notes.finals
     assert final.final_counts == {"attempted": 0, "succeeded": 0, "failed": 0}
@@ -603,9 +474,9 @@ def test_skipped_unreadable_file_still_fires_the_final(tmp_path):
     good = _write(tmp_path, "good.ivy")
     missing = str(tmp_path / "gone.ivy")
     manager = _DeferredManager()
-    notes = _Notifications()
-    pipeline = _pipeline(manager, notes)
-    with _t3_records() as records:
+    notes = NotificationLog()
+    pipeline = null_pipeline(manager, notes)
+    with t3_summary_records() as records:
         pipeline.run_bulk_tier3([missing, good])
         assert records == [] and notes.finals == []
         assert pipeline.get_pipeline_state()["bulkCompileRunning"] is True
@@ -616,7 +487,7 @@ def test_skipped_unreadable_file_still_fires_the_final(tmp_path):
         "Bulk T3 compilation finished: 1 ok, 0 failed of 1 of 2 attempted "
         "(cache_hits 0) in "
     ) in rec["message"]
-    _assert_rendered(rec)
+    assert_rendered(rec)
     (final,) = notes.finals
     assert (final.filepath, final.success) == (good, True)
     assert pipeline.get_pipeline_state()["bulkCompileRunning"] is False
@@ -626,9 +497,9 @@ def test_cancelled_run_with_a_compile_in_flight_finishes_once(tmp_path):
     paths = [_write(tmp_path, f"t{i}.ivy") for i in range(3)]
     cancel = threading.Event()
     manager = _DeferredManager(on_submit=lambda fp: cancel.set())
-    notes = _Notifications()
-    pipeline = _pipeline(manager, notes)
-    with _t3_records() as records:
+    notes = NotificationLog()
+    pipeline = null_pipeline(manager, notes)
+    with t3_summary_records() as records:
         pipeline.run_bulk_tier3(paths, cancel_event=cancel)
         state = pipeline.get_pipeline_state()
         assert state["bulkCompileCancelled"] is True
@@ -641,7 +512,7 @@ def test_cancelled_run_with_a_compile_in_flight_finishes_once(tmp_path):
     assert rec["data"]["cancelled"] is True
     assert rec["data"]["attempted"] == 1
     assert "1 ok, 0 failed of 1 of 3 attempted (cache_hits 0) in " in rec["message"]
-    _assert_rendered(rec)
+    assert_rendered(rec)
     assert len(notes.finals) == 1
     assert pipeline.get_pipeline_state()["bulkCompileRunning"] is False
 
@@ -649,9 +520,9 @@ def test_cancelled_run_with_a_compile_in_flight_finishes_once(tmp_path):
 def test_cancelled_run_with_nothing_in_flight_finishes_after_the_loop(tmp_path):
     paths = [_write(tmp_path, f"t{i}.ivy") for i in range(3)]
     cancel = threading.Event()
-    notes = _Notifications()
-    pipeline = _pipeline(_SyncManager(on_submit=lambda fp: cancel.set()), notes)
-    with _t3_records() as records:
+    notes = NotificationLog()
+    pipeline = null_pipeline(_SyncManager(on_submit=lambda fp: cancel.set()), notes)
+    with t3_summary_records() as records:
         pipeline.run_bulk_tier3(paths, cancel_event=cancel)
 
     (rec,) = records
@@ -668,11 +539,11 @@ def test_an_undecodable_file_is_not_attempted_and_the_run_finishes_once(
     bad = tmp_path / "bad.ivy"
     bad.write_bytes(b"\xff\xfe not utf-8\n")
     manager = _DeferredManager() if deferred else _SyncManager()
-    notes = _Notifications()
-    pipeline = _pipeline(manager, notes)
+    notes = NotificationLog()
+    pipeline = null_pipeline(manager, notes)
     with (
         caplog.at_level(logging.WARNING, logger=ap.logger.name),
-        _t3_records() as (records),
+        t3_summary_records() as (records),
     ):
         pipeline.run_bulk_tier3([good, str(bad)])  # must not raise
         if deferred:
@@ -707,8 +578,8 @@ class _RaisingOnFile:
     def get_cached(self, filepath):
         return self.inner.get_cached(filepath)
 
-    def cached_count(self, filepaths):
-        return self.inner.cached_count(filepaths)
+    def cached_count(self, filepaths, cancelled=None):
+        return self.inner.cached_count(filepaths, cancelled)
 
     def get_stats(self):
         return self.inner.get_stats()
@@ -718,11 +589,11 @@ class _RaisingOnFile:
 def test_an_error_mid_loop_finishes_once_and_propagates(tmp_path, caplog, deferred):
     paths = [_write(tmp_path, f"t{i}.ivy") for i in range(3)]
     inner = _DeferredManager() if deferred else _SyncManager()
-    notes = _Notifications()
-    pipeline = _pipeline(_RaisingOnFile(inner, paths[1]), notes)
+    notes = NotificationLog()
+    pipeline = null_pipeline(_RaisingOnFile(inner, paths[1]), notes)
     with (
         caplog.at_level(logging.WARNING, logger=ap.logger.name),
-        _t3_records() as (records),
+        t3_summary_records() as (records),
     ):
         with pytest.raises(RuntimeError, match="cannot start compile process"):
             pipeline.run_bulk_tier3(paths)
@@ -751,9 +622,9 @@ def test_an_error_mid_loop_finishes_once_and_propagates(tmp_path, caplog, deferr
 def test_stale_final_keeps_its_marker_and_gains_the_counts(tmp_path):
     filepath = _write(tmp_path, "t.ivy")
     manager = _DeferredManager()
-    notes = _Notifications()
-    pipeline = _pipeline(manager, notes)
-    with _t3_records() as records:
+    notes = NotificationLog()
+    pipeline = null_pipeline(manager, notes)
+    with t3_summary_records() as records:
         pipeline.run_bulk_tier3([filepath])
         manager.deliver(_closure_changed)
 
@@ -764,7 +635,7 @@ def test_stale_final_keeps_its_marker_and_gains_the_counts(tmp_path):
         "Bulk T3 compilation finished (stale final): 0 ok, 1 failed (stale 1) "
         f"of 1 attempted (cache_hits 0) in {rec['data']['duration_s']} s"
     )
-    _assert_rendered(rec)
+    assert_rendered(rec)
     (final,) = notes.finals
     assert (final.success, final.failed) == (False, 1)
     assert pipeline.get_pipeline_state()["bulkCompileRunning"] is False
@@ -773,8 +644,8 @@ def test_stale_final_keeps_its_marker_and_gains_the_counts(tmp_path):
 def test_a_stale_result_before_the_last_is_counted_without_the_marker(tmp_path):
     a, b = _write(tmp_path, "a.ivy"), _write(tmp_path, "b.ivy")
     manager = _DeferredManager()
-    pipeline = _pipeline(manager)
-    with _t3_records() as records:
+    pipeline = null_pipeline(manager)
+    with t3_summary_records() as records:
         pipeline.run_bulk_tier3([a, b])
         manager.deliver(_closure_changed)  # a: stale
         manager.deliver()  # b: ok, and the final
@@ -794,9 +665,9 @@ def test_a_failed_ir_without_a_cause_is_compile_error_and_warns(tmp_path, caplog
     )
     with (
         caplog.at_level(logging.WARNING, logger=ap.logger.name),
-        _t3_records() as records,
+        t3_summary_records() as records,
     ):
-        _pipeline(manager).run_bulk_tier3([filepath])
+        null_pipeline(manager).run_bulk_tier3([filepath])
 
     assert records[0]["data"]["by_cause"] == {"compile_error": 1}
     assert any("without a compile cause" in r.getMessage() for r in caplog.records)
@@ -877,8 +748,8 @@ def test_notifications_carry_cumulative_counts(tmp_path, monkeypatch):
     reset_config()
     paths = [_write(tmp_path, n) for n in ("a.ivy", "b.ivy", "c.ivy")]
     manager = _DeferredManager()
-    notes = _Notifications()
-    pipeline = _pipeline(manager, notes)
+    notes = NotificationLog()
+    pipeline = null_pipeline(manager, notes)
     clock = itertools.count(100, 5)  # every call >= 1 s apart: nothing throttled
     fake_time = SimpleNamespace(time=lambda: next(clock), monotonic=time.monotonic)
     with patch.object(ap, "time", fake_time):
@@ -902,16 +773,6 @@ def test_notifications_carry_cumulative_counts(tmp_path, monkeypatch):
 # -- ivy/compilationProgress and ivy/modelReady ------------------------------
 
 
-def _server():
-    from ivy_lsp.lsp.server import IvyLanguageServer
-
-    server = IvyLanguageServer.__new__(IvyLanguageServer)
-    server.protocol = MagicMock()
-    server._shutdown_event = threading.Event()
-    server._indexer = None
-    return server
-
-
 def _sent(server, method):
     return [
         c.args[1] for c in server.protocol.notify.call_args_list if c.args[0] == method
@@ -919,7 +780,7 @@ def _sent(server, method):
 
 
 def test_compilation_progress_carries_succeeded_and_failed():
-    server = _server()
+    server = bare_language_server()
     server._send_compilation_progress(
         2,
         5,
@@ -944,18 +805,8 @@ def test_compilation_progress_carries_succeeded_and_failed():
     assert _sent(server, "ivy/modelReady") == []
 
 
-def test_protocol_declares_the_orchestrator_signature():
-    from ivy_lsp.lsp._protocols import IvyServerHost
-
-    host = inspect.signature(IvyServerHost._send_compilation_progress)
-    mixin = inspect.signature(bo.BulkOrchestrationMixin._send_compilation_progress)
-    assert [(p.name, p.kind) for p in host.parameters.values()] == [
-        (p.name, p.kind) for p in mixin.parameters.values()
-    ]
-
-
 def test_model_ready_before_any_stage_sends_null_stages(caplog):
-    server = _server()
+    server = bare_language_server()
     with caplog.at_level(logging.INFO, logger=bo.logger.name):
         server._send_model_ready_notification()
 
@@ -965,58 +816,21 @@ def test_model_ready_before_any_stage_sends_null_stages(caplog):
     assert any("enriched=not attempted" in r.getMessage() for r in caplog.records)
 
 
-class _FakeLoop:
-    """Runs the executor job inline so the bulk worker finishes in the test."""
-
-    def is_running(self):
-        return True
-
-    def run_in_executor(self, executor, fn):
-        fn()
-
-
-def _bulk_server(tmp_path, *, from_cache, status="fresh"):
-    """A server whose _start_bulk_analysis runs synchronously over two files."""
-    files = [_write(tmp_path, "a.ivy"), _write(tmp_path, "b.ivy")]
-    model = SemanticModel()
-    server = _server()
-    server.loop = _FakeLoop()
-    server._indexer = SimpleNamespace(
-        requirement_graph=None,
-        resolver=None,
-        covered_files=lambda: list(files),
-        _workspace_root=str(tmp_path),
-    )
-    server._semantic_model = model
-    server._analysis_pipeline = AnalysisPipeline(
-        model=model,
-        parser_adapter=NullParserAdapter(),  # every T2 parse fails
-        enrichment_adapter=NullAstEnrichmentAdapter(),
-        compiler_adapter=NullCompilerAdapter(),
-    )
-    server._semantic_model_from_cache = from_cache
-    staleness = SimpleNamespace(status=status, file_changes=[])
-    server._workspace_context = SimpleNamespace(
-        protocol_indexes={
-            "quic": SimpleNamespace(
-                staleness=staleness,
-                index_dir=str(tmp_path / "quic" / ".ivy-index"),
-                protocol="quic",
-            )
-        }
-    )
-    server._bulk_analysis_cancel = threading.Event()
-    server._client_supports_work_done_progress = False
-    server._compiler_manager = None
-    return server
+def _join_workers(timeout=5.0):
+    """Wait for the two start-up workers a server with no event loop started."""
+    for thread in threading.enumerate():
+        if thread.name in ("ivy-bulk-analysis", "ivy-bulk-compile"):
+            thread.join(timeout)
+            assert not thread.is_alive(), f"{thread.name} did not end"
 
 
 @pytest.mark.parametrize(
     "status", ["fresh", "stale"], ids=["cached-model-fresh", "all-hash-clean"]
 )
 def test_cache_skip_sends_model_ready_with_null_t1t2(tmp_path, status):
-    server = _bulk_server(tmp_path, from_cache=True, status=status)
+    server = bulk_language_server(tmp_path, from_cache=True, status=status)
     server._start_bulk_analysis()
+    _join_workers()
     assert _sent(server, "ivy/modelReady") == [
         {"actionCount": 0, "requirementCount": 0, "t1t2": None, "t3": None}
     ]
@@ -1026,30 +840,32 @@ def test_cache_skip_sends_model_ready_with_null_t1t2(tmp_path, status):
     "status", ["fresh", "stale"], ids=["cached-model-fresh", "all-hash-clean"]
 )
 def test_after_a_reindex_a_cached_model_skips_no_file(tmp_path, status):
-    server = _bulk_server(tmp_path, from_cache=True, status=status)
+    server = bulk_language_server(tmp_path, from_cache=True, status=status)
     server._analysis_pipeline.restart_tracking()
 
     server._start_bulk_analysis()
+    _join_workers()
 
     (payload,) = _sent(server, "ivy/modelReady")
     assert payload["t1t2"] == {"attempted": 2, "succeeded": 0, "failed": 2}
 
 
 def test_after_bulk_t1t2_model_ready_carries_its_stage_counts(tmp_path):
-    server = _bulk_server(tmp_path, from_cache=False)
+    server = bulk_language_server(tmp_path, from_cache=False)
     server._start_bulk_analysis()
+    _join_workers()
     (payload,) = _sent(server, "ivy/modelReady")
     assert payload["t1t2"] == {"attempted": 2, "succeeded": 0, "failed": 2}
     assert payload["t3"] is None
 
 
 def test_t3_final_sends_one_model_ready_with_both_stages(tmp_path, caplog):
-    server = _server()
+    server = bare_language_server()
     server._t1t2_counts = {"attempted": 5, "succeeded": 4, "failed": 1}
     paths = [_write(tmp_path, n) for n in ("a.ivy", "b.ivy", "c.ivy")]
     # A warm compile cache: every result arrives inside compile_async.
     manager = _SyncManager({"c.ivy": _fail("compile_error")})
-    pipeline = _pipeline(manager, server._send_compilation_progress)
+    pipeline = null_pipeline(manager, server._send_compilation_progress)
     with caplog.at_level(logging.INFO, logger=bo.logger.name):
         pipeline.run_bulk_tier3(paths)
 
@@ -1094,11 +910,11 @@ def test_t3_final_sends_one_model_ready_with_both_stages(tmp_path, caplog):
 
 
 def test_t3_final_model_ready_fires_when_a_file_was_never_attempted(tmp_path):
-    server = _server()
+    server = bare_language_server()
     good = _write(tmp_path, "good.ivy")
     missing = str(tmp_path / "gone.ivy")
     manager = _DeferredManager()
-    pipeline = _pipeline(manager, server._send_compilation_progress)
+    pipeline = null_pipeline(manager, server._send_compilation_progress)
     pipeline.run_bulk_tier3([missing, good])
     assert _sent(server, "ivy/modelReady") == []
     manager.deliver()
@@ -1112,18 +928,3 @@ def test_t3_final_model_ready_fires_when_a_file_was_never_attempted(tmp_path):
             "t3": {"attempted": 1, "succeeded": 1, "failed": 0},
         }
     ]
-
-
-@pytest.mark.parametrize(
-    "modpath",
-    [
-        "ivy_lsp/core/compilation/ir.py",
-        "ivy_lsp/core/compilation/compiler_manager.py",
-        "ivy_lsp/core/semantic/analysis_pipeline.py",
-        "ivy_lsp/lsp/bulk_orchestrator.py",
-        "ivy_lsp/lsp/_protocols.py",
-    ],
-)
-def test_touched_files_have_no_silent_broad_handlers(modpath):
-    root = os.path.join(os.path.dirname(__file__), "..")
-    assert find_silent_broad_handlers(os.path.join(root, modpath)) == []

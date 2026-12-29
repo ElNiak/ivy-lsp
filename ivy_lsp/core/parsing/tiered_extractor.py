@@ -14,15 +14,21 @@ Tier 3 (regex): Lightweight regex patterns — always available, least
 
 from __future__ import annotations
 
-import logging
+import re
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, List, Optional, Tuple
+from typing import Any, Callable, Iterator, List, Optional, Tuple
 
 from lsprotocol.types import SymbolKind
 
+from ivy_lsp.core.parsing.fallback_scanner import (
+    LISTING_WORDS,
+    listed_names,
+    statement_body_spans,
+)
 from ivy_lsp.core.parsing.reference_extraction import extract_references_regex
 from ivy_lsp.core.parsing.symbols import IvySymbol, SymbolReference
+from ivy_lsp.core.parsing.token_stream import TokenStream, tokenize_by_pattern
 from ivy_lsp.core.patterns import (
     ACTION_SIG_RE,
     CONTAINER_DECL_RE,
@@ -32,11 +38,14 @@ from ivy_lsp.core.patterns import (
     IMPORT_RE,
     INCLUDE_RE,
     INDIVIDUAL_RE,
+    PARAMETER_VAR_RE,
     RELATION_RE,
     TYPE_RE,
 )
+from ivy_lsp.infra.config import get_config
+from ivy_lsp.infra.observability import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 # ---------------------------------------------------------------------------
 # Result data types
@@ -196,6 +205,7 @@ class TieredExtractor:
             parser_timeout: Seconds to wait for the parser lock (Tier 1).
                 ``None`` waits the configured ``lock_timeout``.
             skip_tier1: If ``True``, disable Tier 1 (AST parser) entirely.
+                The ``force_tier`` setting then has no effect here.
             stdlib_resolve_callback: Resolve a stdlib include name to a path,
                 typically ``IncludeResolver.resolve_stdlib``. Without it the
                 parser's fallback reads the installed ivy package's stdlib,
@@ -206,6 +216,8 @@ class TieredExtractor:
         self._stdlib_resolve_callback = stdlib_resolve_callback
         self._parser_timeout = parser_timeout
         self._holder = holder
+        # Kept apart from _parser_available, which a missing parser also sets.
+        self._skip_tier1 = skip_tier1
         # Cached import-availability flags (None = not checked yet)
         self._parser_available: Optional[bool] = False if skip_tier1 else None
         self._lexer_available: Optional[bool] = None
@@ -255,7 +267,7 @@ class TieredExtractor:
         source: str,
         filepath: str,
         *,
-        force_tier: int = 0,
+        force_tier: Optional[int] = None,
     ) -> ExtractionResult:
         """Extract symbols and includes from Ivy source using the best tier.
 
@@ -266,10 +278,20 @@ class TieredExtractor:
         Args:
             source: The Ivy source code text to extract from.
             filepath: Path to the source file (used for cache keys and diagnostics).
-            force_tier: If 1/2/3, skip tiers above the forced one. 0 = auto.
+            force_tier: The tier to start at: 1, 2 or 3, or 0 for the
+                automatic cascade. A tier that fails is followed by the next
+                one, whether or not it was forced. ``None`` takes the
+                ``force_tier`` setting, except on an extractor built with
+                ``skip_tier1``, which then cascades from Tier 2.
+
+        Returns:
+            What the first tier that succeeded read.
         """
         if not source or not source.strip():
             return ExtractionResult(tier_used=0, timing_ms=0.0)
+
+        if force_tier is None:
+            force_tier = 0 if self._skip_tier1 else get_config().force_tier
 
         errors: List[TierError] = []
         parser_unavailable = self._parser_available is False and force_tier in (0, 1)
@@ -307,7 +329,8 @@ class TieredExtractor:
                 err = TierError(1, "ImportError", str(exc), elapsed)
                 errors.append(err)
                 logger.debug(
-                    "%s: tier=1 failed (ImportError: %s) (%.1fms) — parser unavailable, caching for this instance",
+                    "%s: tier=1 failed (ImportError: %s) (%.1fms) — parser "
+                    "unavailable, caching for this instance",
                     filepath,
                     exc,
                     elapsed,
@@ -347,7 +370,7 @@ class TieredExtractor:
                     )
 
         # -- Tier 2: Lexer -------------------------------------------------
-        if self._lexer_available is not False and force_tier in (0, 2):
+        if self._lexer_available is not False and force_tier in (0, 1, 2):
             t0 = time.monotonic()
             try:
                 symbols, includes, references = self._try_lexer(source, filepath)
@@ -376,7 +399,8 @@ class TieredExtractor:
                 err = TierError(2, "ImportError", str(exc), elapsed)
                 errors.append(err)
                 logger.debug(
-                    "%s: tier=2 failed (ImportError: %s) (%.1fms) — lexer unavailable, caching for this instance",
+                    "%s: tier=2 failed (ImportError: %s) (%.1fms) — lexer "
+                    "unavailable, caching for this instance",
                     filepath,
                     exc,
                     elapsed,
@@ -393,7 +417,10 @@ class TieredExtractor:
                     elapsed,
                 )
 
-        # -- Tier 3: Regex (always succeeds) --------------------------------
+        # -- Tier 3: Regex --------------------------------------------------
+        # It needs the ``ivy`` package (``panther_ms_ivy``, a hard dependency):
+        # the references read Ivy's reserved words
+        # (``token_stream.reserved_words()``).
         t0 = time.monotonic()
         symbols, includes, references = self._try_regex(source, filepath)
         elapsed = (time.monotonic() - t0) * 1000
@@ -490,7 +517,8 @@ class TieredExtractor:
 
         if not symbols and error_info is not None:
             raise RuntimeError(
-                f"Lexer error at line {error_info.get('line', '?')}: {error_info.get('message', 'unknown')}"
+                f"Lexer error at line {error_info.get('line', '?')}: "
+                f"{error_info.get('message', 'unknown')}"
             )
 
         # Extract includes from the symbol list (fallback_scan emits
@@ -517,7 +545,10 @@ class TieredExtractor:
     def _try_regex(
         self, source: str, filepath: str
     ) -> Tuple[List[IvySymbol], List[str], List[SymbolReference]]:
-        """Tier 3: Regex-based extraction (always succeeds).
+        """Tier 3: Regex-based extraction.
+
+        It needs the ``ivy`` package (``panther_ms_ivy``, a hard dependency): its
+        references read Ivy's reserved words (``token_stream.reserved_words()``).
 
         Every row stores, in ``decl_keyword``, the keyword of the pattern that
         found it; a relation or function written with an ``=`` body stores
@@ -593,13 +624,12 @@ class TieredExtractor:
                     )
                 )
 
-        # Where the name of each relation or function with an ``=`` body starts.
-        defined_at = {m.start(1) for m in DEFINABLE_BODY_RE.finditer(source)}
+        tokens = tokenize_by_pattern(source, filepath)
 
         # Relation declarations
-        for m in RELATION_RE.finditer(source):
+        for m, start in _each_listed(RELATION_RE, tokens):
             name = m.group(1)
-            rng = _line_range(m.start())
+            rng = _line_range(start)
             params_raw = m.group(2)
             detail = "relation"
             if params_raw:
@@ -611,16 +641,14 @@ class TieredExtractor:
                     range=rng,
                     detail=detail,
                     file_path=filepath,
-                    decl_keyword=(
-                        "derived" if m.start(1) in defined_at else "relation"
-                    ),
+                    decl_keyword="derived" if _is_defined(m) else "relation",
                 )
             )
 
         # Function declarations
-        for m in FUNCTION_RE.finditer(source):
+        for m, start in _each_listed(FUNCTION_RE, tokens):
             name = m.group(1)
-            rng = _line_range(m.start())
+            rng = _line_range(start)
             params_raw = m.group(2)
             ret_sort = m.group(3)
             detail_parts = []
@@ -635,16 +663,14 @@ class TieredExtractor:
                     range=rng,
                     detail=" ".join(detail_parts) or "function",
                     file_path=filepath,
-                    decl_keyword=(
-                        "derived" if m.start(1) in defined_at else "function"
-                    ),
+                    decl_keyword="derived" if _is_defined(m) else "function",
                 )
             )
 
         # Individual declarations
-        for m in INDIVIDUAL_RE.finditer(source):
+        for m, start in _each_listed(INDIVIDUAL_RE, tokens):
             name = m.group(1)
-            rng = _line_range(m.start())
+            rng = _line_range(start)
             # group(2) is the optional parameter list; the sort is group(3).
             sort_name = m.group(3)
             symbols.append(
@@ -655,6 +681,25 @@ class TieredExtractor:
                     detail=f": {sort_name}" if sort_name else "individual",
                     file_path=filepath,
                     decl_keyword="individual",
+                )
+            )
+
+        # Parameter and var declarations. A ``var`` in a body of statements is a
+        # local variable and gives no row, as in the lexer scan.
+        bodies = statement_body_spans(tokens)
+        for m, start in _each_listed(PARAMETER_VAR_RE, tokens):
+            if any(opening < start < closing for opening, closing in bodies):
+                continue
+            sort_name = m.group(2)
+            keyword = m.group(0).split(None, 1)[0]
+            symbols.append(
+                IvySymbol(
+                    name=m.group(1),
+                    kind=SymbolKind.Variable,
+                    range=_line_range(start),
+                    detail=f": {sort_name}" if sort_name else keyword,
+                    file_path=filepath,
+                    decl_keyword=keyword,
                 )
             )
 
@@ -691,6 +736,43 @@ class TieredExtractor:
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+def _each_listed(
+    pattern: "re.Pattern[str]", stream: TokenStream
+) -> Iterator[Tuple["re.Match[str]", int]]:
+    """Match a declaration's pattern once for each name its keyword declares.
+
+    A pattern reads the keyword and one name. For each further name of a list
+    (``individual a : t, b : u``) the pattern is matched again on that name after the
+    same keyword, so each match's groups are those of its own name.
+
+    Args:
+        pattern: A canonical declaration pattern, the name its first group.
+        stream: The source's tokens, read by pattern.
+
+    Yields:
+        The match and the offset in the source of what it matched first: the
+        declaration, or the further name.
+    """
+    at = {tok.lexpos: i for i, tok in enumerate(stream.tokens)}
+    for match in pattern.finditer(stream.source):
+        yield match, match.start()
+        keyword = match.group(0).split(None, 1)[0]
+        first = at.get(match.start(1))
+        if first is None or keyword not in LISTING_WORDS:
+            # In a comment or a native block, or a keyword that takes one name.
+            continue
+        for _name, index, _after in listed_names(stream.tokens, first)[1:]:
+            start = stream.tokens[index].lexpos
+            further = pattern.match(f"{keyword} {stream.source[start:]}")
+            if further is not None:
+                yield further, start
+
+
+def _is_defined(match: "re.Match[str]") -> bool:
+    """Tell whether an ``=`` body follows a matched relation's or function's name."""
+    return DEFINABLE_BODY_RE.match(match.string, match.start()) is not None
 
 
 def action_signature(params_raw: Optional[str], ret_raw: Optional[str]) -> str:

@@ -48,7 +48,7 @@ def _build_graph_with_uneven_requirement_counts() -> ScopedRequirementModel:
                     kind="require",
                     formula_text=f"{action}_ok({i})",
                     line=100 + i,
-                    col=0,
+                    start_col=0,
                     file="/test/q.ivy",
                     monitor_action=action,
                     mixin_kind="before",
@@ -168,7 +168,7 @@ class TestInHandlerRefusal:
 
     @pytest.mark.asyncio
     async def test_handler_refuses_unknown_mode(self, tmp_path):
-        """Characterization: the existing _valid_modes check names the mode."""
+        """Characterization: the handler's own mode check names the mode."""
         data = await _call_registered_fn(tmp_path, mode="graph")
         assert data["success"] is False
         assert "Unknown mode 'graph'" in data["message"]

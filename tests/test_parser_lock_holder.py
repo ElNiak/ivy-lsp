@@ -2,21 +2,18 @@
 
 Covers the holder record on ``_ivy_state_lock`` and the new ``_ivy_build_lock``
 primitive, the ``TimeoutError`` that names the holder (32 r1/r5, 68 Q9), the
-removal of the three 5 s parser-wait literals, the holder label each caller
-passes, and ticket 16 r1's per-file silent-handler assertion.
+removal of the three 5 s parser-wait literals, and the holder label each caller
+passes.
 """
 
 import dataclasses
-import os
 import re
 import sys
 import threading
 import time
-from pathlib import Path
 
 import pytest
 from _ivy_samples import SAMPLE_IVY_TYPES
-from _silent_handlers import find_silent_broad_handlers
 
 from ivy_lsp.core.parsing import parser_session
 from ivy_lsp.core.parsing.parser_session import (
@@ -28,33 +25,36 @@ from ivy_lsp.core.parsing.parser_session import (
     release_build_lock,
 )
 from ivy_lsp.core.semantic.summaries import classify_degradation
-
-_ROOT = Path(__file__).resolve().parent.parent
-
-_SLICE_A_SOURCES = [
-    "ivy_lsp/core/parsing/parser_session.py",
-    "ivy_lsp/core/semantic/summaries.py",
-    "ivy_lsp/core/parsing/tiered_extractor.py",
-    "ivy_lsp/core/semantic/model_builder.py",
-    "ivy_lsp/mcp/model_builder.py",
-    "ivy_lsp/lsp/index_builder.py",
-    "ivy_lsp/core/adapters/compiler_adapter.py",
-    "ivy_lsp/mcp/tools/assumptions.py",
-]
+from tests.helpers.build_lock import (
+    assert_fixture_asks_for_the_lock,
+    build_lock_is_free,
+)
 
 
 @pytest.fixture(autouse=True)
 def _release_leaked_locks():
-    """Release either lock at teardown if this test leaked it."""
+    """Start with the build lock free; release either lock if this test leaked it.
+
+    A build lock held with no holder's name fails the test that left it so. While
+    the lock cannot be freed, each later test fails at set-up after a short wait.
+    """
+    # A named holder may be an earlier file's build that is still ending.
+    wait = 2.0 if build_lock_holder() is None else 10.0
+    if not build_lock_is_free(wait):
+        pytest.fail(
+            "the build lock was not free when this test started "
+            f"(holder: {build_lock_holder()})"
+        )
     parser_was = parser_session._ivy_state_lock.locked()
-    build_was = parser_session._ivy_build_lock.locked()
     yield
     if parser_session._ivy_state_lock.locked() and not parser_was:
         parser_session._parser_lock_holder = None
         parser_session._ivy_state_lock.release()
-    if parser_session._ivy_build_lock.locked() and not build_was:
-        parser_session._build_lock_holder = None
-        parser_session._ivy_build_lock.release()
+    if build_lock_holder() is not None:
+        release_build_lock()
+    elif not build_lock_is_free():
+        release_build_lock()
+        pytest.fail("this test left the build lock held with no holder's name")
 
 
 def _hold_parser_lock(holder, entered, release):
@@ -101,14 +101,12 @@ def test_lock_miss_is_a_builtin_timeout_error_naming_the_holder():
     assert re.match(r"^holder=semantic_model held=\d+\.\ds$", rec.detail)
 
 
-def test_lock_miss_with_no_recorded_holder_says_unknown():
-    lock = parser_session._ivy_state_lock
-    assert lock.acquire(timeout=5)
-    try:
+def test_lock_miss_with_no_recorded_holder_says_unknown(monkeypatch):
+    with ParserSession(timeout=5, holder="another"):
+        # As when the holder clears its stamp between the miss and the look-up.
+        monkeypatch.setattr(parser_session, "parser_lock_holder", lambda: None)
         with pytest.raises(TimeoutError) as info:
             ParserSession(timeout=0.05).__enter__()
-    finally:
-        lock.release()
     assert info.value.holder == "unknown"
     assert info.value.held_s == 0.0
 
@@ -131,12 +129,14 @@ def test_parser_holder_is_stamped_while_held_and_cleared_on_exit():
 
 
 def test_parser_holder_is_cleared_on_the_guard_path(monkeypatch):
-    monkeypatch.setitem(sys.modules, "ivy.ivy_ast", None)
-    with pytest.raises(ImportError):
-        with ParserSession(timeout=1.0, holder="doomed"):
-            pytest.fail("__enter__ should have raised")
-    assert parser_lock_holder() is None
-    assert not parser_session._ivy_state_lock.locked()
+    with monkeypatch.context() as m:
+        m.setitem(sys.modules, "ivy.ivy_ast", None)
+        with pytest.raises(ImportError):
+            with ParserSession(timeout=1.0, holder="doomed"):
+                pytest.fail("__enter__ should have raised")
+        assert parser_lock_holder() is None
+    with ParserSession(timeout=1.0):
+        pass
 
 
 def test_parser_holder_falls_back_to_the_thread_name():
@@ -153,21 +153,45 @@ def test_parser_holder_falls_back_to_the_thread_name():
 
 
 def test_build_lock_primitives_stamp_and_clear_the_holder():
+    def take_and_release():
+        acquire_build_lock("index")
+        release_build_lock()
+
+    # Waits while the lock is held and gets it once it is released: the stamp
+    # alone would not show that the lock itself was taken or freed.
+    second = threading.Thread(target=take_and_release, name="second", daemon=True)
     assert build_lock_holder() is None
     acquire_build_lock("semantic_model")
     try:
         name, held = build_lock_holder()
         assert name == "semantic_model"
         assert held >= 0
-        assert parser_session._ivy_build_lock.locked()
+        second.start()
+        second.join(timeout=0.1)
+        assert second.is_alive(), "a second build took the lock while it was held"
+        assert build_lock_holder()[0] == "semantic_model"
     finally:
         release_build_lock()
+    second.join(timeout=5)
+    assert not second.is_alive(), "the released lock was not free"
     assert build_lock_holder() is None
-    assert not parser_session._ivy_build_lock.locked()
+
+
+def test_a_held_build_lock_is_not_free():
+    """The control of the check this file's fixture makes."""
+    acquire_build_lock("x")
+    try:
+        assert not build_lock_is_free(timeout=0.1)
+    finally:
+        release_build_lock()
+    assert build_lock_is_free()
+
+
+def test_the_fixture_fails_a_test_that_meets_or_leaves_a_held_lock(request):
+    assert_fixture_asks_for_the_lock(request, _release_leaked_locks)
 
 
 def test_build_lock_is_not_the_parser_lock():
-    assert parser_session._ivy_build_lock is not parser_session._ivy_state_lock
     acquire_build_lock("x")
     try:
         with ParserSession(timeout=1.0, holder="interactive"):
@@ -310,11 +334,10 @@ def test_mcp_model_builds_label_themselves_semantic_model(monkeypatch):
     monkeypatch.setattr(
         "ivy_lsp.core.semantic.model_builder.build_semantic_model", fake_build
     )
-    model_builder._rebuild_protocol_model("/p", ["a.ivy"], None, frozenset())
+    model_builder._rebuild_protocol_model("/p", ["a.ivy"], None, ())
     model_builder.build_mcp_model(
         None,
         "/w",
-        [],
         frozenset(),
         None,
         lambda root: [],
@@ -360,9 +383,8 @@ def test_a_compile_never_takes_the_parser_lock(monkeypatch):
     real ``CompilerManager`` (its child faked) still completes, and no
     ``ParserSession`` is opened for it.
     """
-    from test_compile_queue_manager import _queue
-
     from ivy_lsp.core.adapters.compiler_adapter import CompilerAdapter
+    from tests.helpers.compile_queue import compile_queue
 
     entered, release = threading.Event(), threading.Event()
     thread = _hold_parser_lock("requirement_graph", entered, release)
@@ -375,7 +397,7 @@ def test_a_compile_never_takes_the_parser_lock(monkeypatch):
 
     monkeypatch.setattr(ParserSession, "__init__", spy_init)
     try:
-        with _queue(timeout=5.0) as (mgr, h):
+        with compile_queue(timeout=5.0) as (mgr, h):
             h.plan("/w/t.ivy", finish_after=0.0)
             result = CompilerAdapter(mgr).compile("#lang ivy1.7\ntype t\n", "/w/t.ivy")
         assert parser_lock_holder()[0] == "requirement_graph"
@@ -476,11 +498,3 @@ def test_an_interactive_parse_never_waits_for_a_build_loop_to_finish():
         stop.set()
         thread.join(timeout=5)
     assert waited < 1.0
-
-
-# -- ticket 16 r1, per file ----------------------------------------------------
-
-
-@pytest.mark.parametrize("rel", _SLICE_A_SOURCES)
-def test_no_silent_broad_handlers_in_slice_a_files(rel):
-    assert find_silent_broad_handlers(os.path.join(_ROOT, rel)) == []

@@ -12,45 +12,50 @@ Usage:
 from __future__ import annotations
 
 import asyncio
-import logging
+import copy
 import os
 import threading
 import time
-from dataclasses import dataclass
-from typing import Any, Callable
+from dataclasses import dataclass, replace
+from typing import Any, Callable, Iterable
 
 from ivy_lsp.core.parsing.parser_session import ivy_build_gate
-
-# Re-export so that tests patching ``ivy_lsp.mcp.server.shared_ivy_check``
-# continue to work after tool handlers moved to ``ivy_lsp.mcp.tools.*``.
-from ivy_lsp.core.verification import run_ivy_check as shared_ivy_check  # noqa: F401
+from ivy_lsp.core.workspace.context import (
+    ProtocolIndex,
+    StalenessInfo,
+    stored_index_path,
+    vouched_files,
+)
+from ivy_lsp.core.workspace.detection import faulty_markers
 from ivy_lsp.infra.config import get_config
+from ivy_lsp.infra.observability import get_logger
 from ivy_lsp.infra.observability.core import ContextCopyingExecutor
 from ivy_lsp.infra.observability.session import (
     CLAUDE_CONFIRMED,
     claude_process_state,
     workspace_hash,
 )
+from ivy_lsp.infra.progress import progress
 from ivy_lsp.infra.utils.basename_cache import BasenameCache
+from ivy_lsp.infra.utils.folder_exclusion import excluded_in_one_form
+from ivy_lsp.infra.utils.ivy_output import find_ivy_files as _find_ivy_files_raw
 from ivy_lsp.infra.utils.lazy_builder import LazyAsyncBuilder
+from ivy_lsp.infra.utils.linked_folders import named_by_place
 from ivy_lsp.mcp import client as sidecar_client
-from ivy_lsp.mcp.context import ToolContext
+from ivy_lsp.mcp.context import BuildGenerations, ToolContext
 from ivy_lsp.mcp.model_builder import (
     build_mcp_model,
     build_requirement_graph,
+    stored_index_faults,
     write_protocol_models,
 )
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 # Note: Symbol/type extraction regex patterns formerly defined here have been
 # relocated to ivy_lsp.core.parsing.tiered_extractor (Tier 3 fallback).  The
 # _build_model() function now uses TieredExtractor for parser -> lexer -> regex
 # cascade.  Include extraction is also handled by TieredExtractor.
-
-
-from ivy_lsp.infra.utils.ivy_output import DEFAULT_EXCLUDE_DIRS
-from ivy_lsp.infra.utils.ivy_output import find_ivy_files as _find_ivy_files_raw
 
 # --- Visualization proxy dataclasses (module-level) ---
 
@@ -65,6 +70,7 @@ class _ServerProxy:
     indexer: _IndexerProxy
     initializing: bool = False
     workspace_root: str = ""  # H3: for relative path output
+    exclude_paths: tuple[str, ...] = ()  # the folders no manifest is read from
 
 
 def _keep_host_answer(port: int, health: dict) -> None:
@@ -446,12 +452,12 @@ _MCP_INSTRUCTIONS = (
     "Tools: ivy_verify (check), ivy_compile (ivyc), ivy_model_info (show), "
     "ivy_diagnostics (mode: structural|full|collisions|dashboard), "
     "ivy_analysis (mode: includes|scope), "
-    "ivy_status (mode: capabilities|health), "
+    "ivy_status (mode: capabilities|health|progress), "
     "ivy_assumptions (mode: list|audit), "
     "ivy_index (build/check the offline .ivy-index/); "
     "ivy_coverage (mode: matrix|stats|gaps|diff), "
     "ivy_extract_requirements (mode: structured|manifest), ivy_manifest, "
-    "ivy_readback (mode: prepare|record|report); "
+    "ivy_readback (mode: prepare|record|answer|report); "
     "ivy_visualize (mode: dependencies|state_machine|layers|summary|requirements), "
     "ivy_patterns (mode: analyze|validate|compare|check|scaffold); "
     "ivy_quality (mode: suggestions|gate); "
@@ -472,11 +478,13 @@ _MCP_INSTRUCTIONS = (
 class StoredIndexLoad:
     """The state of this process's load of its stored indexes, shared across threads.
 
-    One of four states: ``not_started`` (no load was asked for: a state built
-    without ``prewarm()``), ``loading`` (since a monotonic time), ``loaded``, or
-    ``failed`` (with the error text). ``ended`` is set when a load ends, loaded
-    or failed. Builds wait on it while it reads loading; readers take a
-    ``snapshot()``.
+    One of five states: ``not_started`` (no load was asked for: a state built
+    without ``prewarm()``), ``deferred`` (the start read every manifest, each
+    stored index can vouch, and the load waits for the first call that needs
+    it), ``loading`` (since a monotonic
+    time), ``loaded``, or ``failed`` (with the error text). ``ended`` is set when
+    a load ends, loaded or failed. Builds wait on it while it reads loading;
+    readers take a ``snapshot()``.
 
     While it reads loading, the record can owe a reload: an index build that
     finished during the load asks for the stored indexes to be read again
@@ -485,6 +493,7 @@ class StoredIndexLoad:
     """
 
     NOT_STARTED = "not_started"
+    DEFERRED = "deferred"
     LOADING = "loading"
     LOADED = "loaded"
     FAILED = "failed"
@@ -498,14 +507,38 @@ class StoredIndexLoad:
         self._reload_owed = False
         self.ended = threading.Event()
 
+    def mark_deferred(self) -> None:
+        """Record that the start checked the stored indexes and loaded none."""
+        with self._guard:
+            self._state = self.DEFERRED
+
     def mark_loading(self) -> None:
         """Record that a load has started now."""
         with self._guard:
-            self._state = self.LOADING
-            self._loading_since = time.monotonic()
-            self._failure = None
-            self._reload_owed = False
-            self.ended.clear()
+            self._begin_holding_guard()
+
+    def start_if_deferred(self) -> bool:
+        """Record that a deferred load starts now, if the record reads deferred.
+
+        Atomic: of several callers that find the record deferred, one alone
+        turns it loading.
+
+        Returns:
+            True when the record read deferred and now reads loading.
+        """
+        with self._guard:
+            if self._state != self.DEFERRED:
+                return False
+            self._begin_holding_guard()
+            return True
+
+    def _begin_holding_guard(self) -> None:
+        # The start of a load; the caller holds the guard.
+        self._state = self.LOADING
+        self._loading_since = time.monotonic()
+        self._failure = None
+        self._reload_owed = False
+        self.ended.clear()
 
     def mark_loaded(self) -> None:
         """Record that the load ended with the stored indexes loaded."""
@@ -613,9 +646,10 @@ class StoredIndexLoad:
         """Return the record's state for readers.
 
         Returns:
-            ``{"state": "not_started"}``, ``{"state": "loading", "seconds": s}``
-            (seconds since the load started, one decimal), ``{"state":
-            "loaded"}`` or ``{"state": "failed", "error": text}``.
+            ``{"state": "not_started"}``, ``{"state": "deferred"}``,
+            ``{"state": "loading", "seconds": s}`` (seconds since the load
+            started, one decimal), ``{"state": "loaded"}`` or ``{"state":
+            "failed", "error": text}``.
         """
         with self._guard:
             if self._state == self.LOADING and self._loading_since is not None:
@@ -628,14 +662,17 @@ class StoredIndexLoad:
             return {"state": self._state}
 
 
+# What ivy_status says of a stored-index load a start deferred.
+DEFERRED_LOAD_TEXT = "not loaded yet: loads at the first call that needs it"
+
 # How long a tool call waits, polling on the event loop, for the stored-index load to
 # end, or for a model or graph build it starts or finds running, during the load or
 # after it; the build runs on past the answer. Read at call time, so a test may
 # patch it.
 STORED_INDEX_LOAD_WAIT_SECONDS = 5.0
 
-# get_model_status()'s "waiting_for" value while the stored indexes load: a queued status
-# carrying it waits for the stored-index load, not for another build's lock.
+# get_model_status()'s "waiting_for" value while the stored indexes load: a queued
+# status carrying it waits for the stored-index load, not for another build's lock.
 WAITING_FOR_STORED_INDEX_LOAD = "stored_index_load"
 
 
@@ -686,6 +723,227 @@ def failure_past_its_cooldown(status: dict) -> bool:
     )
 
 
+def _manifest_stamps(root: str) -> dict[str, tuple[int, int, int]]:
+    """Look at each protocol's manifest: one stat each, and nothing is read.
+
+    Args:
+        root: The workspace root.
+
+    Returns:
+        By protocol, what tells one manifest from the next that takes its place. A
+        protocol without a manifest is left out.
+    """
+    from ivy_lsp.core.workspace.context import protocol_directories
+
+    stamps = {}
+    for folder in protocol_directories(root):
+        try:
+            found = os.stat(os.path.join(stored_index_path(folder), "manifest.json"))
+        except OSError:
+            continue
+        protocol = os.path.basename(folder)
+        stamps[protocol] = (found.st_mtime_ns, found.st_ino, found.st_size)
+    return stamps
+
+
+def _a_later_load_may_take(root: str, protocol: str) -> bool:
+    """Say whether a protocol without a loaded index may have one all the same.
+
+    Its manifest may have appeared since, may be gone while a build puts the next
+    index in place, or may not have been readable just then. It has none when its
+    manifest is refused, as is the one that this process's own model build leaves for
+    a protocol without an index (``write_protocol_models``), and when a load or a
+    build finds no source of it.
+
+    Args:
+        root: The workspace root.
+        protocol: The protocol's name.
+    """
+    from ivy_lsp.core.workspace.context import (
+        build_finds_sources,
+        read_manifest,
+        scan_for_ivy_sources,
+        stored_index_refusal,
+    )
+
+    folder = os.path.join(root, "protocol-testing", protocol)
+    manifest = read_manifest(stored_index_path(folder))
+    if manifest is not None and stored_index_refusal(manifest, protocol) is not None:
+        return False
+    return any(scan_for_ivy_sources(folder)) and build_finds_sources(folder, root)
+
+
+@dataclass
+class KeptIndex(ProtocolIndex):
+    """An index in use that the last load went without, or could not compare.
+
+    The look before a call loads the stored indexes again once that can change.
+    """
+
+    #: Whether a closed folder kept that load from every file that the protocol has in
+    #: it (:func:`_sources_are_hidden`).
+    hidden: bool = False
+
+
+def _sources_are_hidden(index: ProtocolIndex) -> bool:
+    """Say whether a closed folder is why no file of an index can be looked at.
+
+    Nothing then says whether they changed. A file that is missing from a folder that
+    can be entered is gone, and hides nothing.
+    """
+    protocol_dir = os.path.dirname(index.index_dir)
+    hidden = False
+    for name in index.manifest.get("files", {}):
+        try:
+            os.stat(os.path.join(protocol_dir, name))
+        except PermissionError:
+            hidden = True
+        except (OSError, ValueError):  # ValueError: a name that no disk can hold
+            continue
+        else:
+            return False
+    return hidden
+
+
+def _a_marker_is_hidden(workspace_root: str) -> bool:
+    """Say whether a marker may not be read, so that what it excludes is unknown."""
+    for marker in faulty_markers(workspace_root):
+        try:
+            open(os.path.join(workspace_root, marker)).close()
+        except PermissionError:
+            return True
+        except OSError:
+            continue
+    return False
+
+
+def _staleness_beside_hidden_files(
+    before: StalenessInfo, now: StalenessInfo, index: ProtocolIndex, root: str
+) -> StalenessInfo:
+    """Take the staleness of an index whose own files a closed folder hides.
+
+    *now* counts each hidden file as gone, so the one from *before* stands. Two things
+    that are known without them outrank it: a file that the index was built from and
+    that is not there, as a folder that can be entered says, and other excluded
+    folders. Neither counts while the index's own protocol folder is closed, through
+    which each file is looked up. Other excluded folders do not count either while any
+    marker of the workspace *root* may not be read.
+
+    Two changes do not count until the folder opens, though they can be seen: an edit
+    of an included file of another protocol or of the library, and the end of what
+    outranked, as when the missing file is back. *before* is then the raised one.
+    """
+    if now.reason is not None and not _a_marker_is_hidden(root):
+        return now
+    protocol_dir = os.path.dirname(index.index_dir)
+    for name in vouched_files(index.manifest):
+        try:
+            os.stat(os.path.join(protocol_dir, name))
+        except (FileNotFoundError, NotADirectoryError):
+            return now
+        except (OSError, ValueError):  # ValueError: a name that no disk can hold
+            continue
+    return before
+
+
+def _a_missing_file_is_back(index: ProtocolIndex) -> bool:
+    """Say whether a file that the load of an index did not find is there now."""
+    protocol_dir = os.path.dirname(index.index_dir)
+    return any(
+        change.reason == "removed"
+        and os.path.exists(os.path.join(protocol_dir, change.rel_path))
+        for change in index.staleness.file_changes
+    )
+
+
+def _kept(index: ProtocolIndex, staleness: StalenessInfo, hidden: bool) -> KeptIndex:
+    return KeptIndex(**vars(index) | {"staleness": staleness, "hidden": hidden})
+
+
+def keep_what_was_not_loaded(
+    in_use: Any, loaded: Any, moved: Iterable[str] = ()
+) -> list[str]:
+    """Keep an index in use that a new load went without, if a later one may take it.
+
+    A manifest that is gone, as while a build puts the next index in place, or that
+    cannot be read just now says nothing against the copy from before. That one is
+    compared with its sources again, by the rule of every load. The files that count
+    are those it was built from, the included ones of other protocols and of the
+    library among them. When a tenth or more of them changed or are gone, or the
+    excluded folders changed, it reads ``stale_major``, and the next model of the
+    protocol is made from the sources; it stays in use even then, so that a call
+    without a protocol keeps its scope. With fewer such files it reads ``stale_minor``
+    and gives the model without those changes. A new ``.ivy`` file is no change of
+    them: its model lacks the file until the next build.
+
+    While no file of the protocol that an index holds can be looked at, and a closed
+    folder is why for at least one, nothing says whether they changed, whether the load
+    took the index again or not. It then keeps the staleness it had. Only when the
+    excluded folders are known to have changed, or a file to be gone, does it take that
+    of the load, by the rule above, which counts the hidden files as gone too. It gives
+    the model whatever that is (:meth:`McpServerState._context_to_build_from`).
+
+    Nothing is kept when the load took another folder for the workspace.
+
+    Args:
+        in_use: The ``WorkspaceContext`` from before.
+        loaded: The new one. It receives each index that is kept.
+        moved: Protocols, with or without an index in use, whose manifest brought the
+            load.
+
+    Returns:
+        The protocols without the index on disk that a later load may take.
+    """
+    from ivy_lsp.core.workspace.context import WorkspaceContext
+
+    for protocol, index in list(loaded.protocol_indexes.items()):
+        before = in_use.protocol_indexes.get(protocol)
+        if index is before or not _sources_are_hidden(index):
+            continue
+        staleness = index.staleness
+        # A newer index than the one from before has no staleness but this load's.
+        if before and before.manifest == index.manifest:
+            staleness = _staleness_beside_hidden_files(
+                before.staleness, staleness, index, loaded.workspace_root
+            )
+        loaded.protocol_indexes[protocol] = _kept(index, staleness, hidden=True)
+        logger.warning(
+            "[MCP-INDEX] A closed folder below %s hides the files of its stored index, "
+            "which stays in use (%s)",
+            os.path.dirname(index.index_dir),
+            staleness.status,
+        )
+    left_out = {*in_use.protocol_indexes, *moved} - {*loaded.protocol_indexes}
+    if not left_out or loaded.workspace_root != in_use.workspace_root:
+        return []
+    later = [
+        protocol
+        for protocol in sorted(left_out)
+        if _a_later_load_may_take(loaded.workspace_root, protocol)
+    ]
+    for protocol in later:
+        if protocol in in_use.protocol_indexes:
+            index = in_use.protocol_indexes[protocol]
+            hidden = _sources_are_hidden(index)
+            staleness = WorkspaceContext._check_staleness(
+                index.manifest, os.path.dirname(index.index_dir)
+            )
+            if hidden:
+                staleness = _staleness_beside_hidden_files(
+                    index.staleness, staleness, index, loaded.workspace_root
+                )
+            loaded.protocol_indexes[protocol] = _kept(index, staleness, hidden)
+            loaded.index_refusals.pop(protocol, None)
+            logger.warning(
+                "[MCP-INDEX] The stored index of %s could not be loaded; the copy "
+                "from before stays in use (%s%s)",
+                protocol,
+                staleness.status,
+                "; a closed folder hides its files" if hidden else "",
+            )
+    return later
+
+
 # ---------------------------------------------------------------------------
 # McpServerState — replaces the nonlocal closures formerly in start_mcp()
 # ---------------------------------------------------------------------------
@@ -724,11 +982,12 @@ class McpServerState:
         self._REQ_GRAPH_COOLDOWN = _cfg.req_graph_cooldown
 
         # Lazy SemanticModel (via LazyAsyncBuilder)
-        # The builder owns the build thread; the timeout is a reporting deadline. The token
-        # strings are literals HERE because the plugin's TestReadinessTokensMatchTheEngine
-        # requires them verbatim in this file. ``lambda`` keeps ``self._build_model`` late-bound.
-        # Both builders queue on the process-wide build lock (``gate``), so one build runs at a
-        # time; a build's deadline clock and generation start when it gets the lock (32 r3, 68).
+        # The builder owns the build thread; the timeout is a reporting deadline. The
+        # token strings are literals HERE because the plugin's
+        # TestReadinessTokensMatchTheEngine requires them verbatim in this file.
+        # ``lambda`` keeps ``self._build_model`` late-bound. Both builders queue on the
+        # process-wide build lock (``gate``), so one build runs at a time; a build's
+        # deadline clock and generation start when it gets the lock (32 r3, 68).
         self._model_builder: LazyAsyncBuilder[Any] = LazyAsyncBuilder(
             lambda: self._build_model(),
             timeout=self._MODEL_BUILD_TIMEOUT,
@@ -784,19 +1043,46 @@ class McpServerState:
         # Include resolution
         self._resolver = resolver
         self._include_paths = include_paths or []
-        self._effective_exclude_dirs = DEFAULT_EXCLUDE_DIRS | exclude_dirs
-        # Configured excludes only (DEFAULT_EXCLUDE_DIRS are basenames the walk
-        # already prunes); trailing separators stripped, as the resolver does.
-        self._exclude_paths = tuple(sorted(p.rstrip(os.sep) for p in exclude_dirs))
+        # Configured excludes only (every walk already prunes the names in
+        # DEFAULT_EXCLUDE_DIRS), in the form the resolver writes them.
+        self._exclude_paths = tuple(sorted(excluded_in_one_form(exclude_dirs, root)))
 
-        # Stdlib modules — populated after construction via discover_stdlib_modules()
-        self.discovered_stdlib: frozenset[str] = frozenset()
-
-        # Workspace context — set after build_tool_context() by start_mcp()
-        self.workspace_context: Any = None
+        # The tool context that build_tool_context() made. From then on it holds the
+        # workspace context, which start_mcp() sets after it.
+        self._tool_context: ToolContext | None = None
+        self._own_workspace_context: Any = None
         # The load that sets it: prewarm() and start_mcp's synchronous path record it,
         # and the model and graph builds wait while it reads loading.
         self.stored_index_load = StoredIndexLoad()
+        # The tool context a deferred start's first-use load hands the context to,
+        # set by prewarm().
+        self._load_target: ToolContext | None = None
+        # A loaded copy of the stored indexes, and the manifests that were read and
+        # brought nothing newer than it. They say nothing of another copy: an index
+        # build of this process may put one in use that it loaded before them.
+        self._seen_manifests: tuple[Any, dict[str, tuple[int, int, int]]] = (None, {})
+        self._stored_index_look = threading.Lock()
+
+    @property
+    def workspace_context(self) -> Any:
+        """The loaded stored indexes, or ``None``; the model and graph builds read them.
+
+        Its tool context's own, once there is one: what ``ivy_index`` loads into that
+        after a build is what the next model and graph are made from. That assignment
+        and both builds hold the build lock. The one of a look before a tool call
+        (:meth:`follow_workspace_files`) does not, and supersedes a build that runs.
+        """
+        if self._tool_context is None:
+            return self._own_workspace_context
+        return self._tool_context.workspace_context
+
+    @workspace_context.setter
+    def workspace_context(self, value: Any) -> None:
+        """Set the loaded stored indexes, for the tools and the builds alike."""
+        if self._tool_context is None:
+            self._own_workspace_context = value
+        else:
+            self._tool_context.workspace_context = value
 
     # --- File finding ---
 
@@ -806,13 +1092,17 @@ class McpServerState:
         """Find .ivy files respecting workspace include/exclude paths.
 
         When include_paths is set, walks only those subdirectories instead
-        of scanning the entire workspace tree and post-filtering.
+        of scanning the entire workspace tree and post-filtering. A file that
+        a walk meets where the link of a protocol's folder leads is named by
+        its place below the link.
 
         Args:
             search_root: Root directory to search from.
             extra_paths: Additional relative paths to include in the scan
                 regardless of workspace include_paths settings.
         """
+        # Named from the workspace root, whichever folder a walk starts in.
+        excluded = [os.path.join(self.root, path) for path in self._exclude_paths]
         if self._include_paths or extra_paths:
             all_paths = list(self._include_paths) if self._include_paths else []
             if extra_paths:
@@ -822,9 +1112,7 @@ class McpServerState:
                 for ip in all_paths:
                     sub = os.path.join(search_root, ip)
                     if os.path.isdir(sub):
-                        for rel in _find_ivy_files_raw(
-                            sub, self._effective_exclude_dirs
-                        ):
+                        for rel in _find_ivy_files_raw(sub, excluded):
                             results.append(os.path.join(ip, rel))
                 if not results and self._include_paths:
                     logger.warning(
@@ -832,8 +1120,10 @@ class McpServerState:
                         self._include_paths,
                         search_root,
                     )
-                return sorted(set(results))
-        return _find_ivy_files_raw(search_root, self._effective_exclude_dirs)
+                found = sorted(set(results))
+                return named_by_place(found, search_root, self._exclude_paths)
+        found = _find_ivy_files_raw(search_root, excluded)
+        return named_by_place(found, search_root, self._exclude_paths)
 
     def find_ivy_files_cached(self, search_root: str) -> list[str]:
         """Return cached file list, building on first call."""
@@ -848,7 +1138,7 @@ class McpServerState:
     # --- Basename cache ---
 
     def get_basename_cache(self) -> dict[str, list[str]]:
-        """Build (or return cached) basename->[relative_paths] map for all .ivy files."""
+        """Build (or return cached) basename->[relative_paths] map of all .ivy files."""
         return self._basename_cache_obj.get()
 
     def make_resolve_callback(self):
@@ -889,6 +1179,7 @@ class McpServerState:
         Returns:
             The semantic model, or ``None`` when it is not ready.
         """
+        self.start_load_if_deferred()
         if self.stored_index_load.is_loading():
             return await self._get_within_stored_index_load_wait(self._model_builder)
         return await self._model_builder.get()
@@ -937,10 +1228,10 @@ class McpServerState:
 
     @staticmethod
     async def _get_within_stored_index_load_wait(builder: LazyAsyncBuilder) -> Any:
-        # Both calls poll on the event loop. The first requests a build if none is queued or
-        # running (during the load, it queues behind the load) and returns at once; the
-        # second waits on that build up to the bound and returns as soon as it ends,
-        # with its value or None.
+        # Both calls poll on the event loop. The first requests a build if none is
+        # queued or running (during the load, it queues behind the load) and returns at
+        # once; the second waits on that build up to the bound and returns as soon as it
+        # ends, with its value or None.
         value = await builder.get_or_wait(0)
         if value is not None:
             return value
@@ -964,6 +1255,28 @@ class McpServerState:
         """
         return await self._graph_builder.get_or_wait(timeout)
 
+    def build_generations(self) -> BuildGenerations:
+        """Return what a kept tool answer is dated by: the two builds' generations.
+
+        Each builder's generation (:attr:`LazyAsyncBuilder.generation`, bumped
+        by :meth:`invalidate_caches`) and whether it holds a value, so a model
+        or graph landing after an answer read none dates it too. This process
+        builds both whole; nothing here reads inside them, so a graph reader
+        still reads only its copy.
+
+        Returns:
+            ``counters`` = (model generation, graph generation), which a run
+            must not see move; ``held`` = (model held,
+            graph held), which a cold run's own first build flips.
+        """
+        return BuildGenerations(
+            counters=(self._model_builder.generation, self._graph_builder.generation),
+            held=(
+                self._model_builder.value is not None,
+                self._graph_builder.value is not None,
+            ),
+        )
+
     def invalidate_caches(self) -> None:
         """Reset all cached models and file lists.
 
@@ -981,25 +1294,174 @@ class McpServerState:
             self._basename_cache_obj.invalidate()
 
     def follow_workspace_files(self) -> None:
-        """Bring this process's workspace files to the disk, before a tool call.
+        """Bring this process's files and stored indexes to the disk, before a call.
 
-        The resolver looks at the folders its last walk read and, only when
+        First it loads an index that a Language Server, a shell or another session
+        built since (:meth:`_follow_stored_indexes`).
+
+        Then the resolver looks at the folders its last walk read and, only when
         one moved, reads the files again. A file added or removed then also
         drops the cached file walk and the basename map, so a whole-model or
         directory reading counts what the resolver lists. The model and the
         requirement graph are kept: this process builds them whole, and
-        rebuilds them after an ``ivy_index``.
+        rebuilds them after an index build.
         """
+        self._follow_stored_indexes()
         if self._resolver is None:
             return
         refresh = self._resolver.refresh_if_moved()
         if refresh is not None and (refresh.added or refresh.removed):
             self._drop_file_caches()
 
+    def _follow_stored_indexes(self) -> None:
+        """Load the stored indexes again when the disk holds another one.
+
+        A look at each protocol's manifest, which is what vouches for an index and
+        takes its place last. Only one that moved or appeared since the last look is
+        read. With the new copy, the model and the graph made from the old one are
+        dropped, as after this process's own build; a call that needs them requests
+        them. A build of several protocols elsewhere can bring this once for each of
+        them, as this process's own build of all does.
+
+        Two more things bring a load, each a look at files and no reading. One is a
+        closed folder that can be entered again, when it was why the last load could
+        look at no file that the protocol has in its index; until then only another
+        manifest brings a load of that index. The other is a file that the last load
+        missed and that is there again. An edit alone brings none.
+
+        An index that cannot be loaded now leaves the one in use, and the next call
+        looks at it again: its manifest is gone, as while a build puts the next in
+        place, or cannot be read. The same holds for all of them when the load
+        raises. One that is refused goes; so does, at the next reload, one whose
+        protocol has no source any more. A copy kept while its manifest is gone, that
+        is not out of date and holds no model, goes too once this process builds the
+        model: that writes a manifest which every load refuses
+        (``write_protocol_models``).
+
+        The look is at the folder that the load took for the workspace. It can be
+        another than this server's root; no load then takes the indexes below the
+        root.
+
+        Nothing is loaded before the first call that needs the stored indexes, nor
+        after a first load that failed, and no build lock is taken: a build that runs
+        is superseded. A second caller waits for the first one's load.
+        """
+        with self._stored_index_look:
+            in_use = self.workspace_context
+            if in_use is None:
+                return
+            seen_with, seen = self._seen_manifests
+            if seen_with is not in_use:
+                seen = {}
+            stamps = _manifest_stamps(in_use.workspace_root)
+            moved = self._other_indexes(in_use, stamps, seen)
+            if not moved:
+                self._seen_manifests = (in_use, stamps)
+                return
+            try:
+                from ivy_lsp.core.workspace.context import WorkspaceContext
+
+                loaded = WorkspaceContext.load(self.root)
+            except Exception:
+                logger.warning(
+                    "[MCP-INDEX] The stored indexes could not be loaded again, for "
+                    "%s; the copy from before stays in use, and the next call "
+                    "tries again",
+                    ", ".join(moved),
+                    exc_info=True,
+                )
+                return
+            for protocol in keep_what_was_not_loaded(in_use, loaded, moved):
+                # Not seen yet: the next call looks at it again.
+                stamps.pop(protocol, None)
+            # Set before the builders are dropped, so that no build which read the
+            # old copy lands. An index build of this process may have put another
+            # copy in use meanwhile: the next call compares that one.
+            if self.workspace_context is in_use:
+                self.workspace_context = loaded
+            self._seen_manifests = (loaded, stamps)
+            self.invalidate_caches()
+            logger.info(
+                "[MCP-INDEX] Loaded the stored indexes again, for %s",
+                ", ".join(moved),
+            )
+
+    @staticmethod
+    def _other_indexes(
+        in_use: Any,
+        stamps: dict[str, tuple[int, int, int]],
+        seen: dict[str, tuple[int, int, int]],
+    ) -> list[str]:
+        # The protocols to load again: the index on disk is another than the one in
+        # use, or that one can be compared with its sources now, as it could not be. It
+        # is not another after this process's own index build, which loads what it
+        # wrote. A manifest that cannot be read leaves *stamps*, so that the next call
+        # reads it again.
+        from ivy_lsp.core.workspace.context import read_manifest
+
+        moved = []
+        for protocol, index in in_use.protocol_indexes.items():
+            if isinstance(index, KeptIndex) and index.hidden:
+                if not _sources_are_hidden(index):
+                    stamps.pop(protocol, None)
+                    moved.append(protocol)
+            elif _a_missing_file_is_back(index):
+                stamps.pop(protocol, None)
+                moved.append(protocol)
+        for protocol, stamp in list(stamps.items()):
+            index = in_use.protocol_indexes.get(protocol)
+            # One that was kept without its manifest is compared once that is back, and
+            # not while its sources are hidden.
+            kept = isinstance(index, KeptIndex) and not index.hidden
+            if seen.get(protocol) == stamp and not kept:
+                continue
+            folder = os.path.join(in_use.workspace_root, "protocol-testing", protocol)
+            manifest = read_manifest(stored_index_path(folder))
+            if manifest is None:
+                del stamps[protocol]
+            elif index is None:
+                if _a_later_load_may_take(in_use.workspace_root, protocol):
+                    moved.append(protocol)
+            elif kept or manifest != index.manifest:
+                moved.append(protocol)
+        return moved
+
+    def _context_to_build_from(self) -> Any:
+        """Give the stored indexes as the model and the graph are made from them.
+
+        An index that reads ``stale_major`` is passed over for the sources of its
+        protocol. While a closed folder hides those, the index is all there is, so it
+        passes here for one that is a little out of date.
+
+        Returns:
+            :attr:`workspace_context`, or a copy of it with those indexes.
+        """
+        context = self.workspace_context
+        hidden = {
+            protocol: replace(
+                index, staleness=replace(index.staleness, status="stale_minor")
+            )
+            for protocol, index in getattr(context, "protocol_indexes", {}).items()
+            if isinstance(index, KeptIndex)
+            and index.hidden
+            and index.staleness.status == "stale_major"
+        }
+        if not hidden:
+            return context
+        logger.warning(
+            "[MCP-INDEX] The model of %s is made from a stored index that is out of "
+            "date: a closed folder hides the sources",
+            ", ".join(sorted(hidden)),
+        )
+        context = copy.copy(context)
+        context.protocol_indexes = {**context.protocol_indexes, **hidden}
+        return context
+
     def _write_protocol_models(self, models):
-        # Runs on the model build's thread, from build_mcp_model's one write site. One generation
-        # check per call, before the per-protocol loop. The window between this check and the
-        # write is accepted: an invalidate() landing inside it still writes one stale model.
+        # Runs on the model build's thread, from build_mcp_model's one write site. One
+        # generation check per call, before the per-protocol loop. The window between
+        # this check and the write is accepted: an invalidate() landing inside it still
+        # writes one stale model.
         if not self._model_builder.is_current_build():
             logger.warning(
                 "SemanticModel build superseded by invalidate(); "
@@ -1012,15 +1474,24 @@ class McpServerState:
             find_ivy_files_fn=self.find_ivy_files,
         )
 
-    def _wait_for_stored_index_load(self, subject: str) -> None:
-        # Runs on a build's thread, after it took the build lock; the load never takes that
-        # lock, so the wait cannot deadlock. A record that reads not started does not wait.
+    def _wait_for_stored_index_load(self, subject: str, record_id: str) -> None:
+        # Runs on a build's thread, after it took the build lock; the load never takes
+        # that lock, so the wait cannot deadlock. A build is a first use: a deferred
+        # load starts here, before the build reads the context. A record that reads not
+        # started does not wait.
+        self.start_load_if_deferred()
         load = self.stored_index_load
         if not load.is_loading():
             return
         logger.info("[MCP-INDEX] %s build waits for the stored-index load", subject)
+        # The build's job record (*record_id*) reads queued while it waits. One
+        # build of a builder runs at a time, so the record of that id is this build's.
+        progress.update(
+            record_id, phase="queued", detail="waiting for the stored-index load"
+        )
         started = time.monotonic()
         ended = load.wait_until_not_loading()
+        progress.update(record_id, phase="running", detail=None)
         logger.info(
             "[MCP-INDEX] %s build waited %.1f s for the stored-index load, which %s",
             subject,
@@ -1029,15 +1500,13 @@ class McpServerState:
         )
 
     def _build_model(self):
-        self._wait_for_stored_index_load("SemanticModel")
+        self._wait_for_stored_index_load("SemanticModel", self._model_builder.record_id)
         return build_mcp_model(
-            workspace_context=self.workspace_context,
+            workspace_context=self._context_to_build_from(),
             root=self.root,
-            include_paths=self._include_paths,
-            exclude_dirs=self._effective_exclude_dirs,
+            exclude_dirs=self._exclude_paths,
             resolver=self._resolver,
             find_ivy_files_fn=self.find_ivy_files_cached,
-            stdlib_modules=self.discovered_stdlib,
             write_model_fn=self._write_protocol_models,
             stored_index_load_error=self.stored_index_load.snapshot().get("error"),
         )
@@ -1053,16 +1522,19 @@ class McpServerState:
         Returns:
             The requirement graph, or ``None`` when it is not ready.
         """
+        self.start_load_if_deferred()
         if self.stored_index_load.is_loading():
             return await self._get_within_stored_index_load_wait(self._graph_builder)
         return await self._graph_builder.get()
 
     def _populate_semantic_model_from_graph(self, graph: Any) -> None:
-        """Mirror RequirementGraph nodes and edges into the SemanticModel.
+        """Mirror RequirementGraph nodes into the SemanticModel.
 
         The RequirementGraph bridges domain-specific extraction data into the
         unified SemanticModel so that both models stay consistent.  This
-        function only *adds* to the SemanticModel, never replaces it.
+        function only *adds* to the SemanticModel, never replaces it.  The
+        graph's edges stay in the graph: the semantic model's only edges are
+        calls.
 
         If the SemanticModel has not been built yet, this is a no-op.  So is it
         for a graph build that ``invalidate()`` superseded: that landing is stored
@@ -1083,19 +1555,6 @@ class McpServerState:
             return
 
         try:
-            from ivy_lsp.core.analysis.requirement_graph import EdgeType
-            from ivy_lsp.core.semantic.edges import SemanticEdgeType
-
-            # Map RequirementGraph EdgeType -> SemanticEdgeType
-            _edge_type_map = {
-                EdgeType.READS: SemanticEdgeType.READS,
-                EdgeType.WRITES: SemanticEdgeType.WRITES,
-                EdgeType.CONSTRAINS: SemanticEdgeType.CONSTRAINS,
-                EdgeType.DEPENDS_ON: SemanticEdgeType.DEPENDS_ON,
-                EdgeType.PROPAGATED_FROM: SemanticEdgeType.PROPAGATED_FROM,
-                EdgeType.COVERS: SemanticEdgeType.COVERS,
-            }
-
             model = self.semantic_model
 
             # Add nodes: requirements, actions, state vars, properties
@@ -1108,24 +1567,12 @@ class McpServerState:
             for prop in graph.properties.values():
                 model.add_node(prop)
 
-            # Add edges, translating EdgeType -> SemanticEdgeType
-            for src, etype, dst in graph.edges:
-                sem_etype = _edge_type_map.get(etype)
-                if sem_etype is not None:
-                    model.add_edge(src, sem_etype, dst)
-                else:
-                    logger.debug(
-                        "Unmapped edge type %s in requirement graph; skipping",
-                        etype,
-                    )
-
             logger.info(
                 "Bridged requirement graph into SemanticModel: "
-                "%d requirements, %d actions, %d state vars, %d edges",
+                "%d requirements, %d actions, %d state vars",
                 len(graph.requirements),
                 len(graph.actions),
                 len(graph.state_vars),
-                len(graph.edges),
             )
         except Exception:
             logger.warning(
@@ -1134,15 +1581,16 @@ class McpServerState:
             )
 
     def _build_requirement_graph(self):
-        self._wait_for_stored_index_load("RequirementGraph")
+        self._wait_for_stored_index_load(
+            "RequirementGraph", self._graph_builder.record_id
+        )
         return build_requirement_graph(
             root=self.root,
             ivy_files=self.find_ivy_files_cached(self.root),
             resolver=self._resolver,
             include_paths=self._include_paths,
-            exclude_dirs=self._effective_exclude_dirs,
-            enrichment_adapter=getattr(self, "_enrichment", None),
-            workspace_context=self.workspace_context,
+            exclude_dirs=self._exclude_paths,
+            workspace_context=self._context_to_build_from(),
             find_ivy_files_cached_fn=self.find_ivy_files_cached,
             populate_semantic_model_fn=self._populate_semantic_model_from_graph,
         )
@@ -1171,151 +1619,121 @@ class McpServerState:
         return _ServerProxy(
             indexer=_IndexerProxy(requirement_graph=graph),
             workspace_root=self.root,
+            exclude_paths=self._exclude_paths,
         )
 
     # --- Pre-warming ---
 
     def prewarm(self, tool_context: ToolContext | None = None) -> None:
-        """Load workspace context and pre-warm model/graph in background thread.
+        """Check the stored indexes at start, and pre-warm only when one is owed.
 
-        The workspace context load is always deferred here (rather than running
-        synchronously in start_mcp) so that the MCP stdio transport can begin
-        accepting messages immediately.  Claude Code's MCP connection timeout
-        is 30 s, but indexing 5+ protocols can take 50+ s.
+        Every manifest is read first. When each stored index can vouch and both
+        pre-warm options are off, nothing more runs: the load record reads
+        ``deferred``, and the stored indexes load at the first call that needs
+        them. A fault pre-warms both stages, whatever the options say; otherwise
+        either option on loads the indexes and builds its stage. A pre-warm runs in
+        a background thread (rather than synchronously in start_mcp) so that the
+        MCP stdio transport can begin accepting messages immediately: Claude
+        Code's MCP connection timeout is 30 s, but indexing 5+ protocols can take
+        50+ s.
 
         Args:
             tool_context: If provided, workspace_context will be set on both
                 this McpServerState and the ToolContext once loading completes.
         """
+        from ivy_lsp.core.workspace.context import read_stored_manifests
+
+        # The first call's load after a deferred start hands the context here too.
+        self._load_target = tool_context
         _cfg = get_config()
         _prewarm_model = _cfg.prewarm_model
         _prewarm_graph = _cfg.prewarm_graph
 
+        try:
+            faults = stored_index_faults(read_stored_manifests(self.root))
+        except Exception as exc:
+            logger.warning(
+                "[MCP-INDEX] The start-time check of the stored indexes failed",
+                exc_info=True,
+            )
+            faults = {"(check)": f"{type(exc).__name__}: {exc}"}
+        if faults:
+            logger.info(
+                "[MCP-INDEX] Pre-warming: a stored index cannot vouch for this "
+                "start: %s",
+                "; ".join(f"{proto} ({why})" for proto, why in sorted(faults.items())),
+            )
+            _prewarm_model = _prewarm_graph = True
+        elif not (_prewarm_model or _prewarm_graph):
+            self.stored_index_load.mark_deferred()
+            logger.info("[INDEX-MODEL-SKIPPED] Model pre-warm not requested")
+            logger.info("[INDEX-GRAPH-SKIPPED] Graph pre-warm not requested")
+            logger.info(
+                "[MCP-PREWARM-SKIPPED] Stored indexes checked: they load at the "
+                "first call that needs them"
+            )
+            return
+
         def _prewarm_fn():
             import asyncio as _asyncio
 
-            # The record reads loading until this thread ends it, and a build waits on it:
-            # the finally ends it before Phase 2, whatever escapes before then.
-            load = self.stored_index_load
-            try:
-                # A stage that was not requested says so first, before the workspace load:
-                # the config has already decided it, and a reader of that stage's tokens
-                # then reads "off" at once rather than "building" while the load and the
-                # other stage run.
-                if not _prewarm_model:
-                    logger.info("[INDEX-MODEL-SKIPPED] Model pre-warm not requested")
-                if not _prewarm_graph:
-                    logger.info("[INDEX-GRAPH-SKIPPED] Graph pre-warm not requested")
+            # A stage that was not requested says so first, before the workspace load:
+            # the config has already decided it, and a reader of that stage's tokens
+            # then reads "off" at once rather than "building" while the load and the
+            # other stage run.
+            if not _prewarm_model:
+                logger.info("[INDEX-MODEL-SKIPPED] Model pre-warm not requested")
+            if not _prewarm_graph:
+                logger.info("[INDEX-GRAPH-SKIPPED] Graph pre-warm not requested")
 
-                # --- Phase 1: load workspace context (must run before model/graph) ---
-                def _publish() -> None:
-                    # Runs under the record's lock as the load ends: assignments only.
-                    self.workspace_context = ws_ctx
-                    if tool_context is not None:
-                        tool_context.workspace_context = ws_ctx
-                        tool_context.workspace_context_error = None
-
-                # An index build that finished during the load owes a reload: the stored
-                # indexes are read again, the newer index on disk winning, while one is owed,
-                # whether the read before it loaded or failed. Only the final context reaches
-                # the holders, as the record ends.
-                ws_ctx: Any = None
-                protocols: list[str] | None = None
-                loaded = False
-                reloaded = False
-                while True:
-                    try:
-                        from ivy_lsp.core.workspace.context import WorkspaceContext
-
-                        ws_ctx = WorkspaceContext.load(self.root)
-                        protocols = (
-                            ws_ctx.list_protocols() if ws_ctx.has_index() else None
-                        )
-                        if reloaded:
-                            # Every build waits for the load, so none has read a context yet:
-                            # only the file caches go. Invalidating a builder would discard a
-                            # build that took the build lock during the load and waits on it.
-                            self._drop_file_caches()
-                        # Handing the context to its holders is part of the load: a raise
-                        # here ends the record failed with its error, and Phase 2 still runs.
-                        if load.mark_loaded_unless_reload_owed(_publish):
-                            loaded = True
-                            break
-                    except Exception as exc:
-                        logger.warning(
-                            "[MCP-INDEX] WorkspaceContext loading failed",
-                            exc_info=True,
-                        )
-                        error = f"{type(exc).__name__}: {exc}"
-                        if tool_context is not None:
-                            tool_context.workspace_context_error = error
-                        if load.mark_failed_unless_reload_owed(error):
-                            break
-                    reloaded = True
-                    logger.info(
-                        "[MCP-INDEX] An index build finished during the stored-index "
-                        "load; loading the stored indexes again"
-                    )
-                # Only after the load ended loaded, and outside the load's except: nothing
-                # here can turn a loaded record failed.
-                if loaded:
-                    if protocols is not None:
-                        logger.info(
-                            "[MCP-INDEX] Loaded offline index for: %s",
-                            ", ".join(protocols),
-                        )
-                    else:
-                        logger.info("[MCP-INDEX] No offline indexes found")
-            finally:
-                if load.is_loading():
-                    load.mark_failed(
-                        "the pre-warm thread stopped before the stored-index load ended"
-                    )
+            # --- Phase 1: load workspace context (must run before model/graph) ---
+            self._load_stored_indexes(tool_context, "the pre-warm thread")
 
             # --- Phase 2: pre-warm model and graph ---
             #
-            # The bracketed tokens below are READINESS SENTINELS: panther-ivy-plugin's hooks
-            # (mcp/indexing-ready.py, mcp/indexing-wait.py) poll this log for them to decide
-            # whether a semantic model exists. One token asserts ONE outcome -- a token logged
-            # on both success and failure cannot be read, and its consumers end up matching
-            # message prose they do not own. Three levels:
-            #   start   [INDEX-PREWARM]                     a stage/the thread is starting
+            # The bracketed tokens below are READINESS SENTINELS: panther-ivy-plugin's
+            # hooks (mcp/indexing-ready.py, mcp/indexing-wait.py) poll this log for them
+            # to decide whether a semantic model exists. One token asserts ONE outcome:
+            # a token logged on both success and failure cannot be read, and its
+            # consumers end up matching message prose they do not own. Three levels:
+            #   start   [INDEX-PREWARM]  a stage/the thread is starting
             #   stage   [INDEX-{MODEL,GRAPH}-{READY,FAILED,DEADLINE,LATE,SKIPPED}]
-            #           a reached stage ends in READY, in FAILED, or in DEADLINE followed later
-            #           by LATE + READY or by FAILED. The builders log DEADLINE, LATE, FAILED
-            #           and the READY of a late landing from their own threads. A stage that
-            #           was not requested logs SKIPPED once, at the thread's start (above,
-            #           before the workspace load), and nothing else.
-            #   thread  [MCP-PREWARM-{SKIPPED,DONE,FAILED}]  exactly one per run; LATE and READY
-            #           may follow it (a build's timeout is a reporting deadline, not a kill)
-            # A stage is "past its deadline" ONLY when that build's DEADLINE was logged: a build
-            # another caller started is waited on like one the pre-warm started.
-            # Keep every token a string LITERAL ending in "]": consumers grep for them and
-            # match by substring, so the bracket is what keeps one token from matching inside
-            # another. Pinned by tests/test_mcp_prewarm_sentinels.py and by the plugin's
-            # parity test.
-            if not (_prewarm_model or _prewarm_graph):
-                logger.info("[MCP-PREWARM-SKIPPED] Workspace loaded (prewarm disabled)")
-                return
-
+            #           a reached stage ends in READY, in FAILED, or in DEADLINE
+            #           followed later by LATE + READY or by FAILED. The builders log
+            #           DEADLINE, LATE, FAILED and the READY of a late landing from
+            #           their own threads. A stage that was not requested logs SKIPPED
+            #           once, at the thread's start (above, before the workspace load),
+            #           and nothing else.
+            #   thread  [MCP-PREWARM-{SKIPPED,DONE,FAILED}]  exactly one per start:
+            #           SKIPPED from prewarm() itself when the start defers the load
+            #           (no thread runs), DONE or FAILED from this thread; LATE and
+            #           READY may follow it (a build's timeout is a reporting deadline,
+            #           not a kill)
+            # A stage is "past its deadline" ONLY when that build's DEADLINE was logged:
+            # a build another caller started is waited on like one the pre-warm started.
+            # Keep every token a string LITERAL ending in "]": consumers grep for them
+            # and match by substring, so the bracket is what keeps one token from
+            # matching inside another. Pinned by tests/test_mcp_prewarm_sentinels.py and
+            # by the plugin's parity test.
             loop = _asyncio.new_event_loop()
             stage = ""
             failed_stages: list[str] = []
             deadline_stages: list[str] = []
 
             def _stage_outcome(stage_name: str, value: Any, builder: Any) -> bool:
-                """Classify a stage that returned; return True when it produced a value."""
+                """Classify a stage that returned; True when it produced a value."""
                 if value is None:
                     # get() answers None at once when a build another caller started is
-                    # running. Wait on it as a starter would: until it lands or its DEADLINE
-                    # is logged, so "building" below always means "past its deadline".
+                    # running. Wait on it as a starter would: until it lands or its
+                    # DEADLINE is logged, so "building" below always means "past its
+                    # deadline".
                     loop.run_until_complete(builder.wait_for_active())
                     value = builder.value
                 if value is not None:
                     return True
                 if builder.get_status().get("state") == "building":
-                    # Past its reporting deadline: the build runs on and the builder logs
-                    # LATE + READY (or FAILED) itself. Move on to the next stage.
+                    # Past its reporting deadline: the build runs on and the builder
+                    # logs LATE + READY (or FAILED) itself. Move on to the next stage.
                     deadline_stages.append(stage_name)
                 else:
                     # The builder already logged FAILED.
@@ -1337,7 +1755,8 @@ class McpServerState:
                         logger.info("[INDEX-GRAPH-READY] RequirementGraph pre-warmed")
             except Exception:
                 # Attribute the raise to its stage first: without a stage-level token a
-                # reader is left with only [INDEX-PREWARM] and takes it for "still building".
+                # reader is left with only [INDEX-PREWARM] and takes it for "still
+                # building".
                 if stage == "model":
                     logger.error("[INDEX-MODEL-FAILED] Model pre-warm raised")
                 elif stage == "graph":
@@ -1378,18 +1797,124 @@ class McpServerState:
         _prewarm_thread.start()
         logger.info("[INDEX-PREWARM] Background workspace load + pre-warming started")
 
+    def start_load_if_deferred(self) -> bool:
+        """Start the stored-index load a deferred start left to the first call.
+
+        The first caller that finds the load record
+        ``deferred`` turns it loading and starts the load on a background thread;
+        any other caller, and every call once the load has started or ended, does
+        nothing. A build or a reader then waits on this load as it waits on a
+        start's pre-warm.
+
+        Returns:
+            True when this call started the load.
+        """
+        if not self.stored_index_load.start_if_deferred():
+            return False
+        logger.info(
+            "[MCP-INDEX] Loading the stored indexes: the first call that needs them"
+        )
+        threading.Thread(
+            target=self._load_stored_indexes,
+            args=(self._load_target, "the first-use load thread"),
+            name="mcp-first-use-load",
+            daemon=True,
+        ).start()
+        return True
+
+    def _load_stored_indexes(
+        self, tool_context: ToolContext | None, thread_name: str
+    ) -> None:
+        """Load the stored indexes into this process, ending the load the record reads.
+
+        Runs on a background thread, a start's pre-warm or the first call's load
+        after a deferred start, once the record reads loading. The record reads
+        loading until this ends it, and a build waits on it; the finally ends it,
+        whatever escapes.
+
+        Args:
+            tool_context: The context whose ``workspace_context`` the load sets
+                along with this state's, or None.
+            thread_name: The thread running the load, for the failure that ends a
+                load nothing else ended.
+        """
+        load = self.stored_index_load
+        try:
+
+            def _publish() -> None:
+                # Runs under the record's lock as the load ends: assignments only.
+                self.workspace_context = ws_ctx
+                if tool_context is not None:
+                    tool_context.workspace_context = ws_ctx
+                    tool_context.workspace_context_error = None
+
+            # An index build that finished during the load owes a reload: the stored
+            # indexes are read again, the newer index on disk winning, while one is
+            # owed, whether the read before it loaded or failed. Only the final context
+            # reaches the holders, as the record ends.
+            ws_ctx: Any = None
+            protocols: list[str] | None = None
+            loaded = False
+            reloaded = False
+            while True:
+                try:
+                    from ivy_lsp.core.workspace.context import WorkspaceContext
+
+                    ws_ctx = WorkspaceContext.load(self.root)
+                    protocols = ws_ctx.list_protocols() if ws_ctx.has_index() else None
+                    if reloaded:
+                        # Every build waits for the load, so none has read a context
+                        # yet: only the file caches go. Invalidating a builder would
+                        # discard a build that took the build lock during the load and
+                        # waits on it.
+                        self._drop_file_caches()
+                    # Handing the context to its holders is part of the load: a raise
+                    # here ends the record failed with its error, and Phase 2 still
+                    # runs.
+                    if load.mark_loaded_unless_reload_owed(_publish):
+                        loaded = True
+                        break
+                except Exception as exc:
+                    logger.warning(
+                        "[MCP-INDEX] WorkspaceContext loading failed",
+                        exc_info=True,
+                    )
+                    error = f"{type(exc).__name__}: {exc}"
+                    if tool_context is not None:
+                        tool_context.workspace_context_error = error
+                    if load.mark_failed_unless_reload_owed(error):
+                        break
+                reloaded = True
+                logger.info(
+                    "[MCP-INDEX] An index build finished during the stored-index "
+                    "load; loading the stored indexes again"
+                )
+            # Only after the load ended loaded, and outside the load's except: nothing
+            # here can turn a loaded record failed.
+            if loaded:
+                if protocols is not None:
+                    logger.info(
+                        "[MCP-INDEX] Loaded offline index for: %s",
+                        ", ".join(protocols),
+                    )
+                else:
+                    logger.info("[MCP-INDEX] No offline indexes found")
+        finally:
+            if load.is_loading():
+                load.mark_failed(
+                    f"{thread_name} stopped before the stored-index load ended"
+                )
+
     # --- ToolContext construction ---
 
     def build_tool_context(self) -> ToolContext:
-        """Build a ToolContext wired to this state's methods."""
-        from ivy_lsp.core.indexer.include_resolver import discover_stdlib_modules
+        """Build a ToolContext wired to this state's methods.
 
-        self.discovered_stdlib = discover_stdlib_modules()
-
+        It also holds this state's ``workspace_context`` from here on.
+        """
         ctx = ToolContext(
             root=self.root,
             staging_dir=self.staging_dir,
-            stdlib_modules=self.discovered_stdlib,
         )
         # Wire up callables backed by this state's methods
         ctx.find_ivy_files = self.find_ivy_files_cached
@@ -1398,6 +1923,7 @@ class McpServerState:
         ctx.get_model_or_none = self.get_model_or_none
         ctx.get_model_status = self.get_model_status
         ctx.get_stored_index_load = self.stored_index_load.snapshot
+        ctx.start_stored_index_load = self.start_load_if_deferred
         ctx.owe_stored_index_reload = self.stored_index_load.owe_reload
         ctx.get_req_graph_or_none = self.get_req_graph_or_none
         ctx.get_req_graph_status = self.get_req_graph_status
@@ -1409,6 +1935,7 @@ class McpServerState:
         ctx.compiler_manager = self.compiler_manager
         ctx.invalidate_caches = self.invalidate_caches
         ctx.follow_workspace_files = self.follow_workspace_files
+        ctx.build_generations = self.build_generations
 
         # Wire up RFC service
         from ivy_lsp.core.rfc.service import RfcService
@@ -1425,6 +1952,8 @@ class McpServerState:
             offline=cfg.rfc_offline,
         )
 
+        ctx.workspace_context = self.workspace_context
+        self._tool_context = ctx
         return ctx
 
 
@@ -1438,13 +1967,11 @@ def create_mcp_app(ctx: ToolContext) -> Any:
         ctx: Shared ToolContext with workspace state and helpers.
 
     Returns:
-        A configured FastMCP instance.
+        A configured FastMCP instance, which refuses a call that names a
+        parameter its tool does not have.
     """
-    from mcp.server.fastmcp import FastMCP  # type: ignore[import-not-found]
+    from ivy_lsp.mcp.tools import DeclaredParametersMCP, register_all_tools
 
-    mcp = FastMCP("ivy-lsp", instructions=_MCP_INSTRUCTIONS)
-
-    from ivy_lsp.mcp.tools import register_all_tools
-
+    mcp = DeclaredParametersMCP("ivy-lsp", instructions=_MCP_INSTRUCTIONS)
     register_all_tools(mcp, ctx)
     return mcp

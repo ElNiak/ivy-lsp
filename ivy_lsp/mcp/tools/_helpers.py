@@ -2,30 +2,81 @@
 
 from __future__ import annotations
 
-import logging
 import os
 import re
 from dataclasses import dataclass
+from http.client import InvalidURL
+from types import SimpleNamespace
 from typing import Any, Callable, Iterable
 
-from ivy_lsp.core.indexer.include_resolver import is_excluded_path
+from ivy_lsp.core.analysis.orphan_basis import (
+    OrphanBasis,
+    orphan_basis,
+    pending_in_record,
+)
 from ivy_lsp.core.patterns import INCLUDE_RE
+from ivy_lsp.core.rfc.fetcher import (
+    FetchError,
+    MissingSourceFileError,
+    UnknownSourceError,
+)
+from ivy_lsp.core.semantic.rfc_annotations import (
+    MANIFEST_NAME_END,
+    ManifestLoadResult,
+    ManifestShapeError,
+    load_manifests,
+)
+from ivy_lsp.infra.observability import get_logger
+from ivy_lsp.infra.utils.folder_exclusion import (
+    is_excluded_path,
+    paths_in_one_form,
+    searched_folders,
+    why_not_searched,
+)
+from ivy_lsp.infra.utils.linked_folders import (
+    Links,
+    files_at_their_place,
+    linked_protocol_folders,
+    place_in_workspace,
+)
 from ivy_lsp.mcp import outcome as _outcome
-from ivy_lsp.mcp.tools import error_response, queued_waiting_for
+from ivy_lsp.mcp.tools import (
+    error_response,
+    file_not_found,
+    invalid_argument,
+    queued_waiting_for,
+)
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
-def validated_path_or_error(ctx: Any, path: str) -> tuple[str | None, dict | None]:
+def validated_path_or_error(
+    ctx: Any, path: str, tool: str, argument: str = "relative_path"
+) -> tuple[str | None, dict | None]:
     """Validate a path against the workspace root.
 
-    Returns ``(abs_path, None)`` on success, or ``(None, error_dict)``
-    when validation fails.
+    Args:
+        ctx: A tool context with ``validate_path``.
+        path: The path as the caller gave it.
+        tool: The calling tool's bare name, for the refusal's outcome.
+        argument: The tool argument's name, as the caller knows it.
+
+    Returns:
+        ``(abs_path, None)`` on success, or ``(None, error_dict)`` typed ERROR
+        ``invalid_argument`` when the path is empty or leaves the workspace root.
     """
+    if not path or not path.strip():
+        return None, invalid_argument(
+            tool,
+            f"Invalid '{argument}': it takes a path in the workspace, and none was "
+            "given.",
+        )
     try:
         return ctx.validate_path(path), None
     except ValueError as exc:
-        return None, error_response(str(exc))
+        return None, invalid_argument(
+            tool, f"Invalid '{argument}': it takes a path in the workspace. {exc}"
+        )
 
 
 def one_based_line(line: int | None) -> int:
@@ -90,69 +141,178 @@ def identifier_problem(argument: str, value: str | None) -> str | None:
     )
 
 
-def validated_identifier_or_error(argument: str, value: str | None) -> dict | None:
-    """Refuse a value that is not a protocol identifier, as an ``error_response``.
+def validated_identifier_or_error(
+    argument: str, value: str | None, tool: str
+) -> dict | None:
+    """Refuse a value that is not a protocol identifier.
 
     Args:
         argument: The tool argument's name.
         value: The value to check.
+        tool: The calling tool's bare name, for the refusal's outcome.
 
     Returns:
-        ``None`` for an identifier, else an ``error_response`` naming *argument*.
+        ``None`` for an identifier, else an error reply naming *argument*, typed
+        ERROR ``invalid_argument``.
     """
     problem = identifier_problem(argument, value)
-    return None if problem is None else error_response(problem)
+    return None if problem is None else invalid_argument(tool, problem)
 
 
 def existing_protocol_dir_or_error(
-    root: str, protocol: str
+    root: str, protocol: str, tool: str
 ) -> tuple[str | None, dict | None]:
     """Resolve an explicit ``protocol`` to its directory under ``protocol-testing/``.
 
     Args:
         root: The workspace root.
         protocol: An explicit protocol name.
+        tool: The calling tool's bare name, for the refusal's outcome.
 
     Returns:
-        ``(directory, None)``, or ``(None, error_response)`` naming ``protocol``
-        when it is not a bare identifier or names no directory.
+        ``(directory, None)``, the directory's name as :func:`listed_protocol` gives
+        it, so that a tool takes its protocol from there; or ``(None, error reply)``
+        naming ``protocol``, typed ERROR ``invalid_argument``, when it is not a bare
+        identifier or names no directory.
     """
-    err = validated_identifier_or_error("protocol", protocol)
+    err = validated_identifier_or_error("protocol", protocol, tool)
     if err is not None:
         return None, err
     proto_dir = os.path.join(root, "protocol-testing", protocol)
     if not os.path.isdir(proto_dir):
-        return None, error_response(
+        return None, invalid_argument(
+            tool,
             f"Invalid 'protocol': it names no directory under protocol-testing/ "
-            f"({protocol!r})."
+            f"({protocol!r}).",
         )
-    return proto_dir, None
+    return os.path.join(root, "protocol-testing", listed_protocol(root, protocol)), None
 
 
-def root_relative(root: str, path: str) -> str:
+def listed_protocol(root: str, protocol: str) -> str:
+    """Name a protocol as the listing of ``protocol-testing/`` spells its folder.
+
+    On a disk that ignores letter case ``QUIC`` opens the folder ``quic``, while the
+    files, the manifests and the excluded folders are known by the listed name.
+
+    Args:
+        root: The workspace root.
+        protocol: A protocol name, as the caller gave it.
+
+    Returns:
+        The folder's name as listed, or *protocol* itself when it names no folder.
+    """
+    from ivy_lsp.lsp.index_builder import listed_protocol_dir
+
+    folder = os.path.join(root, "protocol-testing", protocol)
+    return os.path.basename(listed_protocol_dir(folder))
+
+
+def listed_folder(root: str, folder: str) -> str:
+    """Name a folder of the workspace as the listings on the way to it spell it.
+
+    Args:
+        root: The workspace root.
+        folder: An absolute path, an existing folder's or file's.
+
+    Returns:
+        The absolute path, spelled as :func:`listed_protocol` spells a protocol's
+        folder; *folder* itself when it is not beneath the root.
+    """
+    from ivy_lsp.lsp.index_builder import listed_protocol_dir
+
+    top = os.path.realpath(root)
+    parts = os.path.relpath(folder, top).split(os.sep)
+    if parts[0] == os.pardir:
+        return folder
+    listed = top
+    for part in parts:
+        listed = listed_protocol_dir(os.path.join(listed, part))
+    return listed
+
+
+def least_or_error(
+    argument: str, value: int | None, tool: str, least: int = 0
+) -> dict | None:
+    """Refuse a whole number below the least the argument takes.
+
+    Args:
+        argument: The tool argument's name.
+        value: The value to check; None is an argument left out.
+        tool: The calling tool's bare name, for the refusal's outcome.
+        least: The smallest value the argument takes.
+
+    Returns:
+        ``None`` for a value it takes, else an error reply naming *argument*,
+        typed ERROR ``invalid_argument``.
+    """
+    if value is None or value >= least:
+        return None
+    return invalid_argument(
+        tool,
+        f"Invalid '{argument}': it takes a whole number of {least} or more, "
+        f"not {value}.",
+    )
+
+
+def root_relative(root: str, path: str, links: Links | None = None) -> str:
     """Return *path* relative to *root*; a path that is already relative is untouched.
 
     Standalone discovery returns workspace-relative paths and sidecar discovery
     returns absolute ones, so a caller that compares against a
-    ``protocol-testing/...`` prefix normalises through this first.
+    ``protocol-testing/...`` prefix normalises through this first. A file below a
+    protocol folder that is a link is named by the link, as a walk names it.
 
     Args:
         root: The workspace root.
         path: A discovered ``.ivy`` path, absolute or root-relative.
+        links: What :func:`linked_protocol_folders` lists for *root*, from a caller
+            that asks for many files; None to read it here.
 
     Returns:
         The root-relative path.
     """
-    return os.path.relpath(path, root) if os.path.isabs(path) else path
+    return place_in_workspace(path, root, links) if os.path.isabs(path) else path
+
+
+def name_files_from_root(entries: Iterable[dict], root: str) -> None:
+    """Name the ``file`` of each entry of a reply as :func:`root_relative` does.
+
+    A file outside the workspace keeps its full path, as does every file while *root*
+    is empty, which it is before a Language Server's indexer is ready.
+
+    Args:
+        entries: The entries, changed in place. One without a file is left alone.
+        root: The workspace root.
+    """
+    if not root:
+        return
+    links = linked_protocol_folders(root)
+    roots = (root, os.path.realpath(root))  # A graph holds real paths.
+    shown: dict[str, str] = {}  # Many entries share a file.
+    for entry in entries:
+        path = entry.get("file")
+        if path:
+            if path not in shown:
+                shown[path] = path
+                for base in roots:
+                    try:
+                        place = root_relative(base, path, links)
+                    except ValueError:  # Another drive, on Windows.
+                        continue
+                    if place.split(os.sep, 1)[0] != os.pardir:
+                        shown[path] = place
+                        break
+            entry["file"] = shown[path]
 
 
 def files_honouring_exclude_paths(ctx: Any) -> list[str]:
     """List the discovered ``.ivy`` files, root-relative, minus ``exclude_paths``.
 
     The one basis behind ``ivy_status(health).workspace_files`` and every
-    ``protocols[*].files`` count. Standalone discovery excludes by directory
-    basename only, so a path-shaped exclude (``protocol-testing/apt/x``) never
-    applies to it; this filters them with the resolver's own prefix rule.
+    ``protocols[*].files`` count. Discovery leaves an excluded folder out already;
+    this holds the counts to the same rule for a finder that does not. A file is
+    counted at its place in the workspace: one that discovery reached through a link
+    counts under the link, wherever the link leads.
 
     Args:
         ctx: A tool context with ``root``, ``find_ivy_files`` and, optionally,
@@ -162,6 +322,64 @@ def files_honouring_exclude_paths(ctx: Any) -> list[str]:
         Root-relative paths of the discovered files outside every excluded path.
     """
     return [rel for rel, _ in _discovered_honouring_exclude_paths(ctx)]
+
+
+def discovered_files(ctx: Any) -> list[str]:
+    """List the discovered ``.ivy`` files outside ``exclude_paths``, absolute.
+
+    Args:
+        ctx: A tool context, as :func:`files_honouring_exclude_paths` takes.
+
+    Returns:
+        The absolute paths, in discovery order.
+    """
+    return [absolute for _rel, absolute in _discovered_honouring_exclude_paths(ctx)]
+
+
+def orphan_basis_for(ctx: Any, model: Any) -> OrphanBasis:
+    """What a tool judges orphan requirements against.
+
+    The semantic model's action declarations, once every workspace file a pass
+    reaches is analysed through Tier 2. The stdio process builds its model whole;
+    a Language Server's sidecar reads its server's analysis record.
+
+    Args:
+        ctx: A tool context with ``read_analysis_record``.
+        model: The semantic model, or None.
+
+    Returns:
+        The basis, or why orphans are not judged.
+    """
+    record = ctx.read_analysis_record(discovered_files(ctx), 2)
+    return orphan_basis(model, pending_in_record(record))
+
+
+def excluded_folders(ctx: Any) -> tuple[str, ...]:
+    """Name the folders the project excludes, relative to the workspace root.
+
+    Args:
+        ctx: A tool context; one without ``get_exclude_paths`` excludes nothing.
+
+    Returns:
+        The configured ``exclude_paths``.
+    """
+    getter = getattr(ctx, "get_exclude_paths", None)
+    return tuple(getter()) if callable(getter) else ()
+
+
+def folder_not_searched(ctx: Any, folder: str) -> str | None:
+    """Say that the searches leave *folder* out, and why.
+
+    Args:
+        ctx: A tool context, as :func:`excluded_folders` takes.
+        folder: A folder, relative to the workspace root.
+
+    Returns:
+        A clause that names the folder and the excluded folder or the skipped name
+        that keeps it out, or None when the searches read it.
+    """
+    why = why_not_searched(folder, ctx.root, excluded_folders(ctx))
+    return None if why is None else f"{folder}/ is not searched: {why}"
 
 
 def _discovered_honouring_exclude_paths(ctx: Any) -> list[tuple[str, str]]:
@@ -175,15 +393,14 @@ def _discovered_honouring_exclude_paths(ctx: Any) -> list[tuple[str, str]]:
         path is discovery's own when it is absolute (sidecar discovery), else
         the root-relative one joined to the root (standalone discovery).
     """
-    getter = getattr(ctx, "get_exclude_paths", None)
-    excludes = tuple(getter()) if callable(getter) else ()
-    pairs = []
-    for path in ctx.find_ivy_files(ctx.root):
-        rel = root_relative(ctx.root, path)
-        if not is_excluded_path(rel, excludes):
-            absolute = path if os.path.isabs(path) else os.path.join(ctx.root, path)
-            pairs.append((rel, absolute))
-    return pairs
+    linked_files = getattr(
+        getattr(ctx, "include_resolver", None), "places_of_links", {}
+    )
+    found = files_at_their_place(
+        ctx.find_ivy_files(ctx.root), ctx.root, excluded_folders(ctx), linked_files
+    )
+    # Joining leaves an absolute path as it is.
+    return [(place, os.path.join(ctx.root, path)) for place, path in found]
 
 
 def workspace_members(ctx: Any, paths: Iterable[str]) -> tuple[str, ...]:
@@ -218,27 +435,25 @@ def protocol_files_or_no_match(
     """Discover *protocol*'s ``.ivy`` files, or refuse a set that is empty.
 
     A set with zero matching files is ERROR ``no_files_matched``, never a
-    computed result: every check over zero files would pass vacuously.
+    computed result: every check over zero files would pass vacuously. The files
+    are those ``ivy_status`` counts, none in a folder the project excludes.
 
     Args:
-        ctx: A tool context with ``root``, ``find_ivy_files`` and, optionally,
-            ``discovery_filtered_to_active`` (a context without it is taken as
-            unfiltered).
+        ctx: A tool context, as :func:`files_honouring_exclude_paths` takes, with,
+            optionally, ``discovery_filtered_to_active`` (a context without it is
+            taken as unfiltered).
         tool: The calling tool's bare name, for the outcome.
         protocol: A protocol identifier, already validated.
 
     Returns:
         ``(root_relative_files, None)``, or ``([], error_response)`` carrying an
-        explicit ERROR outcome naming the root, the pattern, discovery's count
-        and, when discovery was narrowed to the active workspace, that filter.
+        explicit ERROR outcome naming the root, the pattern, discovery's count,
+        the active workspace when discovery was narrowed to it, and why the
+        protocol's folder is not searched when it is not.
     """
-    discovered = ctx.find_ivy_files(ctx.root)
+    discovered = files_honouring_exclude_paths(ctx)
     pattern = f"protocol-testing/{protocol}/"
-    files = [
-        rel
-        for rel in (root_relative(ctx.root, f) for f in discovered)
-        if rel.startswith(pattern)
-    ]
+    files = [rel for rel in discovered if rel.startswith(pattern)]
     if files:
         return files, None
     filtered = getattr(ctx, "discovery_filtered_to_active", None)
@@ -251,6 +466,9 @@ def protocol_files_or_no_match(
         f"no .ivy file under root {ctx.root} matches {pattern} "
         f"(discovery returned {len(discovered)} files{scope})"
     )
+    unsearched = folder_not_searched(ctx, f"protocol-testing/{protocol}")
+    if unsearched is not None:
+        detail += f"; {unsearched}"
     response = error_response(detail)
     response["outcome"] = _outcome.make(
         tool, _outcome.ERROR, reason="no_files_matched", detail=detail
@@ -259,21 +477,76 @@ def protocol_files_or_no_match(
     return [], response
 
 
+def unnarrowed(ctx: Any) -> Any:
+    """Look at *ctx* as if no workspace were active.
+
+    For the helpers that list a context's files: an excluded or skipped folder stays
+    left out, and only the active workspace's narrowing goes.
+
+    Args:
+        ctx: The tool context.
+
+    Returns:
+        *ctx* itself when its discovery is not narrowed, else a stand-in that finds
+        every workspace file and holds only what those helpers read.
+    """
+    if not ctx.discovery_filtered_to_active():
+        return ctx
+    resolver = ctx.include_resolver
+    return SimpleNamespace(
+        root=ctx.root,
+        include_resolver=resolver,
+        get_exclude_paths=ctx.get_exclude_paths,
+        find_ivy_files=lambda _root: resolver.find_all_ivy_files(),
+    )
+
+
+def outside_the_active_workspace(ctx: Any, folder: str, read: list[str]) -> str | None:
+    """Say how many of a folder's files the active workspace kept out of *read*.
+
+    Args:
+        ctx: The tool context.
+        folder: The folder, relative to the workspace root; ``.`` is the root.
+        read: The folder's files that were read.
+
+    Returns:
+        A warning, or None when the active workspace keeps none of the folder's files
+        out. A file in none of a Language Server's layers is not counted.
+    """
+    if not ctx.discovery_filtered_to_active():
+        return None
+    beneath = "" if folder == os.curdir else folder + os.sep
+    every = [
+        f
+        for f in files_honouring_exclude_paths(unnarrowed(ctx))
+        if f.startswith(beneath)
+    ]
+    unread = len(every) - len(read)
+    if unread < 1:
+        return None
+    return (
+        f"Not read: {unread} .ivy file{'' if unread == 1 else 's'} of "
+        f"{beneath or 'the workspace'}, outside the active workspace; "
+        "ivy_workspace(action='clear') widens the answer."
+    )
+
+
 def build_viz_params(
     ctx: Any,
     *,
     file_path: str | None = None,
     test_file: str | None = None,
     protocol: str | None = None,
-    tool: str = "unknown",
+    tool: str,
+    file_argument: str = "relative_path",
 ) -> tuple[dict[str, Any], dict | None]:
     """Build a params dict for visualization/quality handlers.
 
-    Validates path arguments and adds protocol filter. A ``file_path`` that
-    names no file -- nothing at either place it is looked for, or a
-    directory -- is refused ERROR ``file_not_found``: the handlers keep only
-    the items whose own file is that file, so such a call could only come
-    back empty.
+    Validates path arguments and adds protocol filter. A ``file_path`` or a
+    ``test_file`` that names no file -- nothing at either place it is looked
+    for, or a directory -- is refused ERROR ``file_not_found``: the handlers
+    keep only the items of that file, or of its include closure, so such a call
+    could only come back empty.
 
     Args:
         ctx: A tool context with ``root`` and ``validate_path``.
@@ -282,6 +555,8 @@ def build_viz_params(
         test_file: A test whose include closure scopes the view.
         protocol: A protocol name; the handler keeps the items under it.
         tool: The calling tool's bare name, for the refusal's outcome.
+        file_argument: The tool argument that gives ``file_path``;
+            ``test_file`` is always the tool's ``relative_path``.
 
     Returns:
         ``(params, None)`` on success, or ``(params, error_dict)`` on the
@@ -289,19 +564,27 @@ def build_viz_params(
     """
     params: dict[str, Any] = {}
     if file_path:
-        abs_path, err = validated_path_or_error(ctx, file_path)
+        abs_path, err = validated_path_or_error(ctx, file_path, tool, file_argument)
         if err:
             return params, err
         if not os.path.isfile(abs_path):
             return params, _names_no_file(ctx.root, file_path, tool)
         params["filePath"] = abs_path
     if test_file:
-        abs_path, err = validated_path_or_error(ctx, test_file)
+        abs_path, err = validated_path_or_error(ctx, test_file, tool)
         if err:
             return params, err
+        if not os.path.isfile(abs_path):
+            return params, _names_no_file(ctx.root, test_file, tool)
         params["testFile"] = abs_path
     if protocol:
         params["protocolFilter"] = f"protocol-testing/{protocol}/"
+        # The handlers look for the filter in a file's real path.
+        own = os.path.join(os.path.realpath(ctx.root), "protocol-testing", protocol)
+        real = os.path.realpath(own)
+        if real != own:
+            params["protocolFilter"] = real + os.sep
+            params["protocol"] = protocol
     return params, None
 
 
@@ -319,8 +602,7 @@ def _names_no_file(root: str, file_path: str, tool: str) -> dict:
         tool: The calling tool's bare name.
 
     Returns:
-        An ``error_response`` typed ERROR ``file_not_found``, its detail the
-        message.
+        An error reply typed ERROR ``file_not_found``, its detail the message.
     """
     places = [os.path.join(root, file_path)]
     if not os.path.exists(places[0]) and not os.path.isabs(file_path):
@@ -333,11 +615,11 @@ def _names_no_file(root: str, file_path: str, tool: str) -> dict:
             f"{place}, which {what}" for place, what in zip(places, found)
         )
     detail = f"{file_path} names no file: {tried}."
-    return _typed(error_response(detail), tool, _outcome.ERROR, "file_not_found")
+    return file_not_found(tool, detail)
 
 
 def _what_is_at(path: str) -> str:
-    """Say what is at *path*, for a refusal: nothing, a directory, or another non-file."""
+    """Say what is at *path*, for a refusal: nothing, a directory, another non-file."""
     if not os.path.exists(path):
         return "does not exist"
     if os.path.isdir(path):
@@ -374,6 +656,43 @@ def rfc_offline_refusal(exc: Exception, tool: str) -> dict:
     return _typed(error_response(str(exc)), tool, _outcome.ERROR, "environment_missing")
 
 
+def rfc_fetch_refusal(
+    exc: Exception, tool: str, message: str, argument: str, accepts: str
+) -> dict:
+    """Type a failed RFC fetch by who can put it right.
+
+    A source that names no document is the caller's: ERROR ``file_not_found``
+    when it is written as a path, else ERROR ``invalid_argument``. So is a source
+    that the caller must replace: a malformed address, a folder, a file that is
+    no text, or a document over the size limit. Any other failed fetch, such as
+    one with no network, a server's error or a local file that may not be read,
+    is a lack outside this server: ERROR ``environment_missing``, as in RFC
+    offline mode. An error that is no failed fetch is this server's own and stays
+    untyped.
+
+    Args:
+        exc: What the RFC service raised.
+        tool: Bare tool name recorded on the outcome envelope.
+        message: The reply's message, which names the cause.
+        argument: The tool argument that gave the source.
+        accepts: What *argument* takes, for the caller's refusal.
+
+    Returns:
+        The error reply.
+    """
+    if isinstance(exc, MissingSourceFileError):
+        return file_not_found(tool, message)
+    if isinstance(exc, UnknownSourceError) or isinstance(
+        exc.__cause__, (InvalidURL, IsADirectoryError, UnicodeError)
+    ):
+        return invalid_argument(tool, f"{message}. '{argument}' takes {accepts}.")
+    if isinstance(exc, FetchError):
+        return _typed(
+            error_response(message), tool, _outcome.ERROR, "environment_missing"
+        )
+    return error_response(message)
+
+
 def mark_includes_unchecked(result: dict[str, Any], source: str, tool: str) -> None:
     """Type a result whose include resolution never ran as INCOMPLETE.
 
@@ -406,7 +725,7 @@ def model_unavailable_response(ctx: Any, tool: str = "unknown") -> dict:
     Each branch carries its own outcome, so the handlers that return this
     payload inherit it and ``default_outcome`` defers. The floor cannot make
     this distinction: every branch here is falsy, so it typed a model that is
-    merely still building as ERROR/internal_error -- ``fix_environment`` for a
+    merely still building as ERROR/internal_error -- a fault in the tool, for a
     payload whose own advice is "Try again shortly".
 
     The verdict comes from ``get_model_status()["state"]``, never from the
@@ -469,10 +788,10 @@ def model_unavailable_response(ctx: Any, tool: str = "unknown") -> dict:
                 "success": False,
                 "message": "Semantic model is currently building",
                 "note": (
-                    "The model is being built. A protocol without a usable stored index "
-                    "is rebuilt from its source files, which takes seconds for a small "
-                    "protocol and can take more than ten minutes for the largest. "
-                    "Try again shortly."
+                    "The model is being built. A protocol without a usable stored "
+                    "index is rebuilt from its source files, which takes seconds for "
+                    "a small protocol and can take more than ten minutes for the "
+                    "largest. Try again shortly."
                 ),
             },
             tool,
@@ -537,18 +856,24 @@ async def get_model_or_error(
 async def wait_for_stored_index_load(ctx: Any) -> None:
     """Wait briefly, polling on the event loop, while the stored indexes load.
 
-    Returns when ``ctx.get_stored_index_load()`` no longer reads loading, or
-    after ``STORED_INDEX_LOAD_WAIT_SECONDS``, whichever comes first. A context
-    with no such reader never waits. Never blocks the event loop.
+    A caller reads the stored indexes, so a load the start deferred to the first
+    call that needs them starts here. Returns when
+    ``ctx.get_stored_index_load()`` no longer reads loading, or after
+    ``STORED_INDEX_LOAD_WAIT_SECONDS``, whichever comes first. A context with no
+    such reader never waits. Never blocks the event loop.
 
     Args:
-        ctx: Workspace context, normally exposing ``get_stored_index_load()``.
+        ctx: Workspace context, normally exposing ``start_stored_index_load()``
+            and ``get_stored_index_load()``.
     """
     import asyncio
     import time
 
     from ivy_lsp.mcp import server
 
+    start_load = getattr(ctx, "start_stored_index_load", None)
+    if start_load is not None:
+        start_load()
     read_load = getattr(ctx, "get_stored_index_load", None)
     if read_load is None:
         return
@@ -640,7 +965,7 @@ def deep_index_ended_early(ctx: Any) -> dict | None:
     Returns:
         ``{"reread": N, "of": M}`` when the server's latest deep index ended with
         fewer test entry points and verification harnesses read than it set out
-        to read (an exception, a refused process pool or a stop); otherwise None.
+        to read (an exception or a stop); otherwise None.
     """
     window = ctx.get_deep_index_window()
     if window is None or not window.ended_early:
@@ -667,7 +992,7 @@ def _deep_index_count(status: dict) -> str | None:
 
 
 async def get_req_graph_within_build_wait(ctx: Any) -> Any | None:
-    """Return the requirement graph by its build's status, as :func:`read_req_graph` reads it.
+    """Return the requirement graph as :func:`read_req_graph` reads it.
 
     For a reader whose answer does not depend on why the graph is missing.
 
@@ -683,7 +1008,7 @@ async def get_req_graph_within_build_wait(ctx: Any) -> Any | None:
 
 
 def graph_still_building(status: dict) -> bool:
-    """Whether a requirement graph's status says waiting can help: not built, queued or building."""
+    """Whether *status* says waiting can help: not built, queued or building."""
     return status.get("state") in ("not_built", "queued", "building")
 
 
@@ -815,7 +1140,8 @@ def infer_protocol_from_path(path: str) -> str | None:
     parts = path.replace("\\", "/").split("/")
     try:
         idx = parts.index("protocol-testing")
-        if idx + 1 < len(parts):
+        # A file that stands directly in protocol-testing/ is in no protocol.
+        if idx + 1 < len(parts) and not parts[idx + 1].endswith(".ivy"):
             return parts[idx + 1]
     except ValueError:
         pass
@@ -826,24 +1152,61 @@ def infer_protocol_from_path(path: str) -> str | None:
     return None
 
 
-def resolve_effective_protocol(
-    protocol: str | None,
-    test_file: str | None,
-    workspace_ctx: Any | None = None,
-) -> str | None:
-    """Return the effective protocol, inferring from test_file or workspace.
+def _protocol_folder_of(ctx: Any, path: str) -> str | None:
+    """Return the folder of ``protocol-testing/`` that holds a file, or None.
 
-    Resolution order:
-    1. Explicit ``protocol`` parameter
-    2. Inferred from ``test_file`` path
-    3. Inferred from ``workspace_ctx`` when exactly one protocol is indexed
+    Args:
+        ctx: The tool context, whose ``validate_path`` finds the file.
+        path: The file or folder, as a caller names it; a protocol's own folder too.
+
+    Returns:
+        The folder's name as listed, a linked folder's by the link. The place the
+        name gives comes before the one a link in it leads to. None for a file in
+        no such folder and for a path that leaves the workspace.
+    """
+    try:
+        found = ctx.validate_path(path)
+    except ValueError:
+        return None
+    root = os.path.realpath(ctx.root)
+    named = os.path.normpath(os.path.join(root, path))
+    if not os.path.exists(named):
+        named = os.path.normpath(os.path.join(root, "protocol-testing", path))
+    for place in (named, found):
+        parts = place_in_workspace(place, root).split(os.sep)
+        if parts[0] == "protocol-testing" and (
+            len(parts) > 2 or (len(parts) == 2 and os.path.isdir(place))
+        ):
+            return listed_protocol(root, parts[1])
+    return None
+
+
+def resolve_effective_protocol(
+    ctx: Any, protocol: str | None, test_file: str | None
+) -> str | None:
+    """Return the protocol a call is about, inferred when it names none.
+
+    Args:
+        ctx: The tool context: the workspace root and the stored indexes.
+        protocol: The protocol the call names; it wins.
+        test_file: The file the call names. Its protocol is the folder of
+            ``protocol-testing/`` that holds it, however the caller names the
+            file; for a file in none, what :func:`infer_protocol_from_path`
+            reads from the name.
+
+    Returns:
+        The protocol. With neither, the one protocol that has a stored index,
+        and None when there are several or none.
     """
     if protocol:
         return protocol
     if test_file:
-        inferred = infer_protocol_from_path(test_file)
+        inferred = _protocol_folder_of(ctx, test_file) or infer_protocol_from_path(
+            test_file
+        )
         if inferred:
             return inferred
+    workspace_ctx = getattr(ctx, "workspace_context", None)
     if workspace_ctx is not None:
         protos = list(getattr(workspace_ctx, "protocol_indexes", {}).keys())
         if len(protos) == 1:
@@ -856,17 +1219,152 @@ def resolve_effective_protocol(
     return None
 
 
-def load_requirements_from_manifests(root: str, protocol: str | None = None) -> list:
-    """Load requirements from all manifest files in a workspace root."""
-    from ivy_lsp.core.semantic.rfc_annotations import (
-        find_manifests,
-        load_requirement_manifest,
+def why_unread(exc: Exception) -> str:
+    """Say why a file or a folder could not be read; a closed one with the remedy.
+
+    Args:
+        exc: What the read or the listing raised.
+
+    Returns:
+        The reason, with no text of a file's own.
+    """
+    from ivy_lsp.infra.utils.serialization import unreadable_yaml_reason
+
+    # The record's reader imports this module, so it cannot be imported above.
+    from ivy_lsp.mcp.tools.record_reader import closed_fault
+
+    fault = closed_fault(exc)
+    return f"{fault[0]}. {fault[1]}" if fault else unreadable_yaml_reason(exc)
+
+
+def unread_folder_notes(unread: Iterable[OSError]) -> list[str]:
+    """Say of each folder that the manifest search could not list why it did not.
+
+    Args:
+        unread: What ``find_manifests`` met, one error per folder.
+
+    Returns:
+        One sentence per cause: folders below one closed folder share theirs.
+    """
+    return list(
+        dict.fromkeys(
+            f"Folder not searched for manifests: {why_unread(exc)}" for exc in unread
+        )
     )
 
-    reqs: list = []
-    for path in find_manifests(root, protocol=protocol):
-        reqs.extend(load_requirement_manifest(path).values())
-    return reqs
+
+def manifest_fault(loaded: ManifestLoadResult) -> str | None:
+    """Say why a requirements manifest could not be read.
+
+    Args:
+        loaded: What the read of the manifest gave.
+
+    Returns:
+        The reason, which may span several lines, or None when it was read.
+    """
+    if loaded.cause is None:
+        return None
+    if isinstance(loaded.cause, ManifestShapeError):
+        return str(loaded.cause)
+    return f"Failed to load: {why_unread(loaded.cause)}"
+
+
+_LISTS_NONE = "no requirement listed"
+# How many of a manifest's entries that are no mapping one warning names.
+_ENTRIES_NAMED = 5
+
+
+@dataclass(frozen=True)
+class FoundManifests:
+    """The requirements manifests of one search, each read once.
+
+    Attributes:
+        loaded: Each manifest found, by its path relative to the workspace root,
+            with what its read gave.
+        not_searched: A warning for each folder that could not be searched.
+    """
+
+    loaded: list[tuple[str, ManifestLoadResult]]
+    not_searched: list[str]
+
+    @property
+    def requirements(self) -> list:
+        """The requirements, manifest by manifest."""
+        return [req for _, m in self.loaded for req in m.requirements.values()]
+
+    @property
+    def not_read(self) -> list[str]:
+        """A warning for each manifest that could not be read."""
+        return [
+            f"Requirements manifest not read: {name}: {_first_line(fault)}"
+            for name, m in self.loaded
+            if (fault := manifest_fault(m)) is not None
+        ]
+
+    @property
+    def entries_not_read(self) -> list[str]:
+        """A warning for each manifest with entries that are no mapping."""
+        notes = []
+        for name, m in self.loaded:
+            entries = m.left_out[:_ENTRIES_NAMED]
+            if len(m.left_out) == 1:
+                notes.append(
+                    f"Requirement entry not read: {name}: {entries[0]} is not a "
+                    "mapping"
+                )
+            elif entries:
+                named = ", ".join(entries)
+                if len(m.left_out) > _ENTRIES_NAMED:
+                    named += f" and {len(m.left_out) - _ENTRIES_NAMED} more"
+                notes.append(
+                    f"Requirement entries not read: {name}: {named} are not mappings"
+                )
+        return notes
+
+    @property
+    def warnings(self) -> list[str]:
+        """Everything that keeps a requirement out of :attr:`requirements`."""
+        return [*self.not_searched, *self.not_read, *self.entries_not_read]
+
+
+def found_manifests(
+    root: str, loaded: Iterable[ManifestLoadResult], unread: Iterable[OSError]
+) -> FoundManifests:
+    """Name the manifests of a search as every reply does.
+
+    Args:
+        root: The workspace root.
+        loaded: What ``load_manifests`` returned.
+        unread: The folders it could not list.
+
+    Returns:
+        The manifests and the warnings about them.
+    """
+    links = linked_protocol_folders(root)
+    return FoundManifests(
+        [(root_relative(root, m.path, links), m) for m in loaded],
+        unread_folder_notes(unread),
+    )
+
+
+def read_manifests(
+    root: str, protocol: str | None = None, *, exclude_paths: Iterable[str]
+) -> FoundManifests:
+    """Find the requirements manifests of a workspace and read each once.
+
+    Args:
+        root: The workspace root.
+        protocol: The protocol whose manifests are read, or None for all. For a name
+            with no folder it is every protocol's too.
+        exclude_paths: The folders the project excludes, as
+            :func:`excluded_folders` names them; no manifest there is read.
+
+    Returns:
+        The manifests and the warnings about them.
+    """
+    unread: list[OSError] = []
+    loaded = load_manifests(root, protocol, exclude_paths=exclude_paths, unread=unread)
+    return found_manifests(root, loaded, unread)
 
 
 def protocol_folder(root: str, protocol: str | None) -> str | None:
@@ -886,48 +1384,52 @@ def protocol_folder(root: str, protocol: str | None) -> str | None:
     return folder if os.path.isdir(os.path.join(root, folder)) else None
 
 
-def requirements_manifest_reading(root: str, protocol: str) -> tuple[bool, str]:
+@dataclass(frozen=True)
+class ManifestsRead:
+    """What the requirements manifests of a protocol say, for the tools that ask.
+
+    Attributes:
+        lists_one: Whether any manifest lists a requirement.
+        detail: Each manifest by its root-relative path with its requirement
+            count, or why none counts, and each folder that could not be, or is not,
+            searched.
+        whole: Whether every folder was searched and every manifest read, each of its
+            entries included, so that nothing listed there is missed. With no
+            requirement read, an excluded folder that may hold a manifest makes it
+            False.
+    """
+
+    lists_one: bool
+    detail: str
+    whole: bool = True
+
+
+def requirements_manifest_reading(ctx: Any, protocol: str) -> ManifestsRead:
     """Say whether a protocol has a requirements manifest that lists a requirement.
 
-    Every ``*_requirements.yaml`` under ``protocol-testing/<protocol>/`` is read
-    with ``load_manifest_with_metadata``, the reader coverage credits
-    requirements from. A manifest that lists a requirement counts even when it
-    carries validation warnings; the first warning is named. A warning is
-    quoted by its first line only.
+    Every ``*_requirements.yaml`` under ``protocol-testing/<protocol>/``, outside
+    the folders that ``find_manifests`` leaves out, is read, as coverage reads them.
+    A manifest that lists a requirement counts even when it carries validation
+    warnings; the first warning is named. A warning is quoted by its first line only.
 
     The caller must have refused a protocol with no directory first: for a
     missing directory, ``find_manifests`` searches every protocol's.
 
     Args:
-        root: The workspace root that holds ``protocol-testing/``.
+        ctx: A tool context; its ``root`` holds ``protocol-testing/``.
         protocol: A directory directly under ``protocol-testing/``.
 
     Returns:
-        ``(found, detail)``: whether any manifest lists a requirement, and a
-        detail naming each manifest by its root-relative path with its
-        requirement count, or saying why none counts.
+        What the manifests say.
     """
-    from ivy_lsp.core.semantic.rfc_annotations import (
-        find_manifests,
-        load_manifest_with_metadata,
-    )
-
-    loaded = [
-        (root_relative(root, path), load_manifest_with_metadata(path))
-        for path in find_manifests(root, protocol=protocol)
-    ]
-    folder = f"protocol-testing/{protocol}/"
-    if not loaded:
-        return False, f"No requirements manifest under {folder}"
-    if not any(m.requirements for _, m in loaded):
-        reasons = "; ".join(
-            f"{path}: "
-            + (_first_line(m.warnings[0]) if m.warnings else "no requirement listed")
-            for path, m in loaded
-        )
-        return False, (
-            f"No requirements manifest under {folder} lists a requirement: {reasons}"
-        )
+    left_out = _manifests_left_out(ctx, protocol)
+    if left_out is not None:
+        return left_out
+    found = read_manifests(ctx.root, protocol, exclude_paths=excluded_folders(ctx))
+    if not found.requirements:
+        return no_requirement_reading(ctx, protocol, found)
+    closed = _clauses(found.not_searched)
+    loaded = found.loaded
     noun = "requirements manifest" if len(loaded) == 1 else "requirements manifests"
     listed = "; ".join(
         f"{path} ({len(m.requirements)} requirements)" for path, m in loaded
@@ -940,7 +1442,125 @@ def requirements_manifest_reading(root: str, protocol: str) -> tuple[bool, str]:
             f" — {len(warned)} validation warnings, the first: "
             f"{path}: {_first_line(first)}"
         )
-    return True, detail
+    return ManifestsRead(True, detail + closed, whole=not found.warnings)
+
+
+def no_requirement_reading(
+    ctx: Any, protocol: str | None, found: FoundManifests
+) -> ManifestsRead:
+    """Say why the manifests that were found give no requirement.
+
+    Args:
+        ctx: A tool context; its ``root`` holds ``protocol-testing/``.
+        protocol: A directory directly under ``protocol-testing/``, or None for the
+            workspace, every protocol's.
+        found: What the search for its manifests gave: no requirement.
+
+    Returns:
+        What the manifests say.
+    """
+    left_out = _manifests_left_out(ctx, protocol)
+    if left_out is not None:
+        return left_out
+    not_searched = [*found.not_searched, *_excluded_that_may_hold_one(ctx, protocol)]
+    where = f"under protocol-testing/{protocol}/" if protocol else "in the workspace"
+    detail = f"No requirements manifest {where}"
+    if found.loaded or not protocol:
+        detail += " lists a requirement"
+    if found.loaded:
+        detail += ": " + "; ".join(
+            f"{path}: "
+            + _first_line(manifest_fault(m) or next(iter(m.warnings), _LISTS_NONE))
+            for path, m in found.loaded
+        )
+    return ManifestsRead(
+        False,
+        detail + _clauses(not_searched),
+        whole=not (found.warnings or not_searched),
+    )
+
+
+def _excluded_that_may_hold_one(ctx: Any, protocol: str | None) -> list[str]:
+    """Say of each excluded folder that may hold a manifest why it is not searched.
+
+    A protocol's own folder may, whatever is there; one further down does when a
+    manifest lies in it, or when it cannot be listed or looked at. Not so a link there,
+    nor a folder below one: no search follows it.
+
+    Args:
+        ctx: The tool context.
+        protocol: The protocol that is asked for, its own folder searched, or None for
+            the workspace.
+
+    Returns:
+        :func:`folder_not_searched` of each.
+    """
+    from ivy_lsp.core.workspace.context import protocol_directories
+
+    top = f"protocol-testing/{protocol}" if protocol else "protocol-testing"
+    whole = folder_not_searched(ctx, top)
+    if whole is not None:
+        return [whole]
+    folders = []
+    if not protocol:
+        folders = [
+            f"{top}/{os.path.basename(path)}" for path in protocol_directories(ctx.root)
+        ]
+        if not os.path.isdir(os.path.join(ctx.root, top)):
+            top = ""  # The search is then of the whole root.
+    real_root = os.path.realpath(ctx.root)
+    for place in paths_in_one_form(excluded_folders(ctx), ctx.root):
+        path = os.path.normpath(os.path.join(real_root, place))
+        parts = place.split(os.sep)
+        further_down = range(3 if top else 1, len(parts) + 1)
+        if (
+            is_excluded_path(path, [os.path.join(real_root, top).rstrip(os.sep)])
+            and folder_not_searched(ctx, os.path.dirname(place)) is None
+            # In another letter case it excludes nothing.
+            and listed_folder(real_root, path) == path
+            and not any(
+                os.path.islink(os.path.join(real_root, *parts[:n]))
+                for n in further_down
+            )
+            and _may_hold_a_manifest(path)
+        ):
+            folders.append(place)
+    clauses = (folder_not_searched(ctx, folder) for folder in dict.fromkeys(folders))
+    return [clause for clause in clauses if clause is not None]
+
+
+def _may_hold_a_manifest(path: str) -> bool:
+    """Whether a manifest lies in *path*, or a folder there keeps that from view.
+
+    find_manifests reads a folder as a workspace: of one that has a protocol-testing/
+    it would search that alone.
+    """
+    unread: list[OSError] = []
+    if any(
+        name.endswith(MANIFEST_NAME_END)
+        for _folder, names in searched_folders(path, (), unread.append)
+        for name in names
+    ):
+        return True
+    # A file holds none, nor does what is not there.
+    none_there = (FileNotFoundError, NotADirectoryError)
+    return any(not isinstance(error, none_there) for error in unread)
+
+
+def _manifests_left_out(ctx: Any, protocol: str | None) -> ManifestsRead | None:
+    """What is said when no search reads the protocol's own folder, else None."""
+    if not protocol:
+        return None
+    left_out = folder_not_searched(ctx, f"protocol-testing/{protocol}")
+    if left_out is None:
+        return None
+    detail = f"No requirements manifest is read: {left_out}"
+    return ManifestsRead(False, detail, whole=False)
+
+
+def _clauses(notes: Iterable[str]) -> str:
+    """Append notes to a text that has no full stop of its own."""
+    return "".join(f". {note.rstrip('.')}" for note in notes)
 
 
 def _first_line(text: str) -> str:
@@ -1015,6 +1635,29 @@ class ScopeRead:
         return kept
 
 
+def placed_scope_or_error(
+    ctx: Any, relative_path: str, tool: str
+) -> tuple[str | None, dict | None]:
+    """Place the path of a scope reading, before anything reads the scope.
+
+    Args:
+        ctx: A tool context with ``root`` and ``validate_path``.
+        relative_path: The path to read, relative to the workspace root.
+        tool: The calling tool's bare name, for the refusal's outcome.
+
+    Returns:
+        ``(absolute path, None)`` for a file or a directory; else ``(None, error
+        reply)`` for a path that fails validation or names nothing.
+    """
+    abs_path, err = validated_path_or_error(ctx, relative_path, tool)
+    if err is not None:
+        return None, err
+    assert abs_path is not None
+    if not (os.path.isdir(abs_path) or os.path.isfile(abs_path)):
+        return None, _names_no_file(ctx.root, relative_path, tool)
+    return abs_path, None
+
+
 async def read_scope(
     relative_path: str | None,
     *,
@@ -1034,7 +1677,9 @@ async def read_scope(
     With no path, a call whose protocol (named or inferred) has a folder under
     ``protocol-testing/`` reads that folder as a directory is read, so its tags
     are the only ones checked against that protocol's manifests; with neither,
-    the whole model is read. A path, when given, decides the files alone.
+    the whole model is read. A path, when given, decides the files alone. A
+    protocol's folder that leads out of the workspace is refused, ERROR
+    ``invalid_argument``, as such a path is.
 
     A path placed and named as a test that holds no test scope is refused
     rather than read as one file: one file of a test answers a narrower
@@ -1078,28 +1723,34 @@ async def read_scope(
         ``whole_model``, and ``files`` the count of what was read -- the test
         scope's files, 1 for one file, the discovered ``.ivy`` files beneath a
         directory or a protocol's folder or in the whole model. Or an
-        ``error_response`` dict: a path that fails validation, the refusal, or
-        the graph's not-ready answer, the last two carrying their outcome.
+        error reply carrying its outcome: a path that fails validation, the
+        refusal, or the graph's not-ready answer.
     """
     if not relative_path:
         folder = protocol_folder(ctx.root, protocol)
         if folder is not None:
-            return _read_beneath(ctx, folder, ctx.validate_path(folder), "protocol")
+            try:
+                abs_folder = ctx.validate_path(folder)
+            except ValueError:
+                real = os.path.realpath(os.path.join(ctx.root, folder))
+                return invalid_argument(
+                    tool,
+                    f"{folder} leads out of the workspace, to {real}, and this "
+                    "reading of one protocol takes no folder outside it.",
+                )
+            return _read_beneath(ctx, folder, abs_folder, "protocol")
         discovered = tuple(path for _, path in _discovered_honouring_exclude_paths(ctx))
         return ScopeRead(
             _scope_reading(None, "whole_model", len(discovered)), None, discovered
         )
 
-    try:
-        abs_path = ctx.validate_path(relative_path)
-    except ValueError as exc:
-        return error_response(str(exc))
+    abs_path, err = placed_scope_or_error(ctx, relative_path, tool)
+    if err is not None:
+        return err
+    assert abs_path is not None
 
     if os.path.isdir(abs_path):
         return _read_beneath(ctx, relative_path, abs_path, "directory")
-
-    if not os.path.isfile(abs_path):
-        return _names_no_file(ctx.root, relative_path, tool)
 
     graph, graph_status = await read_req_graph(ctx, wait_for_deep_index=True)
     get_test_scope = getattr(graph, "get_test_scope", None)
@@ -1186,7 +1837,7 @@ def _no_workspace_file(ctx: Any, relative_path: str, abs_path: str, tool: str) -
 
 
 def _scope_reading(path: str | None, read_as: str, files: int) -> dict:
-    """The ``scope_reading`` a coverage reply names: what was read, as what, how many files."""
+    """A coverage reply's ``scope_reading``: what was read, as what, how many files."""
     return {"path": path, "read_as": read_as, "files": files}
 
 
@@ -1222,7 +1873,7 @@ def _discovered_beneath(ctx: Any, abs_dir: str) -> list[str]:
         The files :func:`files_honouring_exclude_paths` lists that lie beneath
         it, in discovery order.
     """
-    rel = os.path.relpath(abs_dir, os.path.realpath(ctx.root))
+    rel = place_in_workspace(abs_dir, os.path.realpath(ctx.root))
     prefix = rel.rstrip(os.sep) + os.sep
     return [
         path

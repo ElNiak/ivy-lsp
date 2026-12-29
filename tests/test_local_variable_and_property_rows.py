@@ -71,7 +71,8 @@ LOCALS = {
         "var v",
     ),
     "after a block nested in the body": (
-        "action f(x:t) = {\n    if x = x {\n        var u : t;\n        u := x\n    };\n"
+        "action f(x:t) = {\n    if x = x {\n        var u : t;\n"
+        "        u := x\n    };\n"
         "    var v : t;\n    v := x\n}",
         "var v",
     ),

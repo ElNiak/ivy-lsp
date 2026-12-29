@@ -33,14 +33,15 @@ def position(line: int, character: int) -> lsp.Position:
     return lsp.Position(line=line, character=character)
 
 
-def model_with_an_orphaned_tag(path: str):
-    """Return a semantic model in which *path*'s line 1 holds an orphaned RFC tag.
+def model_with_an_orphaned_tag(path: str, line: int = 1):
+    """Return a semantic model in which one line of *path* holds an orphaned RFC tag.
 
-    The model holds one requirement and, on line 1 of *path*, a tag that names
+    The model holds one requirement and, on *line* of *path*, a tag that names
     none, so its diagnostics for *path* include ``ivy.rfc.orphanedTag``.
 
     Args:
         path: The absolute path of the file the tag is in.
+        line: The tag's line.
 
     Returns:
         The ``SemanticModel``.
@@ -50,7 +51,9 @@ def model_with_an_orphaned_tag(path: str):
 
     model = SemanticModel()
     model.add_node(
-        RfcAnnotation(id=f"{path}:1:0", file=path, line=1, tags=["rfc9000:99.99"])
+        RfcAnnotation(
+            id=f"{path}:{line}:0", file=path, line=line, tags=["rfc9000:99.99"]
+        )
     )
     model.add_node(
         RfcRequirement(

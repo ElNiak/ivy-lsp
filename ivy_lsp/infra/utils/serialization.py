@@ -9,13 +9,65 @@ import tempfile
 import time
 from typing import IO, Any, Callable, Union
 
-_log = logging.getLogger(__name__)
+import yaml
+
+from ivy_lsp.infra.observability import get_logger
+
+_log = get_logger(__name__)
+
+# What makes a YAML file unreadable: it cannot be opened or is not UTF-8, its YAML
+# is broken, or ``yaml.safe_load`` cannot build a value it holds. An impossible date
+# is a ValueError; a tag given a value it cannot take, such as ``!!timestamp soon``,
+# ``!!bool perhaps`` or an empty ``!!int``, an AttributeError or a LookupError; a
+# timestamp given a mapping can be a TypeError; a very long base-60 number is an
+# OverflowError; and very deep nesting a RecursionError. Faults in other code raise
+# these errors too, so a ``try`` that catches the list holds the read and the parse
+# alone.
+UNREADABLE_YAML_ERRORS = (
+    OSError,
+    ValueError,
+    yaml.YAMLError,
+    AttributeError,
+    LookupError,
+    TypeError,
+    OverflowError,
+    RecursionError,
+)
+
+
+def unreadable_yaml_reason(exc: BaseException) -> str:
+    """Say why a YAML file is unreadable, from the error its reader caught.
+
+    The text of an ``OSError`` or a ``yaml.YAMLError`` explains itself. That of
+    any other error, such as ``'perhaps'`` for ``!!bool perhaps``, does not, so
+    the error's kind comes first: ``KeyError: 'perhaps'``.
+
+    Args:
+        exc: One of :data:`UNREADABLE_YAML_ERRORS`.
+
+    Returns:
+        The reason, for a message that names the file.
+    """
+    if isinstance(exc, (OSError, yaml.YAMLError)):
+        return str(exc)
+    return f"{type(exc).__name__}: {exc}"
+
 
 # How long ``write_locked_pickle`` waits for ``.build.lock`` before it skips
 # the write. A module constant so tests can shrink it.
 BUILD_LOCK_TIMEOUT_S = 30.0
 
 _LOCK_POLL_S = 0.05
+
+
+class StalePickleFormat(ValueError):
+    """A pickle written by another format of the engine.
+
+    Raised by the ``__setstate__`` of a class that stamps its pickles
+    (``SemanticModel``, ``RequirementGraph``) for a state whose stamp is
+    missing or is not the one this engine reads. The index loader quarantines
+    such a pickle and names it ``stale`` by this type, not by the message.
+    """
 
 
 def _process_umask() -> int:

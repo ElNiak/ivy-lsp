@@ -17,24 +17,24 @@ from collections import Counter
 
 import ivy.ivy_utils as ivy_utils
 import pytest
-from test_compile_queue_manager import (
-    WAIT,
-    _as_stored,
-    _Collector,
-    _join_waiters,
-    _queue,
-    _wait_started,
-)
 
 from ivy_lsp.core.adapters.compiler_adapter import CompilerAdapter
 from ivy_lsp.core.adapters.null_adapter import NullAstEnrichmentAdapter
-from ivy_lsp.core.analysis.requirement_graph import RequirementGraph
 from ivy_lsp.core.compilation import compiler_manager as cm
 from ivy_lsp.core.compilation.ir import ActionIR, CompiledModuleIR
 from ivy_lsp.core.parsing import token_stream
 from ivy_lsp.core.semantic.analysis_pipeline import AnalysisPipeline
 from ivy_lsp.core.semantic.model import SemanticModel
+from tests.helpers.compile_queue import (
+    WAIT,
+    ResultCollector,
+    as_stored,
+    compile_queue,
+    join_waiters,
+    wait_started,
+)
 from tests.helpers.null_parser import NullParserAdapter
+from tests.helpers.recording_graph import RecordingGraph
 
 pytestmark = pytest.mark.unit
 
@@ -42,8 +42,7 @@ TOP = "#lang ivy1.7\ninclude lib\ntype t\n"
 LIB = "#lang ivy1.7\ntype l\n"
 LIB_EDITED = "#lang ivy1.7\ntype l\ntype m\n"
 
-# Ivy's own standard library tree, read here only to check the fixture's
-# premise: recursion1.ivy exists for 1.7 alone, and it does not lex.
+# Ivy's own standard library tree.
 _STDLIB = os.path.join(os.path.dirname(os.path.abspath(ivy_utils.__file__)), "include")
 
 
@@ -69,10 +68,10 @@ def _compile(mgr, harness, top: str, source: str = TOP) -> CompiledModuleIR:
 
 def test_an_included_files_edit_makes_the_next_compile_run_again(tmp_path):
     top = _workspace(tmp_path)
-    with _queue(timeout=5.0, cache_ttl=600.0) as (mgr, h):
+    with compile_queue(timeout=5.0, cache_ttl=600.0) as (mgr, h):
         first = _compile(mgr, h, top)
         # Unchanged closure: served.
-        assert _as_stored(_compile(mgr, h, top)) == _as_stored(first)
+        assert as_stored(_compile(mgr, h, top)) == as_stored(first)
         (tmp_path / "lib.ivy").write_text(LIB_EDITED)
         third = _compile(mgr, h, top)
     assert third is not first
@@ -86,14 +85,14 @@ def test_an_include_edited_while_its_compile_runs_is_delivered_never_stored(
     tmp_path,
 ):
     top = _workspace(tmp_path)
-    got = _Collector()
-    with _queue(timeout=5.0) as (mgr, h):
+    got = ResultCollector()
+    with compile_queue(timeout=5.0) as (mgr, h):
         mgr.compile_async(TOP, top, got.callback("first"))
-        _wait_started(h, top)
+        wait_started(h, top)
         (tmp_path / "lib.ivy").write_text(LIB_EDITED)
         h.procs_for(top)[0].channel.finish()
         first = got.one("first")
-        _join_waiters()
+        join_waiters()
 
         assert first.success is True  # delivered all the same
         assert mgr.get_stats()["cachedFiles"] == 0
@@ -112,14 +111,14 @@ def test_an_include_reverted_while_its_compile_runs_is_never_served_later(
     edited bytes' key would be served when the file reads that way again.
     """
     top = _workspace(tmp_path, lib=LIB_EDITED)
-    got = _Collector()
-    with _queue(timeout=5.0) as (mgr, h):
+    got = ResultCollector()
+    with compile_queue(timeout=5.0) as (mgr, h):
         mgr.compile_async(TOP, top, got.callback("first"))
-        _wait_started(h, top)
+        wait_started(h, top)
         (tmp_path / "lib.ivy").write_text(LIB)  # reverted while it runs
         h.procs_for(top)[0].channel.finish()
         first = got.one("first")
-        _join_waiters()
+        join_waiters()
         assert mgr.get_stats()["cachedFiles"] == 0
 
         (tmp_path / "lib.ivy").write_text(LIB_EDITED)  # as at submission
@@ -141,9 +140,9 @@ def test_a_repointed_symlink_to_identical_bytes_is_a_miss(tmp_path):
     top = tmp_path / "top.ivy"
     top.write_text(TOP)
     top = str(top)
-    with _queue(timeout=5.0) as (mgr, h):
+    with compile_queue(timeout=5.0) as (mgr, h):
         first = _compile(mgr, h, top)
-        assert mgr.get_cached(top) == _as_stored(first)
+        assert mgr.get_cached(top) == as_stored(first)
 
         link.unlink()
         link.symlink_to(tmp_path / "b" / "lib.ivy")
@@ -161,9 +160,9 @@ def test_an_include_absent_at_the_compile_that_later_appears_is_a_miss(tmp_path)
     path = tmp_path / "top.ivy"
     path.write_text(source)
     top = str(path)
-    with _queue(timeout=5.0) as (mgr, h):
+    with compile_queue(timeout=5.0) as (mgr, h):
         first = _compile(mgr, h, top, source)
-        assert mgr.get_cached(top) == _as_stored(first)  # an absent name is recorded
+        assert mgr.get_cached(top) == as_stored(first)  # an absent name is recorded
 
         (tmp_path / "zz_closure_test_absent.ivy").write_text(LIB)
         assert mgr.get_cached(top) is None
@@ -187,24 +186,37 @@ def test_the_stdlib_directory_is_ivys_choice_for_the_given_version(monkeypatch):
     assert stdlib_dir_for_version("9.9") is None
 
 
-def _recursion1_premise() -> None:
-    assert os.path.isfile(os.path.join(_STDLIB, "1.7", "recursion1.ivy"))
-    assert not os.path.exists(os.path.join(_STDLIB, "1.6", "recursion1.ivy"))
+@pytest.fixture
+def only_in_1_7(tmp_path, monkeypatch) -> str:
+    """Name a stdlib file that 1.7 has, 1.6 has not, and that does not lex.
+
+    Ivy's own library need not hold such a file, so the test makes a library.
+    Ivy finds its library beside ``ivy_utils.__file__``.
+    """
+    ivy_dir = tmp_path / "ivy"
+    (ivy_dir / "include" / "1.6").mkdir(parents=True)
+    (ivy_dir / "include" / "1.7").mkdir()
+    (ivy_dir / "include" / "1.7" / "unlexable.ivy").write_text(
+        "#lang ivy1.7\nfoo'bar\n"
+    )
+    monkeypatch.setattr(ivy_utils, "__file__", str(ivy_dir / "ivy_utils.py"))
+    return "unlexable"
 
 
-def test_a_version_1_6_file_resolves_stdlib_includes_for_1_6(tmp_path, monkeypatch):
-    """Under 1.6, ``recursion1`` resolves nowhere, so the compile can be kept.
+def test_a_version_1_6_file_resolves_stdlib_includes_for_1_6(
+    tmp_path, monkeypatch, only_in_1_7
+):
+    """Under 1.6, the name resolves nowhere, so the compile can be kept.
 
     Resolved for 1.7 instead, it names a stdlib file that does not lex, and
     the compile could never be kept.
     """
-    _recursion1_premise()
     monkeypatch.setattr(ivy_utils, "ivy_language_version", "1.7")
-    source = "#lang ivy1.6\ninclude recursion1\ninclude lib\n"
+    source = f"#lang ivy1.6\ninclude {only_in_1_7}\ninclude lib\n"
     top = _workspace(tmp_path, top=source, lib="#lang ivy1.6\ntype l\n")
-    with _queue(timeout=5.0) as (mgr, h):
+    with compile_queue(timeout=5.0) as (mgr, h):
         first = _compile(mgr, h, top, source)
-        assert _as_stored(_compile(mgr, h, top, source)) == _as_stored(first)
+        assert as_stored(_compile(mgr, h, top, source)) == as_stored(first)
 
         (tmp_path / "lib.ivy").write_text("#lang ivy1.6\ntype l\ntype m\n")
         again = _compile(mgr, h, top, source)
@@ -212,15 +224,16 @@ def test_a_version_1_6_file_resolves_stdlib_includes_for_1_6(tmp_path, monkeypat
     assert len(h.procs_for(top)) == 2
 
 
-def test_a_version_1_7_file_resolves_stdlib_includes_for_1_7(tmp_path, monkeypatch):
-    """Under 1.7, ``recursion1`` is the stdlib file that does not lex."""
-    _recursion1_premise()
+def test_a_version_1_7_file_resolves_stdlib_includes_for_1_7(
+    tmp_path, monkeypatch, only_in_1_7
+):
+    """Under 1.7, the name is the stdlib file that does not lex."""
     monkeypatch.setattr(ivy_utils, "ivy_language_version", "1.6")
-    source = "#lang ivy1.7\ninclude recursion1\n"
+    source = f"#lang ivy1.7\ninclude {only_in_1_7}\n"
     path = tmp_path / "top.ivy"
     path.write_text(source)
     top = str(path)
-    with _queue(timeout=5.0) as (mgr, h):
+    with compile_queue(timeout=5.0) as (mgr, h):
         first = _compile(mgr, h, top, source)
         again = _compile(mgr, h, top, source)
         assert mgr.get_stats()["cachedFiles"] == 0
@@ -233,7 +246,7 @@ def test_a_version_1_7_file_resolves_stdlib_includes_for_1_7(tmp_path, monkeypat
 
 def test_a_closure_file_that_does_not_lex_is_never_cached(tmp_path):
     top = _workspace(tmp_path, lib="#lang ivy1.7\ntype l\nfoo'bar\n")
-    with _queue(timeout=5.0) as (mgr, h):
+    with compile_queue(timeout=5.0) as (mgr, h):
         first = _compile(mgr, h, top)
         assert first.success is True  # delivered
         assert mgr.get_stats()["cachedFiles"] == 0
@@ -246,29 +259,16 @@ def test_a_closure_file_that_does_not_lex_is_never_cached(tmp_path):
 # -- the on-save compile enriches from what it delivered ---------------------
 
 
-class _RecordingGraph(RequirementGraph):
-    """A requirement graph that records the actions it is given."""
-
-    def record_compile_found(self, test_file, order, actions) -> bool:
-        for action in actions.values():
-            self.actions.setdefault(action.id, action)
-        return True
-
-    def get_tests_for_file(self, filepath):
-        """Every file is a test of its own here, so a bulk pass filters none."""
-        return frozenset({filepath})
-
-
 def test_the_on_save_compile_enriches_the_graph_from_its_own_result(tmp_path):
     top = _workspace(tmp_path)
-    graph = _RecordingGraph()
+    graph = RecordingGraph()
     compiled = CompiledModuleIR(
         success=True,
         source_file=top,
         actions={"quic.send": ActionIR(name="quic.send")},
     )
     # A manager that stores nothing: the result can only come with delivery.
-    with _queue(timeout=5.0, cache_ttl=0.0) as (mgr, h):
+    with compile_queue(timeout=5.0, cache_ttl=0.0) as (mgr, h):
         pipeline = AnalysisPipeline(
             model=SemanticModel(),
             parser_adapter=NullParserAdapter(),
@@ -279,7 +279,7 @@ def test_the_on_save_compile_enriches_the_graph_from_its_own_result(tmp_path):
         )
         h.plan(top, finish_after=0.0, payload=compiled)
         pipeline.run_tier3_background(TOP, top)
-        _join_waiters()
+        join_waiters()
 
         assert mgr.get_cached(top) is None
     assert set(graph.actions) == {"/quic.send"}
@@ -287,13 +287,13 @@ def test_the_on_save_compile_enriches_the_graph_from_its_own_result(tmp_path):
 
 def test_an_on_save_compile_whose_include_changed_records_nothing(tmp_path):
     top = _workspace(tmp_path)
-    graph = _RecordingGraph()
+    graph = RecordingGraph()
     compiled = CompiledModuleIR(
         success=True,
         source_file=top,
         actions={"quic.send": ActionIR(name="quic.send")},
     )
-    with _queue(timeout=5.0) as (mgr, h):
+    with compile_queue(timeout=5.0) as (mgr, h):
         pipeline = AnalysisPipeline(
             model=SemanticModel(),
             parser_adapter=NullParserAdapter(),
@@ -304,10 +304,10 @@ def test_an_on_save_compile_whose_include_changed_records_nothing(tmp_path):
         )
         h.plan(top, payload=compiled)
         pipeline.run_tier3_background(TOP, top)
-        _wait_started(h, top)
+        wait_started(h, top)
         (tmp_path / "lib.ivy").write_text(LIB_EDITED)
         h.procs_for(top)[0].channel.finish()
-        _join_waiters()
+        join_waiters()
 
     assert pipeline.get_tier3_file_results() == []
     assert graph.actions == {}
@@ -321,7 +321,7 @@ def test_a_save_served_from_the_cache_supersedes_a_running_compile(
     new_text = "#lang ivy1.7\ninclude lib\nexport action a\n"
     old_text = "#lang ivy1.7\ninclude lib\nexport action b\n"
     top = _workspace(tmp_path, top=new_text)
-    graph = _RecordingGraph()
+    graph = RecordingGraph()
 
     def compiled(action: str) -> CompiledModuleIR:
         return CompiledModuleIR(
@@ -343,7 +343,7 @@ def test_a_save_served_from_the_cache_supersedes_a_running_compile(
         return real(top_text, compile_dir, filename=filename, memo=memo)
 
     monkeypatch.setattr(cm, "include_closure_digest", held_old_second_walk)
-    with _queue(timeout=5.0, cache_ttl=600.0) as (mgr, h):
+    with compile_queue(timeout=5.0, cache_ttl=600.0) as (mgr, h):
         pipeline = AnalysisPipeline(
             model=SemanticModel(),
             parser_adapter=NullParserAdapter(),
@@ -354,10 +354,10 @@ def test_a_save_served_from_the_cache_supersedes_a_running_compile(
         )
         h.plan(top, finish_after=0.0, payload=compiled("new.a"))
         pipeline.analyze(new_text, top, "save")
-        _join_waiters()
+        join_waiters()
         h.plan(top, payload=compiled("old.b"))
         pipeline.analyze(old_text, top, "save")
-        _wait_started(h, top)
+        wait_started(h, top)
 
         pipeline.analyze(new_text, top, "save")  # served from the cache
         h.procs_for(top)[1].channel.finish()
@@ -365,7 +365,7 @@ def test_a_save_served_from_the_cache_supersedes_a_running_compile(
             assert walking.wait(WAIT), "the superseded compile never walked again"
         finally:
             release.set()
-        _join_waiters()
+        join_waiters()
 
     assert len(h.procs_for(top)) == 2
     assert set(graph.actions) == {"/new.a"}
@@ -398,10 +398,10 @@ def test_an_entry_older_than_the_ttl_is_not_served(tmp_path, monkeypatch):
     clock = _WallClock()
     monkeypatch.setattr(cm, "time", clock)
     top = _workspace(tmp_path)
-    with _queue(timeout=5.0, cache_ttl=600.0) as (mgr, h):
+    with compile_queue(timeout=5.0, cache_ttl=600.0) as (mgr, h):
         first = _compile(mgr, h, top)
         clock.now += 599.0
-        assert mgr.get_cached(top) == _as_stored(first)
+        assert mgr.get_cached(top) == as_stored(first)
         assert mgr.cached_count([top]) == 1
 
         clock.now += 2.0
@@ -433,8 +433,8 @@ def test_the_second_walk_holds_no_compile_slot(tmp_path, monkeypatch):
         return real(top_text, compile_dir, filename=filename, memo=memo)
 
     monkeypatch.setattr(cm, "include_closure_digest", held_second_walk)
-    got = _Collector()
-    with _queue(timeout=5.0, max_concurrent=1, queue_timeout=5.0) as (mgr, h):
+    got = ResultCollector()
+    with compile_queue(timeout=5.0, max_concurrent=1, queue_timeout=5.0) as (mgr, h):
         try:
             h.plan(top, finish_after=0.0)
             mgr.compile_async(TOP, top, got.callback("top"))
@@ -444,14 +444,14 @@ def test_the_second_walk_holds_no_compile_slot(tmp_path, monkeypatch):
             # another file's compile starts and is delivered meanwhile.
             h.plan(other, finish_after=0.0)
             mgr.compile_async(other_source, other, got.callback("other"))
-            _wait_started(h, other)
+            wait_started(h, other)
             assert got.one("other").success is True
             assert got.of("top") == []
         finally:
             release.set()
         first = got.one("top")
         assert first.success is True
-        assert mgr.get_cached(top) == _as_stored(first)  # its closure held: stored
+        assert mgr.get_cached(top) == as_stored(first)  # its closure held: stored
 
 
 def test_a_first_walk_that_raises_still_compiles_uncached(
@@ -464,7 +464,7 @@ def test_a_first_walk_that_raises_still_compiles_uncached(
 
     monkeypatch.setattr(cm, "include_closure_digest", broken_walk)
     top = _workspace(tmp_path)
-    with _queue(timeout=5.0) as (mgr, h):
+    with compile_queue(timeout=5.0) as (mgr, h):
         first = _compile(mgr, h, top)
         again = _compile(mgr, h, top)
         assert mgr.get_stats()["cachedFiles"] == 0
@@ -490,10 +490,10 @@ def test_an_include_edited_while_its_compile_runs_is_delivered_as_changed(
     tmp_path, ttl
 ):
     top = _workspace(tmp_path)
-    got = _Collector()
-    with _queue(timeout=5.0, cache_ttl=ttl) as (mgr, h):
+    got = ResultCollector()
+    with compile_queue(timeout=5.0, cache_ttl=ttl) as (mgr, h):
         mgr.compile_async(TOP, top, got.callback("first"))
-        _wait_started(h, top)
+        wait_started(h, top)
         (tmp_path / "lib.ivy").write_text(LIB_EDITED)
         h.procs_for(top)[0].channel.finish()
         first = got.one("first")
@@ -502,10 +502,10 @@ def test_an_include_edited_while_its_compile_runs_is_delivered_as_changed(
 
 def test_an_include_that_stops_lexing_while_its_compile_runs_is_changed(tmp_path):
     top = _workspace(tmp_path)
-    got = _Collector()
-    with _queue(timeout=5.0) as (mgr, h):
+    got = ResultCollector()
+    with compile_queue(timeout=5.0) as (mgr, h):
         mgr.compile_async(TOP, top, got.callback("first"))
-        _wait_started(h, top)
+        wait_started(h, top)
         (tmp_path / "lib.ivy").write_text("#lang ivy1.7\ntype l\nfoo'bar\n")
         h.procs_for(top)[0].channel.finish()
         first = got.one("first")
@@ -526,7 +526,7 @@ def test_a_second_walk_that_raises_after_a_first_digest_is_changed(
 
     monkeypatch.setattr(cm, "include_closure_digest", second_walk_raises)
     top = _workspace(tmp_path)
-    with _queue(timeout=5.0) as (mgr, h):
+    with compile_queue(timeout=5.0) as (mgr, h):
         first = _compile(mgr, h, top)
     assert walks[top] == 2
     assert (first.success, first.closure_changed) == (True, True)
@@ -547,7 +547,7 @@ def test_a_first_walk_that_made_no_digest_is_never_changed(
 
     monkeypatch.setattr(cm, "include_closure_digest", first_walk_makes_none)
     top = _workspace(tmp_path)
-    with _queue(timeout=5.0) as (mgr, h):
+    with compile_queue(timeout=5.0) as (mgr, h):
         first = _compile(mgr, h, top)
     assert walks[top] == 2
     assert first.closure_changed is False
@@ -555,14 +555,14 @@ def test_a_first_walk_that_made_no_digest_is_never_changed(
 
 def test_an_unchanged_closure_and_a_cache_hit_are_delivered_unchanged(tmp_path):
     top = _workspace(tmp_path)
-    got = _Collector()
-    with _queue(timeout=5.0, cache_ttl=600.0) as (mgr, h):
+    got = ResultCollector()
+    with compile_queue(timeout=5.0, cache_ttl=600.0) as (mgr, h):
         first = _compile(mgr, h, top)
         mgr.compile_async(TOP, top, got.callback("hit"))
         ((_, hit, thread),) = got.of("hit")
     assert first.closure_changed is False
     # Served from the cache, on the calling thread.
-    assert _as_stored(hit) == _as_stored(first)
+    assert as_stored(hit) == as_stored(first)
     assert thread == threading.current_thread().name
     assert len(h.procs_for(top)) == 1
 
@@ -574,20 +574,20 @@ OLD = "#lang ivy1.7\ninclude lib\ntype old\n"
 
 def test_a_cache_hit_supersedes_a_running_compile_of_the_same_file(tmp_path):
     top = _workspace(tmp_path)
-    got = _Collector()
-    with _queue(timeout=5.0, cache_ttl=600.0) as (mgr, h):
+    got = ResultCollector()
+    with compile_queue(timeout=5.0, cache_ttl=600.0) as (mgr, h):
         new = _compile(mgr, h, top)
         mgr.compile_async(OLD, top, got.callback("old"))
-        _wait_started(h, top)
+        wait_started(h, top)
         mgr.compile_async(TOP, top, got.callback("hit"))
         # Killed before the hit returns, so a regression fails here, not on a wait.
         assert h.procs_for(top)[1].channel.killed is True
         ((_, hit, thread),) = got.of("hit")
         old = got.one("old")
-        _join_waiters()
+        join_waiters()
         # The withdrawn compile stored nothing.
-        assert mgr.get_cached(top) == _as_stored(new)
-    assert _as_stored(hit) == _as_stored(new)
+        assert mgr.get_cached(top) == as_stored(new)
+    assert as_stored(hit) == as_stored(new)
     assert thread == threading.current_thread().name
     assert (old.success, old.marker) == (False, "superseded")
     assert len(h.procs_for(top)) == 2
@@ -610,7 +610,7 @@ def test_cached_count_reads_each_closure_file_once_per_call(tmp_path, monkeypatc
     shared = os.path.realpath(tmp_path / "shared.ivy")
     deep = os.path.realpath(tmp_path / "deep.ivy")
 
-    with _queue(timeout=5.0) as (mgr, h):
+    with compile_queue(timeout=5.0) as (mgr, h):
         for name, text in sources.items():
             _compile(mgr, h, tops[name], text)
 

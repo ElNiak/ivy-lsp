@@ -14,39 +14,12 @@ grows independently of the broader response-shape contract.
 from __future__ import annotations
 
 import json
-import sys
-from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
-from unittest.mock import MagicMock
 
 import pytest
 import yaml
 
-IVY_ROOT = Path(__file__).resolve().parent.parent
-if str(IVY_ROOT) not in sys.path:
-    sys.path.insert(0, str(IVY_ROOT))
-
-
-@dataclass
-class MockToolContext:
-    """Minimal ToolContext stand-in, mirroring test_tool_workflow_state.py."""
-
-    root: str
-    active_workspace: Any = None
-    workspace_groups: dict = field(default_factory=dict)
-    include_resolver: Any = field(default_factory=MagicMock)
-
-    def build_context_metadata(self) -> dict:
-        """Minimal mock matching ToolContext.build_context_metadata()."""
-        ctx: dict = {}
-        ws = self.active_workspace
-        if ws is None or not getattr(ws, "active_group", None):
-            return ctx
-        ctx["workspace"] = ws.active_group
-        ctx["layers"] = sorted(ws.active_layers)
-        ctx["set_by"] = getattr(ws, "set_by", "unknown")
-        return ctx
+from tests.helpers.workflow_state_tool import MockToolContext, registered_workflow_state
 
 
 def _make_ctx_with_protocol(tmp_path: Path, protocol: str) -> MockToolContext:
@@ -56,32 +29,11 @@ def _make_ctx_with_protocol(tmp_path: Path, protocol: str) -> MockToolContext:
     return MockToolContext(root=str(tmp_path))
 
 
-def _register_and_capture(ctx: MockToolContext):
-    """Register the workflow-state tool set and return the captured callable."""
-    from ivy_lsp.mcp.tools.workflow_state import register_workflow_state_tools
-
-    mcp = MagicMock()
-    tool_fn = None
-
-    def capture_tool():
-        def decorator(fn):
-            nonlocal tool_fn
-            tool_fn = fn
-            return fn
-
-        return decorator
-
-    mcp.tool = capture_tool
-    register_workflow_state_tools(mcp, ctx)
-    assert tool_fn is not None
-    return tool_fn
-
-
 @pytest.fixture
 def workflow_tool(tmp_path):
     """Registered ivy_workflow_state tool bound to a bgp protocol dir."""
     ctx = _make_ctx_with_protocol(tmp_path, "bgp")
-    tool_fn = _register_and_capture(ctx)
+    tool_fn = registered_workflow_state(ctx)
     return tool_fn, ctx, tmp_path
 
 
@@ -139,6 +91,25 @@ async def test_out_of_vocabulary_value_warns_and_still_writes(workflow_tool):
         "gate_verdict.verdict='SOUND'" in w and "closed" in w for w in warnings
     ), warnings
     assert _journal_payloads(tmp_path)[-1]["verdict"] == "SOUND"
+
+
+@pytest.mark.asyncio
+async def test_a_run_that_did_not_test_the_iut_is_written_without_a_warning(
+    workflow_tool,
+):
+    """INCONCLUSIVE is a member of the IUT verdict's closed vocabulary."""
+    tool_fn, ctx, tmp_path = workflow_tool
+
+    result = await tool_fn(
+        action="append_journal",
+        event_type="iut_result",
+        state=json.dumps({"iut": "frr_bgp", "verdict": "INCONCLUSIVE"}),
+        protocol="bgp",
+    )
+
+    assert result["success"] is True
+    assert "warnings" not in result, result["warnings"]
+    assert _journal_payloads(tmp_path)[-1]["verdict"] == "INCONCLUSIVE"
 
 
 @pytest.mark.asyncio
@@ -486,11 +457,11 @@ async def test_gate_dispatched_heredoc_artifact_is_nulled_with_a_warning(
     """Ticket 15 (from 04): a heredoc `artifact` is nulled, with a warning.
 
     `gate_dispatched.artifact` is a filesystem path to the one thing the gate
-    judged, never free text. A value with a newline fails the shape rule in `_FIELD_SHAPES`: it is
-    moved into a warning and the row is written with `artifact: null` --
-    warn-and-write, like the enums, so the gate is still recorded. Five
-    archived G0b rows hold whole shell heredocs here; this is the door they
-    came in by. Read back from DISK: the property is what was written.
+    judged, never free text. A value with a newline fails the shape rule in
+    `_FIELD_SHAPES`: it is moved into a warning and the row is written with
+    `artifact: null` -- warn-and-write, like the enums, so the gate is still recorded.
+    Five archived G0b rows hold whole shell heredocs here; this is the door they came in
+    by. Read back from DISK: the property is what was written.
     """
     tool_fn, ctx, tmp_path = workflow_tool
     heredoc = "cat <<'EOF' > x.py\nprint(1)\nEOF"
@@ -578,6 +549,25 @@ async def test_gate_dispatched_methodology_is_a_closed_vocabulary(workflow_tool)
         "gate_dispatched.methodology='banana'" in w and "closed" in w for w in warnings
     ), warnings
     assert _journal_payloads(tmp_path)[-1]["methodology"] == "banana"
+
+
+@pytest.mark.asyncio
+async def test_a_not_run_verify_result_warns_and_is_still_written(workflow_tool):
+    """NOT_RUN is no verify status: the append warns and the row is kept."""
+    tool_fn, _ctx, tmp_path = workflow_tool
+
+    payload = {"status": "NOT_RUN", "isolate": "conn"}
+    result = await tool_fn(
+        action="append_journal",
+        event_type="verify_result",
+        state=json.dumps(payload),
+        protocol="bgp",
+    )
+    warnings = result.get("warnings") or []
+    assert any(
+        "verify_result.status='NOT_RUN'" in w and "closed" in w for w in warnings
+    ), warnings
+    assert _journal_payloads(tmp_path)[-1] == payload
 
 
 @pytest.mark.asyncio

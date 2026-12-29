@@ -14,7 +14,7 @@ from ivy_lsp.mcp import outcome as oc
 
 
 def _iut_result(verdict: str, error) -> dict:
-    """The literal return shape of ivy_lsp/mcp/tools/iut_testing.py:373-384."""
+    """A run's result as ``ivy_iut_test`` first builds it, without its outcome."""
     return {
         "verdict": verdict,
         "test_name": "bgp_server_test_open",
@@ -31,7 +31,7 @@ def _iut_result(verdict: str, error) -> dict:
 
 
 def test_a_missing_propagation_type_is_not_a_pass():
-    """``find_variants_impl``, ivy_lsp/mcp/tools/propagation.py:119-122."""
+    """What ``find_variants_impl`` returns for a name that no file declares."""
     out = oc.default_outcome(
         "ivy_propagation",
         {
@@ -46,7 +46,7 @@ def test_a_missing_propagation_type_is_not_a_pass():
 
 
 def test_a_missing_impact_type_is_not_a_pass():
-    """The impact-mode shape, ivy_lsp/mcp/tools/propagation.py:330-333."""
+    """What ``change_impact_impl`` returns for one."""
     out = oc.default_outcome(
         "ivy_propagation",
         {
@@ -67,7 +67,7 @@ def test_a_missing_impact_type_is_not_a_pass():
     ],
 )
 def test_a_broken_iut_test_is_not_a_pass(verdict, error):
-    """The worst of the three: ivy_lsp/mcp/tools/iut_testing.py:372-384.
+    """The worst of the three, of ``ivy_iut_test``.
 
     A protocol test that never produced a verdict reported PASS.
     """

@@ -7,11 +7,15 @@ production interpreter's own tests start a real process.
 
 from __future__ import annotations
 
+import json
 import os
 import sys
+from unittest.mock import patch
 
 import pytest
 
+from ivy_lsp.core import ivy_run
+from ivy_lsp.core.compile_folder import CompileFolder
 from ivy_lsp.core.environment import detect_z3_dir, ivy_entry_importable
 from ivy_lsp.core.ivy_run import (
     IvyRunner,
@@ -20,7 +24,9 @@ from ivy_lsp.core.ivy_run import (
     document_diagnostics,
     readiness,
 )
+from ivy_lsp.core.public_action_probe import RESULT_MARKER
 from tests.helpers.scripted_interpreter import ScriptedInterpreter
+from tests.helpers.verify_runs import checkable_isolate
 
 _PRELUDE = {
     "ivy_check": "import sys; from ivy.ivy_check import main; sys.exit(main())",
@@ -182,6 +188,16 @@ async def test_a_failed_check_is_no_success_even_on_a_clean_exit(tmp_path):
     assert result["raw_output"] == "\n".join(_FAILED_CHECK).strip()
 
 
+@pytest.mark.parametrize("run", ["check", "compile", "show"])
+async def test_a_runs_output_has_no_blank_lines_around_it(tmp_path, run):
+    """Only whole blank lines go: the first line keeps its indentation."""
+    interpreter = ScriptedInterpreter("", "  ", "  sort s", "", "OK", " ", "")
+
+    result = await getattr(_runner(interpreter), run)(_model(tmp_path))
+
+    assert result["raw_output"] == "  sort s\n\nOK"
+
+
 async def test_a_clean_run_succeeds(tmp_path):
     result = await _runner(ScriptedInterpreter("OK", duration=1.234)).show(
         _model(tmp_path)
@@ -204,6 +220,200 @@ async def test_a_timed_out_check_says_so_and_keeps_its_partial_summary(tmp_path)
     assert "1/2 checks failed" in result["error_summary"]
 
 
+@pytest.mark.parametrize("run", ["check", "compile", "show"])
+async def test_a_run_says_how_the_process_ended(tmp_path, run):
+    interpreter = ScriptedInterpreter(ok=False, message="Exit code -11")
+
+    result = await getattr(_runner(interpreter), run)(_model(tmp_path))
+
+    assert result["exit_message"] == "Exit code -11"
+    assert result["staging_failed"] is None
+
+
+async def test_a_run_that_never_started_has_no_exit_message(tmp_path):
+    interpreter = ScriptedInterpreter(missing={"ivy_check"})
+
+    result = await _runner(interpreter).check(_model(tmp_path))
+
+    assert (result["exit_message"], result["staging_failed"]) == ("", None)
+
+
+async def test_a_compile_without_its_folder_gives_the_cause(tmp_path):
+    interpreter = ScriptedInterpreter()
+
+    refused = CompileFolder(failure="disk full")
+    with patch.object(ivy_run, "prepare_compile_folder", return_value=refused):
+        result = await _runner(interpreter).compile(_model(tmp_path))
+
+    assert interpreter.calls == []
+    assert result["staging_failed"] == "disk full"
+    assert result["error_summary"] == "staging failed: disk full"
+    assert (result["exit_message"], result["cannot_run"]) == ("", False)
+
+
+async def test_a_checks_phase_record_names_what_was_asked(tmp_path):
+    model = _model(tmp_path)
+
+    with patch.object(ivy_run, "timed_phase", wraps=ivy_run.timed_phase) as phase:
+        await _runner(ScriptedInterpreter()).check(
+            model, isolate="iso", action="send", seed=7
+        )
+
+    assert phase.call_args.kwargs["payload"] == {
+        "filepath": model,
+        "isolate": "iso",
+        "action": "send",
+        "seed": 7,
+    }
+
+
+async def test_the_seed_banner_is_neither_a_diagnostic_nor_a_check(tmp_path):
+    """``seed=N`` makes Ivy print ``setting seed to N``."""
+    interpreter = ScriptedInterpreter(
+        "setting seed to 7", "starting ivy_check...", "", "OK"
+    )
+
+    result = await _runner(interpreter).check(_model(tmp_path), seed=7)
+
+    assert result["diagnostics"] == []
+    assert result["check_results"]["total"] == 0
+    assert result["success"] is True
+
+
+@pytest.mark.parametrize("run", ["check", "compile", "show"])
+async def test_an_error_diagnostic_is_no_success_even_on_a_clean_exit(tmp_path, run):
+    interpreter = ScriptedInterpreter(
+        "ivy.ivy_utils.IvyError: model.ivy: line 10: error: type mismatch"
+    )
+
+    result = await getattr(_runner(interpreter), run)(_model(tmp_path))
+
+    assert result["success"] is False
+    assert result["diagnostic_count"] == 1
+    assert "type mismatch" in result["error_summary"]
+
+
+@pytest.mark.parametrize("run", ["check", "compile", "show"])
+async def test_a_run_reads_an_error_with_its_line_in_brackets(tmp_path, run):
+    interpreter = ScriptedInterpreter(
+        "dup.ivy(4): error: redefining r (from dup.ivy: line 3)",
+        ok=False,
+        message="Exit code 1",
+    )
+    model = _model(tmp_path, "dup.ivy")
+
+    result = await getattr(_runner(interpreter), run)(model)
+
+    (found,) = document_diagnostics(result, model)
+    assert (found["line"], found["severity"]) == (4, "error")
+    assert result["diagnostic_count"] == 1
+    assert result["error_summary"] == "dup.ivy:4: redefining r (from dup.ivy: line 3)"
+
+
+async def test_a_compile_reads_ivys_traceback(tmp_path):
+    interpreter = ScriptedInterpreter(
+        "Traceback (most recent call last):",
+        '  File "ivy_compiler.py", line 66, in other_thing',
+        "    return self.clone([a.compile() for a in self.args])",
+        "ivy.ivy_utils.IvyError: test.ivy: line 51: "
+        "error: cannot convert argument of type milliseconds to microseconds",
+        ok=False,
+        message="Exit code 1",
+    )
+
+    result = await _runner(interpreter).compile(_model(tmp_path, "test.ivy"))
+
+    first = result["diagnostics"][0]
+    assert (first["file"], first["line"], first["source"]) == (
+        "test.ivy",
+        51,
+        "ivy_error",
+    )
+    assert "milliseconds" in first["message"]
+    assert "test.ivy:51:" in result["error_summary"]
+    # raw_output preserves the full traceback
+    assert "Traceback" in result["raw_output"]
+
+
+async def test_a_compile_reads_the_cpp_compilers_errors(tmp_path):
+    interpreter = ScriptedInterpreter(
+        "/tmp/gen/test.cpp:42:10: error: undeclared identifier 'conn'",
+        "/tmp/gen/test.cpp:99:5: warning: unused variable 'x'",
+        ok=False,
+        message="Exit code 1",
+    )
+
+    result = await _runner(interpreter).compile(_model(tmp_path))
+
+    assert result["success"] is False
+    assert [(d["severity"], d["source"]) for d in result["diagnostics"]] == [
+        ("error", "cpp_compiler"),
+        ("warning", "cpp_compiler"),
+    ]
+
+
+async def test_a_check_counts_each_isolates_checks(tmp_path):
+    interpreter = ScriptedInterpreter(
+        "Isolate foo.iso:",
+        "",
+        "    The following properties are to be checked:",
+        "        order.ivy: line 4: foo.spec.prop ... PASS",
+        "",
+        *_FAILED_CHECK,
+    )
+
+    results = (await _runner(interpreter).check(_model(tmp_path)))["check_results"]
+
+    assert (results["total"], results["passed"], results["failed"]) == (3, 2, 1)
+    assert [check["isolate"] for check in results["failed_checks"]] == ["this"]
+
+
+# -- the public-action probe ------------------------------------------------------
+
+
+async def test_the_probe_starts_its_own_child_where_a_check_would_start(tmp_path):
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    _model(staging)
+    isolates = {
+        "this": checkable_isolate("a"),
+    }
+    interpreter = ScriptedInterpreter(
+        RESULT_MARKER + json.dumps({"status": "ok", "isolates": isolates})
+    )
+
+    result = await _runner(interpreter, staging_dir=str(staging)).probe(
+        _model(tmp_path), timeout=42.0
+    )
+
+    (call,) = interpreter.calls
+    assert call.argv == [
+        "/scripted/bin/python",
+        "-c",
+        "import sys; from ivy_lsp.core.public_action_probe import main; "
+        "sys.exit(main())",
+        "model.ivy",
+    ]
+    assert call.cwd == str(staging)
+    assert (call.env, call.timeout, call.slot, call.name) == (
+        None,
+        42.0,
+        True,
+        "public_action_probe",
+    )
+    assert (result["status"], result["isolates"]) == ("ok", isolates)
+
+
+async def test_a_probe_killed_at_its_timeout_is_a_timeout(tmp_path):
+    """The interpreter says the run was killed; its message is only quoted."""
+    interpreter = ScriptedInterpreter(ok=False, message="killed", timed_out=True)
+
+    result = await _runner(interpreter).probe(_model(tmp_path))
+
+    assert result["status"] == "timeout"
+    assert "killed" in result["message"]
+
+
 # -- readiness ------------------------------------------------------------------
 
 
@@ -222,6 +432,28 @@ async def test_a_run_that_is_not_ready_starts_nothing(tmp_path, run, module):
     assert result["success"] is False
     assert result["error_summary"] == runner.readiness()["refusal"]
     assert f"ivy.{module}" in result["error_summary"]
+
+
+@pytest.mark.parametrize(
+    "run, module",
+    [("check", "ivy_check"), ("compile", "ivy_to_cpp"), ("show", "ivy_show")],
+)
+async def test_a_refusal_names_only_the_runs_own_module(tmp_path, run, module):
+    """With all of Ivy gone, asking first and running give one sentence."""
+    interpreter = ScriptedInterpreter()
+    runner = _runner(interpreter)
+    assert runner.refusal(run) is None
+
+    interpreter.missing = {"ivy_check", "ivy_to_cpp", "ivy_show"}
+
+    assert runner.refusal(run) == (
+        f"Ivy cannot run here: ivy.{module} is not importable by this server's "
+        "interpreter (/scripted/bin/python), and every Ivy run starts in that "
+        "interpreter, so Ivy must be installed into it."
+    )
+    result = await getattr(runner, run)(_model(tmp_path))
+    assert result["error_summary"] == runner.refusal(run)
+    assert interpreter.calls == []
 
 
 def test_readiness_names_every_module_that_does_not_import():
@@ -318,3 +550,33 @@ async def test_the_server_interpreter_reports_a_kill_at_the_timeout(tmp_path):
 
     assert (run.ok, run.timed_out) == (False, True)
     assert run.message.startswith("Timed out after 0.5s")
+
+
+@pytest.mark.parametrize("run", ["check", "compile", "show"])
+@pytest.mark.parametrize(
+    "printed, line, summary",
+    [
+        (
+            "bq.ivy: error: unexpected end of input",
+            0,
+            "bq.ivy: unexpected end of input",
+        ),
+        (
+            "bq.ivy: bq.ivy: line 3: error: unterminated back-quote",
+            3,
+            "bq.ivy:3: unterminated back-quote",
+        ),
+    ],
+    ids=["no-line", "file-named-twice"],
+)
+async def test_a_run_gives_the_document_its_own_error(
+    tmp_path, run, printed, line, summary
+):
+    interpreter = ScriptedInterpreter(printed, ok=False, message="Exit code 1")
+    model = _model(tmp_path, "bq.ivy")
+
+    result = await getattr(_runner(interpreter), run)(model)
+
+    (found,) = document_diagnostics(result, model)
+    assert (found["line"], found["severity"]) == (line, "error")
+    assert result["error_summary"] == summary

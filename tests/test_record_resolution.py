@@ -18,35 +18,21 @@ import pytest
 import yaml
 
 from ivy_lsp.mcp.tools.record_schema import PRESERVED_DIR
-from tests.test_tool_workflow_state import (  # noqa: E402
-    MockToolContext,
-    _register_and_capture,
-)
+from tests.helpers.record_acts import record_act, stored_record
+from tests.record_fixtures import state as state_folder
 
 TAG = {"kind": "requirement_tag", "value": "rfc4271:4.1:marker"}
 PAYLOAD = {"status": "PASS", "isolate": "this"}
 
 
 @pytest.fixture
-def tool(tmp_path):
-    for home in ("bgp", "quic"):
-        (tmp_path / "protocol-testing" / home).mkdir(parents=True)
-    ctx = MockToolContext(root=str(tmp_path))
-    return _register_and_capture(ctx), tmp_path
-
-
-def _state(tmp_path: Path, home: str = "bgp") -> Path:
-    return tmp_path / "protocol-testing" / home / ".panther-ivy"
-
-
-def _record(tmp_path: Path, kind_dir: str, rid: str, home: str = "bgp") -> dict:
-    return yaml.safe_load(
-        (_state(tmp_path, home) / kind_dir / f"{rid}.yaml").read_text()
-    )
+def tool(record_tool):
+    """The workflow-state handler and its workspace root, under a short name."""
+    return record_tool
 
 
 def _journal(tmp_path: Path, event_id: str, payload: dict, home: str = "bgp"):
-    state = _state(tmp_path, home)
+    state = state_folder(tmp_path, home)
     state.mkdir(parents=True, exist_ok=True)
     row = {
         "ts": "2026-10-01T10:00:00+00:00",
@@ -62,14 +48,10 @@ def _journal(tmp_path: Path, event_id: str, payload: dict, home: str = "bgp"):
 
 def _preserved(tmp_path: Path, sub_kind: str, content: bytes) -> dict:
     digest = hashlib.sha256(content).hexdigest()
-    folder = _state(tmp_path) / PRESERVED_DIR / sub_kind
+    folder = state_folder(tmp_path) / PRESERVED_DIR / sub_kind
     folder.mkdir(parents=True, exist_ok=True)
     (folder / digest).write_bytes(content)
     return {"digest": digest, "size": len(content), "sub_kind": sub_kind}
-
-
-async def _act(fn, act: str, protocol: str = "bgp", **state):
-    return await fn(action="record", act=act, protocol=protocol, state=state)
 
 
 async def _determine(fn, citations: list[dict], **over) -> dict:
@@ -82,7 +64,7 @@ async def _determine(fn, citations: list[dict], **over) -> dict:
         "citations": citations,
     }
     fields.update(over)
-    result = await _act(fn, "determine", **fields)
+    result = await record_act(fn, "determine", **fields)
     assert result["success"] is True, result
     return result
 
@@ -102,7 +84,7 @@ async def test_a_missing_journal_row_is_kept_marked_unresolved_and_warned(tool):
     result = await _determine(fn, [{"kind": "journal_row", "pointer": pointer}])
 
     [cite] = _cited(
-        _record(tmp_path, "determinations", result["record_id"]), "journal_row"
+        stored_record(tmp_path, "determinations", result["record_id"]), "journal_row"
     )
     assert cite["pointer"] == pointer
     assert cite["unresolved"].startswith("no event 0123abcd4567 in the bgp journal")
@@ -120,7 +102,7 @@ async def test_a_journal_row_that_resolves_carries_a_copy_of_its_payload(tool):
     result = await _determine(fn, [{"kind": "journal_row", "pointer": pointer}])
 
     [cite] = _cited(
-        _record(tmp_path, "determinations", result["record_id"]), "journal_row"
+        stored_record(tmp_path, "determinations", result["record_id"]), "journal_row"
     )
     assert "unresolved" not in cite
     assert cite["payload_copy"] == PAYLOAD
@@ -134,7 +116,7 @@ async def test_a_journal_row_is_resolved_in_the_home_its_pointer_names(tool):
     result = await _determine(fn, [{"kind": "journal_row", "pointer": pointer}])
 
     [cite] = _cited(
-        _record(tmp_path, "determinations", result["record_id"]), "journal_row"
+        stored_record(tmp_path, "determinations", result["record_id"]), "journal_row"
     )
     assert cite["payload_copy"] == PAYLOAD
 
@@ -151,7 +133,7 @@ async def test_a_file_resolves_as_given_and_a_missing_one_is_marked(tool):
     )
 
     present, missing = _cited(
-        _record(tmp_path, "determinations", result["record_id"]), "file"
+        stored_record(tmp_path, "determinations", result["record_id"]), "file"
     )
     assert "unresolved" not in present
     assert present["pointer"] == {"path": "notes.md", "lines": "2"}
@@ -176,7 +158,7 @@ async def test_a_determination_citation_is_resolved_in_its_home(tool):
     )
 
     present, missing = _cited(
-        _record(tmp_path, "determinations", result["record_id"]), "determination"
+        stored_record(tmp_path, "determinations", result["record_id"]), "determination"
     )
     assert "unresolved" not in present
     assert missing["unresolved"] == "no determination d-00000000beef in home bgp"
@@ -195,7 +177,8 @@ async def test_a_preserved_output_is_checked_against_the_store(tool):
     )
 
     present, missing = _cited(
-        _record(tmp_path, "determinations", result["record_id"]), "preserved_output"
+        stored_record(tmp_path, "determinations", result["record_id"]),
+        "preserved_output",
     )
     assert "unresolved" not in present
     assert missing["unresolved"] == f"no preserved tool_output {'f' * 64} in home bgp"
@@ -222,7 +205,7 @@ async def test_a_checks_unresolvable_pointer_is_marked_on_its_citation(tool):
         ai_output="type marker = bv[128]",
     )
 
-    record = _record(tmp_path, "determinations", result["record_id"])
+    record = stored_record(tmp_path, "determinations", result["record_id"])
     [b1] = [
         c
         for c in _cited(record, "certification_check")
@@ -242,7 +225,7 @@ async def test_what_a_writer_already_marked_unresolved_is_left_as_written(tool):
     fn, tmp_path = tool
     result = await _determine(fn, [], ai_output="type marker = bv[128]")
 
-    record = _record(tmp_path, "determinations", result["record_id"])
+    record = stored_record(tmp_path, "determinations", result["record_id"])
     [prompt] = [
         c
         for c in _cited(record, "preserved_output")
@@ -263,7 +246,7 @@ async def test_what_a_writer_already_marked_unresolved_is_left_as_written(tool):
 async def test_a_withdrawals_citation_is_resolved(tool):
     fn, tmp_path = tool
     target = await _determine(fn, [])
-    result = await _act(
+    result = await record_act(
         fn,
         "withdraw",
         determination_id=target["record_id"],
@@ -272,14 +255,16 @@ async def test_a_withdrawals_citation_is_resolved(tool):
     )
     assert result["success"] is True, result
 
-    entry = _record(tmp_path, "determinations", target["record_id"])["history"][-1]
+    entry = stored_record(tmp_path, "determinations", target["record_id"])["history"][
+        -1
+    ]
     assert entry["citations"][0]["unresolved"] == "no file gone.md"
 
 
 async def test_late_evidence_is_resolved_when_attached(tool):
     fn, tmp_path = tool
     target = await _determine(fn, [])
-    result = await _act(
+    result = await record_act(
         fn,
         "attach",
         determination_id=target["record_id"],
@@ -293,7 +278,7 @@ async def test_late_evidence_is_resolved_when_attached(tool):
     assert result["success"] is True, result
 
     [cite] = _cited(
-        _record(tmp_path, "determinations", target["record_id"]), "journal_row"
+        stored_record(tmp_path, "determinations", target["record_id"]), "journal_row"
     )
     assert cite["at_settling"] is False
     assert cite["unresolved"].startswith("no event 0123abcd4567")
@@ -302,8 +287,10 @@ async def test_late_evidence_is_resolved_when_attached(tool):
 async def test_a_close_cites_resolved_and_a_missing_findings_path_is_marked(tool):
     fn, tmp_path = tool
     target = await _determine(fn, [])
-    opened = await _act(fn, "open_ticket", kind="research", text="what does 4.1 say?")
-    result = await _act(
+    opened = await record_act(
+        fn, "open_ticket", kind="research", text="what does 4.1 say?"
+    )
+    result = await record_act(
         fn,
         "close",
         ticket_id=opened["ticket_id"],
@@ -312,7 +299,7 @@ async def test_a_close_cites_resolved_and_a_missing_findings_path_is_marked(tool
     )
     assert result["success"] is True, result
 
-    close = _record(tmp_path, "tickets", opened["ticket_id"])["close"]
+    close = stored_record(tmp_path, "tickets", opened["ticket_id"])["close"]
     determination, findings = close["citations"]
     assert "unresolved" not in determination
     assert findings["unresolved"] == "no file research/missing-findings.md"
@@ -326,7 +313,8 @@ async def test_a_question_row_cited_by_id_alone_is_left_for_the_stamping_hook(to
     )
 
     [cite] = _cited(
-        _record(tmp_path, "determinations", result["record_id"]), "question_record"
+        stored_record(tmp_path, "determinations", result["record_id"]),
+        "question_record",
     )
     assert cite["pointer"] == {"row_id": "q0123456789a"}
     assert "unresolved" not in cite
@@ -336,7 +324,7 @@ async def test_a_question_row_cited_by_id_alone_is_left_for_the_stamping_hook(to
 async def test_a_users_question_record_citation_is_left_for_the_stamping_hook(tool):
     fn, tmp_path = tool
     target = await _determine(fn, [])
-    result = await _act(
+    result = await record_act(
         fn,
         "attach",
         by="user",
@@ -346,7 +334,7 @@ async def test_a_users_question_record_citation_is_left_for_the_stamping_hook(to
     )
     assert result["success"] is True, result
 
-    record = _record(tmp_path, "determinations", target["record_id"])
+    record = stored_record(tmp_path, "determinations", target["record_id"])
     [question] = _cited(record, "question_record")
     assert question["pointer"] == {"row_id": "q0123456789a"}
     assert "unresolved" not in question

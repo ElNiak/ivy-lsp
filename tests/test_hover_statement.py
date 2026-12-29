@@ -265,7 +265,7 @@ class TestIvysParser:
 
 
 class TestTheRegularExpressionScan:
-    """The regular-expression scan's rows state no declaration and read their keyword."""
+    """Regular-expression scan rows state no declaration and read their keyword."""
 
     @_cases(REGULAR_EXPRESSION_SCAN_DECLARATIONS)
     def test_every_row_reads_its_declaration_keyword(self, body, want):

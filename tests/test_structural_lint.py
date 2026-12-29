@@ -1,5 +1,7 @@
 """Tests for shared structural lint checks."""
 
+from types import SimpleNamespace
+
 import pytest
 
 from ivy_lsp.core.structural_lint import (
@@ -64,7 +66,7 @@ def test_near_miss_include_suggestion():
         source,
         "/fake/test.ivy",
         resolve_callback=resolver,
-        basename_map=known_basenames,
+        workspace_modules=lambda: known_basenames,
     )
     near_miss = [i for i in issues if i.code == "ivy.include.nearMiss"]
     assert len(near_miss) == 1
@@ -84,7 +86,7 @@ def test_no_near_miss_when_no_close_match():
         source,
         "/fake/test.ivy",
         resolve_callback=resolver,
-        basename_map=known_basenames,
+        workspace_modules=lambda: known_basenames,
     )
     near_miss = [i for i in issues if i.code == "ivy.include.nearMiss"]
     assert len(near_miss) == 0
@@ -319,6 +321,49 @@ def test_nonempty_after_init_ok():
     assert "ivy.state.emptyInit" not in codes
 
 
+@pytest.mark.parametrize(
+    "line",
+    [
+        "# after init { }",
+        "<<< after init { } >>>",
+        'attribute a = "after init { }"',
+    ],
+    ids=["comment", "native", "quoted"],
+)
+def test_an_empty_after_init_that_is_not_code_is_not_reported(line):
+    issues = check_structural_issues(f"#lang ivy1.7\n{line}\n", "/fake/test.ivy")
+    assert "ivy.state.emptyInit" not in [i.code for i in issues]
+
+
+def test_an_empty_after_init_below_one_in_a_comment_is_reported_at_its_own_line():
+    source = "#lang ivy1.7\n# after init {\nafter init {\n}\n"
+    issues = check_structural_issues(source, "/fake/test.ivy")
+    assert [i.line for i in issues if i.code == "ivy.state.emptyInit"] == [2]
+
+
+@pytest.mark.parametrize("between", ["# nothing yet", "<<< int i; >>>"])
+def test_an_empty_after_init_with_no_code_before_its_brace_is_reported(between):
+    source = f"#lang ivy1.7\nafter init {between}\n{{\n}}\n"
+    issues = check_structural_issues(source, "/fake/test.ivy")
+    assert [i.line for i in issues if i.code == "ivy.state.emptyInit"] == [1]
+
+
+@pytest.mark.parametrize("body", ["# nothing to set", "# a } here", "<<< int i; >>>"])
+def test_an_after_init_block_holding_only_a_comment_or_native_code_is_not_empty(body):
+    source = f"#lang ivy1.7\nafter init {{\n    {body}\n}}\n"
+    issues = check_structural_issues(source, "/fake/test.ivy")
+    assert "ivy.state.emptyInit" not in [i.code for i in issues]
+
+
+def test_a_quoted_after_init_starts_no_init_block():
+    source = (
+        "#lang ivy1.7\nrelation r(X:t)\naction a = {\n"
+        '    m := "after init";\n    r(X) := false\n}\n'
+    )
+    issues = check_structural_issues(source, "/fake/test.ivy")
+    assert "ivy.state.missingInit" in [i.code for i in issues]
+
+
 def test_duplicate_declaration_same_file():
     source = "#lang ivy1.7\nrelation foo(C:cid)\nrelation foo(C:cid)\n"
     issues = check_structural_issues(source, "/fake/test.ivy")
@@ -406,7 +451,6 @@ def test_range_precision_unresolved_include():
         source,
         "/fake/test.ivy",
         resolve_callback=resolver,
-        basename_map={},
     )
     d = _diag_by_code(issues, "ivy.module.unresolvedInclude")
     assert d is not None
@@ -430,7 +474,7 @@ def test_range_precision_near_miss_include():
         source,
         "/fake/test.ivy",
         resolve_callback=resolver,
-        basename_map=known_basenames,
+        workspace_modules=lambda: known_basenames,
     )
     d = _diag_by_code(issues, "ivy.include.nearMiss")
     assert d is not None
@@ -659,21 +703,31 @@ class TestDuplicateIncludes:
         source = "#lang ivy1.7\ninclude quic_time\n# include quic_time\n"
         assert check_duplicate_includes(source, "/fake/test.ivy") == []
 
+    def test_a_quoted_native_block_mark_hides_no_repeat(self):
+        from ivy_lsp.core.structural_lint import check_duplicate_includes
+
+        source = (
+            "#lang ivy1.7\ninclude quic_time\n"
+            'attribute a = "<<<"\ninclude quic_time\n'
+        )
+        diags = check_duplicate_includes(source, "/fake/test.ivy")
+        assert [d.line for d in diags] == [3]
+
 
 class TestIncludeNearMiss:
     """`ivy.include.nearMiss` needed an input, not a producer.
 
-    `_find_near_miss` was written and reachable, but every caller passed
-    `basename_map=None`, so the suggestion branch could never be taken and the
-    code was registered-but-unproducible. Both surfaces now supply the map from
-    a file list they already cache.
+    The search for a close name was written and reachable, but every caller passed
+    no names to it, so the suggestion branch could never be taken and the code
+    was registered-but-unproducible. Both surfaces now pass what the include
+    resolver knows.
     """
 
     @staticmethod
     def _unresolvable(_name, _from_file):
         return None
 
-    BASENAMES = {"quic_time": ["quic/quic_stack/quic_time.ivy"]}
+    MODULES = {"quic_time"}
 
     def test_a_misspelled_include_suggests_the_real_file(self):
         from ivy_lsp.core.structural_lint import check_unresolved_includes_raw
@@ -682,7 +736,7 @@ class TestIncludeNearMiss:
             "#lang ivy1.7\ninclude quic_tyme\n",
             "f.ivy",
             self._unresolvable,
-            self.BASENAMES,
+            lambda: self.MODULES,
         )
         assert len(diags) == 1
         assert diags[0].code == "ivy.include.nearMiss"
@@ -695,15 +749,15 @@ class TestIncludeNearMiss:
             "#lang ivy1.7\ninclude zzzz_nothing_like_this\n",
             "f.ivy",
             self._unresolvable,
-            self.BASENAMES,
+            lambda: self.MODULES,
         )
         assert len(diags) == 1
         assert diags[0].code == "ivy.module.unresolvedInclude"
 
-    def test_without_the_map_it_falls_back(self):
+    def test_without_the_names_it_falls_back(self):
         """A resolver answering ``None`` for everything flags an unresolved include.
 
-        With no basename map there is no near-miss to suggest, so the plain
+        With no module names there is no near-miss to suggest, so the plain
         ``ivy.module.unresolvedInclude`` diagnostic is what remains; the
         near-miss case is pinned beside it by the strict-``None`` test below.
         """
@@ -725,22 +779,24 @@ class TestIncludeNearMiss:
             return None
 
         diags = check_unresolved_includes_raw(
-            "#lang ivy1.7\ninclude quic_tyme\n", "f.ivy", strict, self.BASENAMES
+            "#lang ivy1.7\ninclude quic_tyme\n", "f.ivy", strict, lambda: self.MODULES
         )
         assert calls == ["quic_tyme"]
         assert [d.code for d in diags] == ["ivy.include.nearMiss"]
 
-    def test_the_mcp_context_hands_its_basename_cache_to_the_near_miss(self):
-        """``ToolContext.check_structural_issues`` passes the cache through.
+    def test_the_mcp_context_hands_its_resolvers_modules_to_the_near_miss(self):
+        """``ToolContext.check_structural_issues`` passes the names through.
 
-        A context that dropped the map (or passed an empty one) would report
+        A context that dropped the names (or passed none) would report
         the plain unresolved include and the suggestion would be unreachable
         on the MCP surface.
         """
         from ivy_lsp.mcp.context import ToolContext
 
         ctx = ToolContext(root="/tmp", staging_dir=None)
-        ctx.get_basename_cache = lambda: self.BASENAMES
+        ctx.include_resolver = SimpleNamespace(
+            workspace_modules=lambda: self.MODULES, stdlib_modules=frozenset
+        )
 
         diags = ctx.check_structural_issues(
             "#lang ivy1.7\ninclude quic_tyme\n", "f.ivy", self._unresolvable
@@ -821,7 +877,10 @@ class TestNamesWrittenWithDots:
         assert _messages(issues, "ivy.state.missingInit") == []
 
     def test_a_bare_assignment_inside_the_object_counts(self):
-        """A bare `r` in `object a`'s `after init` counts for a top-level `relation a.r`."""
+        """A bare `r` in the `after init` of `object a` counts for `relation a.r`.
+
+        The relation stands at the top level, outside the object.
+        """
         issues = _qualified_lint(
             "relation a.r(X:t)\n"
             "object a = {\n"

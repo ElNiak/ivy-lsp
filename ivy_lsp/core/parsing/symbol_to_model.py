@@ -23,11 +23,15 @@ node kind here, converts by its detail as it always has.
 A node's id is its row's file, line, qualified name and node class (``symbol`` or
 ``type``), so two rows of one name on one line, which Ivy's parser makes for a
 module instance's members, each keep their own node.
+
+Every node carries the analysis tier ``tier2``, whichever reading made its row:
+these are the rows a file's Tier 2 stands for, so a stored row and a live one carry
+one label, and a cheaper analysis does not remove them. How a file was read is the
+stored index's per-file record (``parse_tier``), a vocabulary of its own.
 """
 
 from __future__ import annotations
 
-import logging
 import re
 from typing import TYPE_CHECKING, List, Literal, NamedTuple, Optional, Tuple
 
@@ -37,8 +41,10 @@ from ivy_lsp.core.parsing.statements import (
     DECLARATION_MODIFIERS,
     continues,
     declaration_statement,
+    parse_params,
     split_detail_keyword,
 )
+from ivy_lsp.core.parsing.symbols import MONITOR_KEYWORDS, iter_qualified_rows
 from ivy_lsp.core.patterns import (
     ACTION_SIG_RE,
     ALIAS_RE,
@@ -50,12 +56,13 @@ from ivy_lsp.core.patterns import (
     RELATION_RE,
     TYPE_RE,
 )
+from ivy_lsp.infra.observability import get_logger
 
 if TYPE_CHECKING:
     from ivy_lsp.core.parsing.symbols import IvySymbol
     from ivy_lsp.core.semantic.model import SemanticModel
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 # Detail strings that refine SymbolKind.Function
 _FUNCTION_DETAIL_MAP: dict[str, str] = {
@@ -72,7 +79,10 @@ _MODULE_DETAIL_MAP: dict[str, str] = {
 }
 
 # The node kind each declaration keyword makes; "type" is a ``TypeNode``.
-_KEYWORD_KINDS: dict[str, str] = {
+# Navigation reads a row's kind from it too, so a row and its node agree. A
+# variant's type row makes its ``TypeNode``; a struct field's row (``field``)
+# makes no node.
+KEYWORD_KINDS: dict[str, str] = {
     "action": "action",
     "import action": "action",
     "export action": "action",
@@ -88,20 +98,12 @@ _KEYWORD_KINDS: dict[str, str] = {
     "isolate": "isolate",
     "instance": "instance",
     "type": "type",
+    "variant": "type",
     "alias": "type",
 }
 
-# The keywords of a monitor's and an ``implement``'s rows: the block's own row,
-# named by its target, and the action Ivy's parser generates for its body.
-_MONITOR_KEYWORDS = frozenset({"before", "after", "around", "implement"})
-
 # An enum's opening on a lexer line: ``type c2 = {``.
 _ENUM_OPEN_RE = re.compile(r"=\s*\{")
-
-# Regex to extract params from detail strings like "(x:nat, y:bool)"
-_PARAMS_RE = re.compile(r"\(([^)]*)\)")
-# Regex to extract return sort from detail strings like "returns (ok:bool)"
-_RETURNS_RE = re.compile(r"returns\s*\(([^)]*)\)")
 
 
 class _Parts(NamedTuple):
@@ -109,7 +111,8 @@ class _Parts(NamedTuple):
 
     ``sort`` is the text after a declaration's ``:`` (a function's range sort, an
     individual's sort) or an alias's aliased sort; ``returns`` is an action's
-    return list as written (``ok:bool``).
+    return list as written (``ok:bool``); ``variants`` are an enum's members;
+    ``base_sort`` is the sort a variant's type is a variant of (``of B``).
     """
 
     params: Tuple[str, ...] = ()
@@ -117,6 +120,7 @@ class _Parts(NamedTuple):
     returns: Optional[str] = None
     is_enum: bool = False
     variants: Tuple[str, ...] = ()
+    base_sort: Optional[str] = None
 
 
 def _node_id(
@@ -126,44 +130,17 @@ def _node_id(
     return f"{filepath}:{line}:{qualified_name}:{node_class}"
 
 
+# The analysis tier of every node made here; never the tier that read the file.
+_NODE_TIER: Literal["tier2"] = "tier2"
+
+
 def _tier_label(tier_used: int) -> Literal["tier1", "tier2", "tier3"]:
-    """Convert numeric tier to the Tier literal expected by node dataclasses."""
+    """Name the tier that read the rows, which says how a detail is written."""
     if tier_used == 1:
         return "tier1"
     if tier_used == 2:
         return "tier2"
     return "tier3"
-
-
-def _parse_params(detail: Optional[str]) -> Tuple[List[str], Optional[str]]:
-    """Extract parameter list and return sort from a detail string.
-
-    Returns ``(params, return_sort)`` where *params* is a list of
-    stripped parameter strings and *return_sort* is the first return
-    type string or ``None``.
-    """
-    params: List[str] = []
-    return_sort: Optional[str] = None
-
-    if not detail:
-        return params, return_sort
-
-    # Extract return sort first (so the returns(...) isn't captured as params)
-    ret_match = _RETURNS_RE.search(detail)
-    if ret_match:
-        return_sort = ret_match.group(1).strip()
-
-    # Extract params (first parenthesized group that is NOT the returns clause)
-    param_match = _PARAMS_RE.search(detail)
-    if param_match:
-        raw = param_match.group(1)
-        # Make sure this isn't the returns(...) group
-        if ret_match and param_match.start() == ret_match.start() + len("returns "):
-            pass  # skip, this is the returns group
-        elif raw.strip():
-            params = [p.strip() for p in raw.split(",") if p.strip()]
-
-    return params, return_sort
 
 
 def _split_list(raw: Optional[str]) -> Tuple[str, ...]:
@@ -180,12 +157,13 @@ def _stripped(text: Optional[str]) -> Optional[str]:
     return text.strip() or None
 
 
-def _parser_shape_parts(kind: str, detail: Optional[str], tier: str) -> _Parts:
-    """Read a detail in Ivy's parser's shape (``(X:t) : t``, ``enum: a, b``).
+def parser_shape_parts(kind: str, detail: Optional[str], tier: str) -> _Parts:
+    """Read a detail in Ivy's parser's shape (``(X:t) : t``, ``enum: a, b``, ``of b``).
 
     The regular-expression scan's details take the same shape, except that one
     which is a declaration keyword alone (``relation``, ``type``) reads as no
-    detail.
+    detail. Navigation reads a row's detail with it too, so a row and its node
+    agree.
 
     Args:
         kind: The node kind the row's keyword makes.
@@ -205,11 +183,13 @@ def _parser_shape_parts(kind: str, detail: Optional[str], tier: str) -> _Parts:
     if not text or continues(text):
         return _Parts()
     if kind == "type":
+        if text.startswith("of "):
+            return _Parts(base_sort=_stripped(text[len("of ") :]))
         if not text.startswith("enum:"):
             return _Parts()
         return _Parts(is_enum=True, variants=_split_list(text[len("enum:") :]))
     if kind == "action":
-        params, returns = _parse_params(text)
+        params, returns = parse_params(text)
         return _Parts(params=tuple(params), returns=returns)
     params_read: Tuple[str, ...] = ()
     if text.startswith("("):
@@ -318,7 +298,8 @@ def populate_model_from_symbols(
     filepath:
         Absolute path of the source file these symbols came from.
     tier_used:
-        Which extraction tier produced these symbols (1, 2, or 3).
+        Which extraction tier produced these symbols (1, 2, or 3); it says how
+        their details are read, and no node carries it.
 
     Returns:
         The number of nodes added.
@@ -327,23 +308,16 @@ def populate_model_from_symbols(
 
     tier = _tier_label(tier_used)
     count = 0
-
-    def _walk(syms: List[IvySymbol], prefix: str) -> None:
-        nonlocal count
-        for sym in syms:
-            qname = f"{prefix}.{sym.name}" if prefix else sym.name
-            count += _add_symbol_node(
-                model,
-                sym,
-                filepath,
-                tier,
-                SymbolNode,
-                TypeNode,
-                qualified_name_override=qname if prefix else None,
-            )
-            _walk(sym.children, qname)
-
-    _walk(symbols, "")
+    for qname, sym in iter_qualified_rows(symbols):
+        count += _add_symbol_node(
+            model,
+            sym,
+            filepath,
+            tier,
+            SymbolNode,
+            TypeNode,
+            qualified_name_override=qname,
+        )
     return count
 
 
@@ -365,16 +339,16 @@ def _add_symbol_node(
     """
     keyword = sym.decl_keyword
     kind: Optional[str]
-    if keyword in _MONITOR_KEYWORDS:
+    if keyword in MONITOR_KEYWORDS:
         if not MIXER_NAME_RE.match(sym.name):
             # The block's own row, named by its target: the target keeps its node.
             return 0
         kind = "action"
     else:
-        kind = _KEYWORD_KINDS.get(keyword) if keyword else None
+        kind = KEYWORD_KINDS.get(keyword) if keyword else None
     if kind is None:
         return _add_node_by_detail(
-            model, sym, filepath, tier, SymbolNode, TypeNode, qualified_name_override
+            model, sym, filepath, SymbolNode, TypeNode, qualified_name_override
         )
 
     name = sym.name
@@ -383,7 +357,7 @@ def _add_symbol_node(
     if tier == "tier2":
         parts = _lexer_line_parts(sym)
     else:
-        parts = _parser_shape_parts(kind, sym.detail, tier)
+        parts = parser_shape_parts(kind, sym.detail, tier)
 
     if kind == "type":
         model.add_node(
@@ -396,7 +370,7 @@ def _add_symbol_node(
                 sort_name=parts.sort if keyword == "alias" else None,
                 is_enum=parts.is_enum,
                 variants=list(parts.variants),
-                tier=tier,
+                tier=_NODE_TIER,
             )
         )
         return 1
@@ -426,7 +400,7 @@ def _add_symbol_node(
             arity=len(params),
             params=list(params),
             return_sort=return_sort,
-            tier=tier,
+            tier=_NODE_TIER,
         )
     )
     return 1
@@ -436,7 +410,6 @@ def _add_node_by_detail(
     model: SemanticModel,
     sym: IvySymbol,
     filepath: str,
-    tier: Literal["tier1", "tier2", "tier3"],
     SymbolNode: type,
     TypeNode: type,
     qualified_name_override: Optional[str] = None,
@@ -469,7 +442,7 @@ def _add_node_by_detail(
                 line=line,
                 is_enum=is_enum,
                 variants=variants,
-                tier=tier,
+                tier=_NODE_TIER,
             )
         )
         return 1
@@ -488,7 +461,7 @@ def _add_node_by_detail(
             if detail_lower.startswith("(") and ":" not in detail_lower.split(")")[0]:
                 kind = "relation"
 
-        params, return_sort = _parse_params(detail)
+        params, return_sort = parse_params(detail)
         model.add_node(
             SymbolNode(
                 id=_node_id(filepath, line, qualified_name, "symbol"),
@@ -499,7 +472,7 @@ def _add_node_by_detail(
                 line=line,
                 params=params,
                 return_sort=return_sort,
-                tier=tier,
+                tier=_NODE_TIER,
             )
         )
         return 1
@@ -522,7 +495,7 @@ def _add_node_by_detail(
                 kind=kind,
                 file=filepath,
                 line=line,
-                tier=tier,
+                tier=_NODE_TIER,
             )
         )
         return 1
@@ -541,7 +514,7 @@ def _add_node_by_detail(
                 file=filepath,
                 line=line,
                 sort_name=sort_name,
-                tier=tier,
+                tier=_NODE_TIER,
             )
         )
         return 1

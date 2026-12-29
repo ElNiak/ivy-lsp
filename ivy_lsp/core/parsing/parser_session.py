@@ -1,17 +1,19 @@
 """Parser state isolation for safe sequential Ivy parsing."""
 
-import logging
 import os
 import threading
 import time
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from typing import Any, Callable, List, Optional, Tuple
 
 from ivy_lsp.core.environment import ivy_stdlib_dir
+from ivy_lsp.core.parsing import token_stream
 from ivy_lsp.infra.config import get_config
+from ivy_lsp.infra.observability import get_logger
 from ivy_lsp.infra.observability.core import add_wait
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 # Serializes access to Ivy's module-level globals across threads.
 # Without this, two parses on different threads clobber each other's state.
@@ -130,6 +132,13 @@ class ParserSession:
             key; 30 s by default, at least 5 s), read when the session is built.
         holder: Label stamped on the lock while this session holds it.
             ``None`` uses the current thread's name.
+        labels_apart: True puts Ivy's label counter back on exit.  Ivy numbers
+            each monitor's body and each assertion's label from one counter
+            for the whole process, so a parse moves the numbers every later
+            parse gives.  For a parse whose rows join no index: its labels then
+            leave the numbering of the index's own parses as it was.  A parse
+            for an index keeps the counter moving, so no two files of the
+            index share a number.
 
     Raises:
         TimeoutError: On entry, if the lock is not acquired in time.  The
@@ -139,11 +148,15 @@ class ParserSession:
     """
 
     def __init__(
-        self, timeout: Optional[float] = None, holder: Optional[str] = None
+        self,
+        timeout: Optional[float] = None,
+        holder: Optional[str] = None,
+        labels_apart: bool = False,
     ) -> None:
-        """Store the lock acquisition timeout and the holder label."""
+        """Store the lock acquisition timeout, the holder label and the labels' fate."""
         self._timeout = timeout if timeout is not None else get_config().lock_timeout
         self._holder = holder or threading.current_thread().name
+        self._labels_apart = labels_apart
 
     def __enter__(self):
         """Acquire the parser lock and save all Ivy parser globals."""
@@ -194,6 +207,9 @@ class ParserSession:
                 "ia.reference_lineno": ia.reference_lineno,
                 "ia.always_clone_with_fresh_id": ia.always_clone_with_fresh_id,
             }
+            # Never reset: the counter runs on from parse to parse.  Read here
+            # so a session whose labels stay apart can put it back.
+            self._label_counter = ip.label_counter
 
             # Reset to clean defaults
             ip.error_list = []
@@ -204,7 +220,7 @@ class ParserSession:
             ip.common_attribute = None
             ip.importer = None
             iu.filename = None
-            iu.ivy_language_version = "1.7"
+            iu.ivy_language_version = token_stream.ENGINE_LANGUAGE_VERSION
             ia.lf_counter = 0
             ia.reference_lineno = None
             ia.always_clone_with_fresh_id = False
@@ -224,6 +240,9 @@ class ParserSession:
             import ivy.ivy_parser as ip
             import ivy.ivy_utils as iu
 
+            # Put back first: no restore below can then keep it from being done.
+            if self._labels_apart:
+                ip.label_counter = self._label_counter
             ip.error_list = self._saved["ip.error_list"]
             ip.stack = self._saved["ip.stack"]
             ip.special_attribute = self._saved["ip.special_attribute"]
@@ -303,12 +322,44 @@ class IvyParserWrapper:
         candidate = os.path.join(std_dir, name + ".ivy")
         return candidate if os.path.isfile(candidate) else None
 
+    def parse_labels_apart(
+        self,
+        source: str,
+        filename: str = "<string>",
+        timeout: Optional[float] = None,
+        holder: Optional[str] = None,
+    ) -> ParseResult:
+        """Parse as :meth:`parse` does, leaving Ivy's label counter where it was.
+
+        For a parse whose rows join no index (:class:`ParserSession`,
+        ``labels_apart``): the index's own later parses then number their
+        monitors and assertions as they would have without it.
+
+        Args:
+            source: Ivy source code to parse.
+            filename: Logical filename for error messages.
+            timeout: Seconds to wait for the parser lock.  ``None`` uses the
+                default.
+            holder: Label stamped on the parser lock while this parse holds
+                it.  ``None`` uses the current thread's name.
+
+        Returns:
+            The parse, as :meth:`parse` gives it.
+
+        Raises:
+            TimeoutError: If the lock cannot be acquired within *timeout*.
+        """
+        return self.parse(
+            source, filename, timeout=timeout, holder=holder, labels_apart=True
+        )
+
     def parse(
         self,
         source: str,
         filename: str = "<string>",
         timeout: Optional[float] = None,
         holder: Optional[str] = None,
+        labels_apart: bool = False,
     ) -> ParseResult:
         """Parse Ivy source with full global state isolation.
 
@@ -320,6 +371,9 @@ class IvyParserWrapper:
                 that can fall back to cached data.
             holder: Label stamped on the parser lock while this parse holds
                 it.  ``None`` uses the current thread's name.
+            labels_apart: True leaves Ivy's label counter where this parse
+                found it (:class:`ParserSession`), for a parse whose rows join
+                no index.
 
         Raises:
             TimeoutError: If the lock cannot be acquired within *timeout*.
@@ -335,7 +389,7 @@ class IvyParserWrapper:
                 "Install via 'pip install z3-solver'."
             ) from exc
 
-        with ParserSession(timeout=timeout, holder=holder):
+        with ParserSession(timeout=timeout, holder=holder, labels_apart=labels_apart):
             iu.filename = filename
             # The file being parsed, by real path: Ivy's include guard is by
             # bare name and never holds it, so an include cycle would read it
@@ -393,8 +447,17 @@ class IvyParserWrapper:
                     )
                     with iu.SourceFile(candidate):
                         return ip.parse("", nested=True)
-                with open(candidate) as f:
-                    content = f.read()
+                try:
+                    with open(candidate) as f:
+                        content = f.read()
+                except UnicodeDecodeError as exc:
+                    # The decoder's own error names neither the file nor a line.
+                    line = exc.object.count(b"\n", 0, exc.start) + 1
+                    raise iu.IvyError(
+                        SimpleNamespace(lineno=iu.Location(candidate, line)),
+                        f"the file is not {exc.encoding.upper()} text "
+                        f"(byte 0x{exc.object[exc.start]:02x})",
+                    ) from exc
                 with iu.SourceFile(candidate):
                     return ip.parse(content, nested=True)
 

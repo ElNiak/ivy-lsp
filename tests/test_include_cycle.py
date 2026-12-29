@@ -21,19 +21,16 @@ import json
 import os
 import re
 
+import ivy  # noqa: F401
 import pytest
 
-pytest.importorskip("ivy")
-
-from ivy_lsp.core.analysis.requirement_extractor import (  # noqa: E402
-    extract_requirements_full,
-)
-from ivy_lsp.core.indexer.include_resolver import IncludeResolver  # noqa: E402
-from ivy_lsp.core.indexer.workspace_indexer import WorkspaceIndexer  # noqa: E402
-from ivy_lsp.core.parsing.ast_to_symbols import ast_to_symbols  # noqa: E402
-from ivy_lsp.core.parsing.parser_session import IvyParserWrapper  # noqa: E402
-from ivy_lsp.core.workspace.detection import WorkspaceConfig  # noqa: E402
-from ivy_lsp.lsp import index_builder  # noqa: E402
+from ivy_lsp.core.analysis.requirement_extractor import extract_requirements_full
+from ivy_lsp.core.indexer.include_resolver import IncludeResolver
+from ivy_lsp.core.indexer.workspace_indexer import WorkspaceIndexer
+from ivy_lsp.core.parsing.ast_to_symbols import ast_to_symbols
+from ivy_lsp.core.parsing.parser_session import IvyParserWrapper
+from ivy_lsp.core.workspace.detection import WorkspaceConfig
+from ivy_lsp.lsp import index_builder
 
 pytestmark = pytest.mark.unit
 
@@ -64,7 +61,7 @@ CYC_B_BACK = "#lang ivy1.7\n\ninclude cyc_a\n\naction other(x:t)\n"
 
 # What cyc_a.ivy writes, read once: its requirements' targets, and how many of
 # its declarations carry its location.
-ONCE = ["bar.go", "plain"]
+ONCE = ["mm.go", "plain"]
 ONCE_DECLS = 4
 
 
@@ -251,7 +248,7 @@ class TestEveryRoute:
         builder.build_protocol(proto)
 
         with open(os.path.join(proto, ".ivy-index", "requirements.json")) as fh:
-            stored = json.load(fh)["cyc_a.ivy"]
+            stored = json.load(fh)["cyc_a.ivy"]["requirements"]
         assert {r["extraction_tier"] for r in stored} == {"ast"}
         assert [r["monitor_action"] for r in stored] == ONCE
         with open(os.path.join(proto, ".ivy-index", "symbols.json")) as fh:
@@ -308,7 +305,7 @@ class TestEveryRoute:
 
 
 def test_the_stored_index_format_records_the_cycle_read_once():
-    """Format 11 is the first at which a file on an include cycle stores its rows once."""
+    """From format 11 on, a file on an include cycle stores its rows once."""
     assert index_builder.INDEX_FORMAT_VERSION >= 11
     with open(index_builder.__file__) as fh:
         history = fh.read()

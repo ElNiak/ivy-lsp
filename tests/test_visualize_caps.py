@@ -18,8 +18,8 @@ Pins engine-landing 60 (Q1, Q4-Q8, Q11, Q12) as 75 reads it (R1-R3, D1-D5).
 - 57 Q4/Q9 where 60 keeps them: ``maxItems <= 0`` is uncapped. With no
   ``maxItems`` the graph handlers keep every node and cut pairs at 500, unless
   the backstop applies. Layers have no default cap: a numeric ``maxItems > 0``
-  cuts them, and over ``MAX_RESPONSE_BYTES`` ``_cap_response`` cuts them and
-  writes ``totalCount``. The MCP tool passes its ``max_items`` in.
+  cuts them, and over ``MAX_RESPONSE_BYTES`` ``cap_response`` cuts them and
+  writes ``total_layers``. The MCP tool passes its ``max_items`` in.
 - 57 Q5: the state machine's transitions come from the scoped actions only.
 """
 
@@ -33,7 +33,6 @@ from pathlib import Path
 
 import pytest
 
-import ivy_lsp.lsp.visualization as visualization_module
 from ivy_lsp.core.analysis.requirement_graph import (
     ActionNode,
     EdgeType,
@@ -43,18 +42,20 @@ from ivy_lsp.core.analysis.requirement_graph import (
     node_id,
 )
 from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel
+from ivy_lsp.infra.utils import response_cap
 from ivy_lsp.lsp.viz_graphs import (
     handle_action_dependency_graph,
     handle_layered_overview,
     handle_state_machine_view,
 )
-from tests.helpers.mcp_helpers import extract_text
-from tests.test_visualization import (
-    _build_graph,
-    _build_graph_for_state_machine,
-    _build_graph_with_shared_state,
-    _FakeServer,
+from tests.helpers.graph_views import (
+    GraphServer,
+    shared_state_graph,
+    state_machine_graph,
+    three_read_vars_graph,
+    two_action_graph,
 )
+from tests.helpers.mcp_helpers import extract_text, get_mcp_app
 
 # ---------------------------------------------------------------------------
 # Graph builders
@@ -74,7 +75,7 @@ def _build_graph_with_many_transitions(n_read: int = 23, n_write: int = 23):
         kind="require",
         formula_text="big_ok",
         line=1,
-        col=0,
+        start_col=0,
         file="/test/big.ivy",
         monitor_action="big_act",
         mixin_kind="before",
@@ -107,7 +108,8 @@ def _build_graph_with_many_transitions(n_read: int = 23, n_write: int = 23):
                     protocol="",
                 )
             )
-            graph.add_edge(req.id, etype, node_id("", var))
+            source = "/big_act" if etype == EdgeType.WRITES else req.id
+            graph.add_edge(source, etype, node_id("", var))
     return graph
 
 
@@ -130,7 +132,7 @@ def _build_graph_with_many_edges(n_writers: int = 23, n_readers: int = 23):
                     kind=kind,
                     formula_text=f"{role}{i}_ok",
                     line=i,
-                    col=0,
+                    start_col=0,
                     file="/test/many.ivy",
                     monitor_action=f"{role}_act{i}",
                     mixin_kind="after" if role == "w" else "before",
@@ -160,48 +162,10 @@ def _build_graph_with_many_edges(n_writers: int = 23, n_readers: int = 23):
         )
     )
     for req in reqs:
-        etype = EdgeType.WRITES if req.kind == "ensure" else EdgeType.READS
-        graph.add_edge(req.id, etype, "/shared")
-    return graph
-
-
-def _build_graph_with_three_read_vars():
-    """One action reading three variables: three state nodes, nine transitions."""
-    graph = ScopedRequirementModel()
-    req = RequirementNode(
-        id="/test/three.ivy:1",
-        kind="require",
-        formula_text="a = b & b = c",
-        line=1,
-        col=0,
-        file="/test/three.ivy",
-        monitor_action="check_abc",
-        mixin_kind="before",
-    )
-    graph.add_file_requirements("/test/three.ivy", [req])
-    graph.add_action(
-        ActionNode(
-            id="/check_abc",
-            name="check_abc",
-            qualified_name="three.check_abc",
-            file="/test/three.ivy",
-            line=1,
-            protocol="",
-        )
-    )
-    for i, var in enumerate(("a", "b", "c")):
-        graph.add_state_var(
-            StateVarNode(
-                id=node_id("", var),
-                name=var,
-                qualified_name=f"three.{var}",
-                file="/test/three.ivy",
-                line=10 + i,
-                is_relation=False,
-                protocol="",
-            )
-        )
-        graph.add_edge(req.id, EdgeType.READS, node_id("", var))
+        if req.kind == "ensure":
+            graph.add_edge(node_id("", req.monitor_action), EdgeType.WRITES, "/shared")
+        else:
+            graph.add_edge(req.id, EdgeType.READS, "/shared")
     return graph
 
 
@@ -220,7 +184,7 @@ def _build_graph_with_out_of_scope_writer():
         kind="require",
         formula_text="shared = ready",
         line=5,
-        col=0,
+        start_col=0,
         file=in_file,
         monitor_action="in_act",
         mixin_kind="before",
@@ -230,7 +194,7 @@ def _build_graph_with_out_of_scope_writer():
         kind="ensure",
         formula_text="shared := done",
         line=9,
-        col=0,
+        start_col=0,
         file=out_file,
         monitor_action="out_act",
         mixin_kind="after",
@@ -269,20 +233,12 @@ def _build_graph_with_out_of_scope_writer():
         )
     )
     graph.add_edge(r_in.id, EdgeType.READS, "/shared")
-    graph.add_edge(r_out.id, EdgeType.WRITES, "/shared")
+    graph.add_edge("/out_act", EdgeType.WRITES, "/shared")
     return graph
 
 
-def _mcp_app_with_graph(tmp_path, graph):
-    from ivy_lsp.mcp.startup import start_mcp
-
-    return start_mcp(
-        workspace_root=str(tmp_path), requirement_graph=graph, _return_app=True
-    )
-
-
 def _build_rw_graph(filepath, actions, state_vars, invariants=()):
-    """Build a one-file graph: one ``require`` per action reads and writes vars.
+    """Build a one-file graph: actions write vars, and a ``require`` on each reads some.
 
     Requirements go in first, because ``add_file_requirements`` clears the
     file's nodes. Every node is named as its id.
@@ -304,7 +260,7 @@ def _build_rw_graph(filepath, actions, state_vars, invariants=()):
             kind="require",
             formula_text=f"{action_id}_ok",
             line=line,
-            col=0,
+            start_col=0,
             file=filepath,
             monitor_action=action_id,
             mixin_kind="before",
@@ -335,11 +291,11 @@ def _build_rw_graph(filepath, actions, state_vars, invariants=()):
                 protocol="",
             )
         )
-    for req, (_, reads, writes) in zip(reqs, actions):
+    for req, (action_id, reads, writes) in zip(reqs, actions):
         for var in reads:
             graph.add_edge(req.id, EdgeType.READS, node_id("", var))
         for var in writes:
-            graph.add_edge(req.id, EdgeType.WRITES, node_id("", var))
+            graph.add_edge(node_id("", action_id), EdgeType.WRITES, node_id("", var))
     for i, (prop_id, name, reads) in enumerate(invariants):
         graph.add_property(
             PropertyNode(
@@ -552,7 +508,7 @@ def _build_guards_graph():
             kind=kind,
             formula_text=text,
             line=line,
-            col=col,
+            start_col=col,
             file=filepath,
             monitor_action="recv",
             mixin_kind="after" if kind == "ensure" else "before",
@@ -697,7 +653,7 @@ class TestDependencyGraphCaps:
         send_pkt. Only the ``reads`` edge conn_state -> recv_pkt joins the
         two kept nodes. Both totals are 3.
         """
-        server = _FakeServer(_build_graph_with_shared_state())
+        server = GraphServer(shared_state_graph())
         result = handle_action_dependency_graph(
             server, {"includeStateVars": True, "maxItems": 2}
         )
@@ -711,7 +667,7 @@ class TestDependencyGraphCaps:
 
     def test_default_cuts_edges_at_500_and_leaves_nodes_whole(self):
         """No maxItems: 529 edges cut to 500 with total_edges; 46 nodes uncut."""
-        server = _FakeServer(_build_graph_with_many_edges())
+        server = GraphServer(_build_graph_with_many_edges())
         result = handle_action_dependency_graph(server, {})
         assert len(result["edges"]) == 500
         assert result["total_edges"] == 529
@@ -721,7 +677,7 @@ class TestDependencyGraphCaps:
 
     def test_max_items_zero_is_uncapped(self):
         """maxItems=0: all 529 edges, no totals, not truncated."""
-        server = _FakeServer(_build_graph_with_many_edges())
+        server = GraphServer(_build_graph_with_many_edges())
         result = handle_action_dependency_graph(server, {"maxItems": 0})
         assert len(result["edges"]) == 529
         assert "total_edges" not in result
@@ -731,7 +687,7 @@ class TestDependencyGraphCaps:
 class TestStateMachineCaps:
     def test_max_items_caps_nodes_and_transitions_with_both_totals(self):
         """2 nodes and 2 transitions, maxItems=1: both cut to 1, both totals 2."""
-        server = _FakeServer(_build_graph_for_state_machine())
+        server = GraphServer(state_machine_graph())
         result = handle_state_machine_view(server, {"maxItems": 1})
         assert len(result["nodes"]) == 1
         assert len(result["transitions"]) == 1
@@ -741,7 +697,7 @@ class TestStateMachineCaps:
 
     def test_uncut_lists_record_no_total(self):
         """A maxItems above every list's length cuts nothing and records nothing."""
-        server = _FakeServer(_build_graph_for_state_machine())
+        server = GraphServer(state_machine_graph())
         result = handle_state_machine_view(server, {"maxItems": 10})
         assert "total_nodes" not in result
         assert "total_transitions" not in result
@@ -749,7 +705,7 @@ class TestStateMachineCaps:
 
     def test_default_cuts_transitions_at_500_and_leaves_nodes_whole(self):
         """No maxItems: 529 transitions cut to 500 with total_transitions."""
-        server = _FakeServer(_build_graph_with_many_transitions())
+        server = GraphServer(_build_graph_with_many_transitions())
         result = handle_state_machine_view(server, {})
         assert len(result["transitions"]) == 500
         assert result["total_transitions"] == 529
@@ -759,7 +715,7 @@ class TestStateMachineCaps:
 
     def test_non_numeric_max_items_falls_back_to_the_default(self):
         """A non-numeric maxItems behaves as no maxItems: the 500 cut."""
-        server = _FakeServer(_build_graph_with_many_transitions())
+        server = GraphServer(_build_graph_with_many_transitions())
         result = handle_state_machine_view(server, {"maxItems": "not-a-number"})
         assert len(result["transitions"]) == 500
         assert result["total_transitions"] == 529
@@ -767,7 +723,7 @@ class TestStateMachineCaps:
 
     def test_max_items_zero_is_uncapped(self):
         """maxItems=0: all 529 transitions, no totals, not truncated."""
-        server = _FakeServer(_build_graph_with_many_transitions())
+        server = GraphServer(_build_graph_with_many_transitions())
         result = handle_state_machine_view(server, {"maxItems": 0})
         assert len(result["transitions"]) == 529
         assert "total_transitions" not in result
@@ -777,7 +733,7 @@ class TestStateMachineCaps:
 class TestLayeredOverviewCaps:
     def test_max_items_caps_layers_with_total(self):
         """2 layers, maxItems=1: cut to 1 with total_layers 2."""
-        graph = _build_graph()
+        graph = two_action_graph()
         graph.add_action(
             ActionNode(
                 id="/close_conn",
@@ -788,7 +744,7 @@ class TestLayeredOverviewCaps:
                 protocol="",
             )
         )
-        server = _FakeServer(graph)
+        server = GraphServer(graph)
         assert len(handle_layered_overview(server, {})["layers"]) == 2
         result = handle_layered_overview(server, {"maxItems": 1})
         assert len(result["layers"]) == 1
@@ -797,7 +753,7 @@ class TestLayeredOverviewCaps:
 
     def test_default_leaves_layers_whole(self):
         """No maxItems: layers are uncapped and carry no total."""
-        server = _FakeServer(_build_graph())
+        server = GraphServer(two_action_graph())
         result = handle_layered_overview(server, {})
         assert "total_layers" not in result
 
@@ -811,7 +767,7 @@ class TestMcpPassesMaxItems:
     @pytest.mark.asyncio
     async def test_max_items_caps_state_machine_nodes(self, tmp_path):
         """42 defect 2: max_items=2 caps the three state nodes, total_nodes 3."""
-        mcp = _mcp_app_with_graph(tmp_path, _build_graph_with_three_read_vars())
+        mcp = get_mcp_app(str(tmp_path), three_read_vars_graph())
         result = await mcp.call_tool(
             "ivy_visualize", {"mode": "state_machine", "max_items": 2}
         )
@@ -824,7 +780,7 @@ class TestMcpPassesMaxItems:
     @pytest.mark.asyncio
     async def test_max_items_caps_dependency_edges(self, tmp_path):
         """Q4/60 Q1: max_items=2 keeps two nodes and the one edge between them."""
-        mcp = _mcp_app_with_graph(tmp_path, _build_graph_with_shared_state())
+        mcp = get_mcp_app(str(tmp_path), shared_state_graph())
         result = await mcp.call_tool(
             "ivy_visualize",
             {"mode": "dependencies", "include_state_vars": True, "max_items": 2},
@@ -843,7 +799,7 @@ class TestMcpPassesMaxItems:
 class TestStateMachineScope:
     def test_out_of_scope_writer_adds_no_transition(self):
         """out_act writes the in-scope variable but is out of scope: no transition."""
-        server = _FakeServer(_build_graph_with_out_of_scope_writer())
+        server = GraphServer(_build_graph_with_out_of_scope_writer())
         result = handle_state_machine_view(
             server, {"protocolFilter": "protocol-testing/p/"}
         )
@@ -873,7 +829,7 @@ class TestRankedViewClosure:
 
         The kept nodes are a prefix of the full order.
         """
-        server = _FakeServer(_build_closure_graph())
+        server = GraphServer(_build_closure_graph())
         full_ids = _ids(handler(server, {**params, "maxItems": 0}))
         for n in range(1, len(full_ids) + 2):
             result = handler(server, {**params, "maxItems": n})
@@ -893,7 +849,7 @@ class TestDegreeRanking:
 
         a_reader and c_reader tie at degree 1 and sort by id.
         """
-        server = _FakeServer(_build_ranked_dependency_graph())
+        server = GraphServer(_build_ranked_dependency_graph())
         result = handle_action_dependency_graph(server, {})
         assert _ids(result) == ["/b_writer", "/a_reader", "/c_reader"]
         assert _edges(result) == [
@@ -906,7 +862,7 @@ class TestDegreeRanking:
 
         a_reader 4, b_writer 3 = x 3 (by id), c_reader 2, y 1 = z 1.
         """
-        server = _FakeServer(_build_ranked_dependency_graph())
+        server = GraphServer(_build_ranked_dependency_graph())
         result = handle_action_dependency_graph(server, {"includeStateVars": True})
         assert [(n["id"], n["type"]) for n in result["nodes"]] == [
             ("/a_reader", "action"),
@@ -932,7 +888,7 @@ class TestDegreeRanking:
         The action m lands before the stateVar m because actions are appended
         first and the sort is stable; this test does not pin the type key.
         """
-        server = _FakeServer(_build_shared_id_dependency_graph())
+        server = GraphServer(_build_shared_id_dependency_graph())
         result = handle_action_dependency_graph(server, {"includeStateVars": True})
         assert [(n["id"], n["type"]) for n in result["nodes"]] == [
             ("/m", "action"),
@@ -952,7 +908,7 @@ class TestDegreeRanking:
 
         Counted twice, a would tie b at 2 and win by id.
         """
-        server = _FakeServer(_build_self_loop_state_graph())
+        server = GraphServer(_build_self_loop_state_graph())
         result = handle_state_machine_view(server, {})
         assert _ids(result) == ["/b", "/a", "/c", "/d"]
         assert _transitions(result) == [
@@ -970,7 +926,7 @@ class TestDegreeRanking:
 class TestZeroDegreeFill:
     def test_isolated_actions_appear_only_after_connected_ones(self):
         """Isolated actions inserted first come last, by (type, id), once N > 3."""
-        server = _FakeServer(_build_isolated_actions_graph())
+        server = GraphServer(_build_isolated_actions_graph())
         expected = ["/w1", "/r1", "/r2", "/m_idle", "/z_idle"]
         assert _ids(handle_action_dependency_graph(server, {})) == expected
         for n in range(1, len(expected) + 1):
@@ -979,7 +935,7 @@ class TestZeroDegreeFill:
 
     def test_invariants_appear_only_after_states_and_by_id(self):
         """Invariants are degree 0: after both states, by id, once N > 2."""
-        server = _FakeServer(_build_invariants_graph())
+        server = GraphServer(_build_invariants_graph())
         expected = ["/p", "/q", "/test/inv.ivy:301", "/test/inv.ivy:309"]
         assert _ids(handle_state_machine_view(server, {})) == expected
         for n in range(1, len(expected) + 1):
@@ -995,7 +951,7 @@ class TestZeroDegreeFill:
 class TestTotalsOnClosure:
     def test_state_machine_total_when_closure_alone_shortens_transitions(self):
         """maxItems=3: 3 transitions fit the cap, but b -> d names the cut node d."""
-        server = _FakeServer(_build_self_loop_state_graph())
+        server = GraphServer(_build_self_loop_state_graph())
         result = handle_state_machine_view(server, {"maxItems": 3})
         assert result.get("total_transitions") == 3
         assert _ids(result) == ["/b", "/a", "/c"]
@@ -1008,7 +964,7 @@ class TestTotalsOnClosure:
 
     def test_dependency_total_when_closure_alone_shortens_edges(self):
         """maxItems=2: 2 edges fit the cap, but w1 -> r2 names the cut node r2."""
-        server = _FakeServer(_build_isolated_actions_graph())
+        server = GraphServer(_build_isolated_actions_graph())
         result = handle_action_dependency_graph(server, {"maxItems": 2})
         assert result.get("total_edges") == 2
         assert _ids(result) == ["/w1", "/r1"]
@@ -1027,12 +983,10 @@ class TestGraphBackstop:
 
     def test_max_items_path_returns_the_largest_fitting_view(self, monkeypatch):
         """maxItems=5 over the limit: the view at 3, as maxItems=3 returns it."""
-        server = _FakeServer(_build_ranked_dependency_graph())
+        server = GraphServer(_build_ranked_dependency_graph())
         params = {"includeStateVars": True}
         view_3 = handle_action_dependency_graph(server, {**params, "maxItems": 3})
-        monkeypatch.setattr(
-            visualization_module, "MAX_RESPONSE_BYTES", len(json.dumps(view_3))
-        )
+        monkeypatch.setattr(response_cap, "MAX_RESPONSE_BYTES", len(json.dumps(view_3)))
         result = handle_action_dependency_graph(server, {**params, "maxItems": 5})
         assert "totalCount" not in result
         assert _ids(result) == ["/a_reader", "/b_writer", "/x"]
@@ -1049,12 +1003,10 @@ class TestGraphBackstop:
 
     def test_no_max_items_path_is_the_max_items_n_view(self, monkeypatch):
         """Q12/R3: no maxItems over the limit is exactly the maxItems=N view (N=4)."""
-        server = _FakeServer(_build_ranked_dependency_graph())
+        server = GraphServer(_build_ranked_dependency_graph())
         params = {"includeStateVars": True}
         view_4 = handle_action_dependency_graph(server, {**params, "maxItems": 4})
-        monkeypatch.setattr(
-            visualization_module, "MAX_RESPONSE_BYTES", len(json.dumps(view_4))
-        )
+        monkeypatch.setattr(response_cap, "MAX_RESPONSE_BYTES", len(json.dumps(view_4)))
         result = handle_action_dependency_graph(server, params)
         assert "totalCount" not in result
         assert _ids(result) == ["/a_reader", "/b_writer", "/x", "/c_reader"]
@@ -1076,12 +1028,10 @@ class TestGraphBackstop:
 
         The view at 5 fits, but N stops at the node count: 3 transitions.
         """
-        server = _FakeServer(_build_graph_with_three_read_vars())
+        server = GraphServer(three_read_vars_graph())
         view_3 = handle_state_machine_view(server, {"maxItems": 3})
         view_5 = handle_state_machine_view(server, {"maxItems": 5})
-        monkeypatch.setattr(
-            visualization_module, "MAX_RESPONSE_BYTES", len(json.dumps(view_5))
-        )
+        monkeypatch.setattr(response_cap, "MAX_RESPONSE_BYTES", len(json.dumps(view_5)))
         result = handle_state_machine_view(server, {})
         assert "totalCount" not in result
         assert _ids(result) == ["/a", "/b", "/c"]
@@ -1103,13 +1053,13 @@ class TestGraphBackstop:
         the 20 heavy isolated nodes. The largest view that fits is at N=560:
         ``hub`` and 559 readers, with 559 pairs.
         """
-        server = _FakeServer(_build_star_with_heavy_isolated_tail())
+        server = GraphServer(_build_star_with_heavy_isolated_tail())
         default_view = handle_action_dependency_graph(server, {})
         view_560 = handle_action_dependency_graph(server, {"maxItems": 560})
         limit = len(json.dumps(view_560))
         assert len(default_view["edges"]) == 500
         assert len(json.dumps(default_view)) > limit
-        monkeypatch.setattr(visualization_module, "MAX_RESPONSE_BYTES", limit)
+        monkeypatch.setattr(response_cap, "MAX_RESPONSE_BYTES", limit)
         result = handle_action_dependency_graph(server, {})
         assert "totalCount" not in result
         readers = [f"/r{i:03d}" for i in range(559)]
@@ -1124,11 +1074,9 @@ class TestGraphBackstop:
 
     def test_unlimited_path_starts_above_the_node_count(self, monkeypatch):
         """R2: maxItems=0, 3 nodes, 9 transitions; the largest fitting view is N=8."""
-        server = _FakeServer(_build_graph_with_three_read_vars())
+        server = GraphServer(three_read_vars_graph())
         view_8 = handle_state_machine_view(server, {"maxItems": 8})
-        monkeypatch.setattr(
-            visualization_module, "MAX_RESPONSE_BYTES", len(json.dumps(view_8))
-        )
+        monkeypatch.setattr(response_cap, "MAX_RESPONSE_BYTES", len(json.dumps(view_8)))
         result = handle_state_machine_view(server, {"maxItems": 0})
         assert "totalCount" not in result
         assert _ids(result) == ["/a", "/b", "/c"]
@@ -1162,7 +1110,7 @@ class TestBackstopOnNonMonotoneSizes:
         self, monkeypatch, params
     ):
         """The views at 2 and 4 are over the limit, the view at 3 fits: N=3."""
-        server = _FakeServer(_build_non_monotone_state_graph())
+        server = GraphServer(_build_non_monotone_state_graph())
         sizes = {
             n: len(json.dumps(handle_state_machine_view(server, {"maxItems": n})))
             for n in range(1, 5)
@@ -1170,7 +1118,7 @@ class TestBackstopOnNonMonotoneSizes:
         assert sizes[1] < sizes[3] < sizes[2]
         assert sizes[3] < sizes[4]
         view_3 = handle_state_machine_view(server, {"maxItems": 3})
-        monkeypatch.setattr(visualization_module, "MAX_RESPONSE_BYTES", sizes[3])
+        monkeypatch.setattr(response_cap, "MAX_RESPONSE_BYTES", sizes[3])
         result = handle_state_machine_view(server, params)
         assert "totalCount" not in result
         assert _ids(result) == ["/A", "/B", "/C"]
@@ -1224,7 +1172,7 @@ class TestViewSizeModel:
         """At N = 1..max(nodes, pairs) against maxItems=N, and at the N=0 floor."""
         from ivy_lsp.lsp.viz_graphs import _view_sizes
 
-        server = _FakeServer(builder())
+        server = GraphServer(builder())
         full = handler(server, {**params, "maxItems": 0})
         nodes, pairs = full["nodes"], full[pair_key]
         top = max(len(nodes), len(pairs))
@@ -1233,7 +1181,7 @@ class TestViewSizeModel:
         for n in range(1, top + 1):
             view = handler(server, {**params, "maxItems": n})
             assert model[n] == len(json.dumps(view)), n
-        monkeypatch.setattr(visualization_module, "MAX_RESPONSE_BYTES", 1)
+        monkeypatch.setattr(response_cap, "MAX_RESPONSE_BYTES", 1)
         floor = handler(server, {**params, "maxItems": 0})
         assert floor["nodes"] == [] and floor[pair_key] == []
         assert model[0] == len(json.dumps(floor))
@@ -1254,8 +1202,8 @@ _SEED_CHILD = (
     "import json, sys\n"
     "from ivy_lsp.lsp import viz_graphs\n"
     "from tests import test_visualize_caps as caps\n"
-    "from tests.test_visualization import _FakeServer\n"
-    "server = _FakeServer(getattr(caps, sys.argv[1])())\n"
+    "from tests.helpers.graph_views import GraphServer\n"
+    "server = GraphServer(getattr(caps, sys.argv[1])())\n"
     "result = getattr(viz_graphs, sys.argv[2])(server, json.loads(sys.argv[3]))\n"
     "print(json.dumps(result, sort_keys=True))\n"
 )
@@ -1387,7 +1335,7 @@ class TestOrderIndependentOfHashSeed:
 class TestLayersSorted:
     def test_group_by_file(self):
         """Inserted z, a, m: returned a, m, z, each layer's names sorted."""
-        server = _FakeServer(_build_unsorted_layers_graph())
+        server = GraphServer(_build_unsorted_layers_graph())
         result = handle_layered_overview(server, {"groupBy": "file"})
         assert result["layers"] == [
             {
@@ -1415,7 +1363,7 @@ class TestLayersSorted:
 
     def test_group_by_module(self):
         """Inserted beta, gamma, alpha: returned alpha, beta, gamma."""
-        server = _FakeServer(_build_unsorted_layers_graph())
+        server = GraphServer(_build_unsorted_layers_graph())
         result = handle_layered_overview(server, {"groupBy": "module"})
         assert [
             (layer["module"], layer["actions"], layer["stateVars"])
@@ -1428,7 +1376,7 @@ class TestLayersSorted:
 
     def test_max_items_keeps_the_first_sorted_layer(self):
         """maxItems=1 after the sort: a_proto, total_layers 3, truncated."""
-        server = _FakeServer(_build_unsorted_layers_graph())
+        server = GraphServer(_build_unsorted_layers_graph())
         result = handle_layered_overview(server, {"maxItems": 1})
         assert [layer["file"] for layer in result["layers"]] == [
             "/test/layers/a_proto.ivy"
@@ -1448,7 +1396,7 @@ class TestGuardsInSourceOrder:
 
         They were added later file first, and line-descending within it.
         """
-        server = _FakeServer(_build_guards_graph())
+        server = GraphServer(_build_guards_graph())
         result = handle_state_machine_view(server, {})
         assert result["transitions"] == [
             {

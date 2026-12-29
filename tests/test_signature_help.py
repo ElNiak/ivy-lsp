@@ -1,13 +1,8 @@
 """Tests for textDocument/signatureHelp feature."""
 
-import sys
-from pathlib import Path
+from types import SimpleNamespace
 
 from lsprotocol.types import Position
-
-IVY_ROOT = Path(__file__).resolve().parent.parent
-if str(IVY_ROOT) not in sys.path:
-    sys.path.insert(0, str(IVY_ROOT))
 
 
 class TestSignatureHelpImport:
@@ -17,45 +12,54 @@ class TestSignatureHelpImport:
         assert compute_signature_help is not None
 
 
+def _help_for(line, character, detail="(a:t, b:t, c:t)"):
+    """Ask for help on one line, with an index that knows every name.
+
+    Returns:
+        ``(the names looked up, the help)``. Each name's row has *detail*.
+    """
+    from ivy_lsp.lsp.signature_help import compute_signature_help
+
+    asked = []
+
+    def _lookup(name):
+        asked.append(name)
+        return [SimpleNamespace(symbol=SimpleNamespace(detail=detail))]
+
+    indexer = SimpleNamespace(lookup_symbol=_lookup)
+    return asked, compute_signature_help(indexer, [line], Position(0, character))
+
+
 class TestParseParams:
+    def _parameters(self, detail):
+        """The labels of the parameters shown for a row with *detail*, or None."""
+        _, shown = _help_for("send(", 5, detail)
+        parameters = shown.signatures[0].parameters
+        return None if parameters is None else [p.label for p in parameters]
+
     def test_parse_simple_params(self):
         """Parse '(x:t, y:t)' into parameter list."""
-        from ivy_lsp.lsp.signature_help import _parse_parameters
-
-        params = _parse_parameters("(src:cid, dst:cid)")
-        assert len(params) == 2
-        assert params[0].label == "src:cid"
-        assert params[1].label == "dst:cid"
+        assert self._parameters("(src:cid, dst:cid)") == ["src:cid", "dst:cid"]
 
     def test_parse_action_detail(self):
         """Parse 'action send(src:cid, dst:cid)' detail."""
-        from ivy_lsp.lsp.signature_help import _parse_parameters
-
-        params = _parse_parameters("action send(src:cid, dst:cid)")
-        assert len(params) == 2
-        assert params[0].label == "src:cid"
+        shown = self._parameters("action send(src:cid, dst:cid)")
+        assert shown == ["src:cid", "dst:cid"]
 
     def test_parse_no_params(self):
-        """Detail without parentheses yields empty list."""
-        from ivy_lsp.lsp.signature_help import _parse_parameters
-
-        assert _parse_parameters("relation") == []
-        assert _parse_parameters("enum: a, b") == []
-        assert _parse_parameters(None) == []
+        """Detail without parentheses yields no parameters."""
+        assert self._parameters("relation") is None
+        assert self._parameters("enum: a, b") is None
+        assert self._parameters(None) is None
 
     def test_parse_empty_parens(self):
-        """Empty parentheses yield empty list."""
-        from ivy_lsp.lsp.signature_help import _parse_parameters
-
-        assert _parse_parameters("()") == []
+        """Empty parentheses yield no parameters."""
+        assert self._parameters("()") is None
 
     def test_parse_three_params(self):
         """Three parameter signature."""
-        from ivy_lsp.lsp.signature_help import _parse_parameters
-
-        params = _parse_parameters("(a:nat, b:nat, c:nat)")
-        assert len(params) == 3
-        assert params[2].label == "c:nat"
+        shown = self._parameters("(a:nat, b:nat, c:nat)")
+        assert shown == ["a:nat", "b:nat", "c:nat"]
 
 
 class TestComputeSignatureHelp:
@@ -74,11 +78,8 @@ class TestComputeSignatureHelp:
         indexer.index_workspace()
 
         lines = source.split("\n")
-        filepath = str(tmp_path / "a.ivy")
         # Cursor right after "send(" on line 2
-        result = compute_signature_help(
-            indexer, filepath, lines, Position(line=2, character=18)
-        )
+        result = compute_signature_help(indexer, lines, Position(line=2, character=18))
         assert result is not None
         assert len(result.signatures) >= 1
         assert "send" in result.signatures[0].label
@@ -88,7 +89,7 @@ class TestComputeSignatureHelp:
         from ivy_lsp.lsp.signature_help import compute_signature_help
 
         lines = ["#lang ivy1.7", "type cid"]
-        result = compute_signature_help(None, "", lines, Position(line=1, character=5))
+        result = compute_signature_help(None, lines, Position(line=1, character=5))
         assert result is None
 
     def test_active_parameter_index(self, tmp_path):
@@ -119,10 +120,9 @@ class TestComputeSignatureHelp:
             "action foo(a:cid, b:cid, c:pkt_num)",
             "after init { foo(x, y, }",
         ]
-        filepath = str(tmp_path / "a.ivy")
         # Line 4: "after init { foo(x, y, }" -- cursor after last comma+space
         result = compute_signature_help(
-            indexer, filepath, editing_lines, Position(line=4, character=23)
+            indexer, editing_lines, Position(line=4, character=23)
         )
         assert result is not None
         assert result.signatures[0].active_parameter == 2
@@ -148,38 +148,72 @@ class TestComputeSignatureHelp:
             "action send(dst:cid)",
             "after init { send(a, b, c, }",
         ]
-        filepath = str(tmp_path / "a.ivy")
         result = compute_signature_help(
-            indexer, filepath, editing_lines, Position(line=3, character=27)
+            indexer, editing_lines, Position(line=3, character=27)
         )
         assert result is not None
         # active_parameter on SignatureHelp must be clamped to max valid index (0)
         assert result.active_parameter <= 0
 
 
-class TestFindCallContext:
-    def test_simple_call(self):
-        from ivy_lsp.lsp.signature_help import _find_call_context
+class TestSignatureHelpHandler:
+    async def test_the_registered_handler_answers_a_request(self, tmp_path):
+        """A wrong argument would give no help: the handler catches every error."""
+        from lsprotocol import types as lsp
 
-        assert _find_call_context("send(x", 6) == ("send", 0)
+        from ivy_lsp.core.indexer.include_resolver import IncludeResolver
+        from ivy_lsp.core.indexer.workspace_indexer import WorkspaceIndexer
+        from ivy_lsp.core.parsing.parser_session import IvyParserWrapper
+        from ivy_lsp.lsp.signature_help import register
+
+        source = "#lang ivy1.7\ntype cid\naction send(src:cid, dst:cid)\n"
+        edited = source + "after init { send(a, }\n"
+        path = tmp_path / "a.ivy"
+        path.write_text(source)
+        indexer = WorkspaceIndexer(
+            str(tmp_path), IvyParserWrapper(), IncludeResolver(str(tmp_path))
+        )
+        indexer.index_workspace()
+        handlers = {}
+        server = SimpleNamespace(
+            indexer=indexer,
+            workspace=SimpleNamespace(
+                get_text_document=lambda uri: SimpleNamespace(source=edited)
+            ),
+            feature=lambda name, *_options: (
+                lambda handler: handlers.setdefault(name, handler)
+            ),
+        )
+        register(server)
+
+        result = await handlers[lsp.TEXT_DOCUMENT_SIGNATURE_HELP](
+            lsp.SignatureHelpParams(
+                text_document=lsp.TextDocumentIdentifier(uri=path.as_uri()),
+                position=Position(line=3, character=21),
+            )
+        )
+        assert result is not None
+        assert result.signatures[0].label == "send(src:cid, dst:cid)"
+        assert result.active_parameter == 1
+
+
+class TestFindCallContext:
+    def _call(self, line, character):
+        """The called name that is looked up, and the index of its active parameter."""
+        (name,), shown = _help_for(line, character)
+        return name, shown.active_parameter
+
+    def test_simple_call(self):
+        assert self._call("send(x", 6) == ("send", 0)
 
     def test_second_param(self):
-        from ivy_lsp.lsp.signature_help import _find_call_context
-
-        assert _find_call_context("send(x, y", 9) == ("send", 1)
+        assert self._call("send(x, y", 9) == ("send", 1)
 
     def test_nested_parens(self):
-        from ivy_lsp.lsp.signature_help import _find_call_context
-
-        result = _find_call_context("foo(bar(x), ", 12)
-        assert result == ("foo", 1)
+        assert self._call("foo(bar(x), ", 12) == ("foo", 1)
 
     def test_no_open_paren(self):
-        from ivy_lsp.lsp.signature_help import _find_call_context
-
-        assert _find_call_context("type cid", 5) is None
+        assert _help_for("type cid", 5) == ([], None)
 
     def test_no_function_name(self):
-        from ivy_lsp.lsp.signature_help import _find_call_context
-
-        assert _find_call_context("(x + y)", 4) is None
+        assert _help_for("(x + y)", 4) == ([], None)

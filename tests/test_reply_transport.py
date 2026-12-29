@@ -95,7 +95,7 @@ def test_the_result_cut_never_removes_a_header_line(monkeypatch):
     assert header is not None
     assert header["isolate"] == "iso_a"
     assert header["message"] == "kept whole"
-    assert "*Truncated at 40 chars." in text
+    assert "\n\n---\n*Cut at 40 of " in text
     body = text.split("\n\n", 1)[1]
     assert len(body.split("\n\n---\n")[0]) == 40
 
@@ -110,9 +110,9 @@ def test_the_preserved_line_names_the_kept_files_path(tmp_path):
     preserved.keep_tool_output(result, _Ctx(), "bgp", b"the whole output")
 
     assert isinstance(result[preserved.FIELD], dict)
-    path = result[preserved.PATH_FIELD]
+    path = result[preserved.FIELD]["path"]
     assert path.endswith(result[preserved.FIELD]["digest"])
     with open(path, "rb") as kept:
         assert kept.read() == b"the whole output"
     header = oc.parse_reply_header(tools._format_result("ivy_verify", result))
-    assert header["preserved_output"] == {**result[preserved.FIELD], "path": path}
+    assert header["preserved_output"] == result[preserved.FIELD]

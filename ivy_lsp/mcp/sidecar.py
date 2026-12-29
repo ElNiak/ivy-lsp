@@ -22,6 +22,7 @@ from typing import Any, Iterator
 from ivy_lsp.infra.engine_code import running_engine
 from ivy_lsp.infra.observability import (
     LogCategory,
+    get_logger,
     log_phase,
     timed_phase,
     workspace_hash,
@@ -37,7 +38,7 @@ from ivy_lsp.infra.observability.session import (
 from ivy_lsp.mcp.client import list_session_slots, port_file_path, session_slot_path
 from ivy_lsp.mcp.sdk_requirement import require_mcp_sdk
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 #: How long a start waits for its sidecar to serve before giving up on it.
 _READY_TIMEOUT_S = 10.0
@@ -65,7 +66,7 @@ class _ClosedStreamFilter(logging.Filter):
     The SDK logs ``Session <id> crashed: <group>`` at ERROR for every session
     whose client went away, so an ordinary disconnect read as a crash. Map #9
     ticket 05, ruling 3, keyed on every leaf of the exception group and on the
-    in-flight registry:
+    calls in the progress registry:
 
     - every leaf ``ClosedResourceError``/``BrokenResourceError``, no call
       running and none in the completed tail -> DEBUG: nothing was lost;
@@ -86,9 +87,9 @@ class _ClosedStreamFilter(logging.Filter):
         """Bind the filter to the registry it reads.
 
         Args:
-            registry: The runner's ``InFlightRegistry``, passed in rather than
-                imported here because ``ivy_lsp.mcp.tools`` imports the server
-                modules this one sits beside.
+            registry: The process's progress registry
+                (``ivy_lsp.infra.progress.progress``), whose ``snapshot()``
+                names the running calls and the completed tail.
         """
         # Imported here, never at module level: ``__main__`` imports this
         # module at load, and ``anyio`` comes only with the ``[mcp]`` extra, so
@@ -148,13 +149,13 @@ def _install_closed_stream_filter() -> _ClosedStreamFilter:
     Returns:
         The installed filter.
     """
-    from ivy_lsp.mcp.tools import in_flight
+    from ivy_lsp.infra.progress import progress
 
     target = logging.getLogger(_SESSION_MANAGER_LOGGER)
     for existing in target.filters:
         if isinstance(existing, _ClosedStreamFilter):
             return existing
-    installed = _ClosedStreamFilter(in_flight)
+    installed = _ClosedStreamFilter(progress)
     target.addFilter(installed)
     return installed
 
@@ -425,7 +426,7 @@ def _host_selection(ctx: Any) -> dict | None:
     from ivy_lsp.core.workspace.active_workspace import selection_summary
 
     server = getattr(ctx, "_lsp_server_ref", None)
-    context = getattr(server, "_workspace_context", None)
+    context = getattr(server, "workspace_context", None)
     if context is None or not getattr(context, "selection_restored", False):
         return None
     return selection_summary(context.active_workspace)

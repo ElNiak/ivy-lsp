@@ -7,7 +7,7 @@ handlers, and push/pull plumbing remain in ``diagnostics.py``.
 
 from __future__ import annotations
 
-import logging
+import functools
 import os
 import re
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -22,9 +22,11 @@ from ivy_lsp.core.patterns import EXPORT_RE
 from ivy_lsp.core.patterns import INCLUDE_RE as _INCLUDE_RE
 from ivy_lsp.core.patterns import MONITOR_RE
 from ivy_lsp.core.patterns import STATE_VAR_RE as _STATE_VAR_RE
+from ivy_lsp.infra.observability import get_logger
+from ivy_lsp.infra.utils.linked_folders import linked_folder_of
 from ivy_lsp.infra.utils.position_utils import offset_to_position
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 # Declaration patterns come from `core/patterns.py` (imported above). They used
 # to be compiled here, which is how this module and the MCP diagnostics tool came
@@ -106,20 +108,17 @@ def check_structural_issues(
     # Helpers return IvyDiagnostic; convert to LSP at this boundary.
     helper_diags: list[IvyDiagnostic] = []
     if resolve_cb is not None:
-        # Basenames of every known .ivy file, so an include that fails to
-        # resolve can be reported as a near miss ("did you mean ...") rather
-        # than a bare failure. find_all_ivy_files() reads the resolver's
-        # cached file->layer map rather than walking the filesystem, and the
-        # map is only consulted for includes that already failed.
-        basename_map: dict[str, list[str]] = {}
-        for path in indexer.resolver.find_all_ivy_files():
-            basename_map.setdefault(os.path.basename(path)[:-4], []).append(path)
+        # The names of the active workspace's files and of Ivy's library, so an
+        # include that fails to resolve can be reported as a near miss ("did
+        # you mean ...") rather than a bare failure. They are only asked for
+        # when an include already failed.
         helper_diags.extend(
             check_unresolved_includes_raw(
                 source,
                 filepath,
                 resolve_callback=resolve_cb,
-                basename_map=basename_map,
+                workspace_modules=indexer.resolver.workspace_modules,
+                library_modules=indexer.resolver.stdlib_modules,
             )
         )
     helper_diags.extend(check_duplicate_includes(source, filepath))
@@ -313,10 +312,11 @@ def compute_requirement_diagnostics(
     return diags
 
 
-def _protocol_from_path(filepath: str) -> str | None:
-    """Extract protocol name from a file path.
+def _protocol_from_path(filepath: str, workspace_root: str) -> str | None:
+    """Extract protocol name from a file's real path.
 
-    Delegates to ``infer_protocol_from_path`` in ``_helpers.py``.
+    Delegates to ``infer_protocol_from_path`` in ``_helpers.py``. A file whose
+    protocol folder is a link is asked for by the link's place in the workspace.
 
     A system model, under ``protocol-testing/apt/apt_protocols/<name>/``,
     gives ``"apt"``: it belongs to the apt protocol (the glossary's
@@ -324,18 +324,31 @@ def _protocol_from_path(filepath: str) -> str | None:
     """
     from ivy_lsp.mcp.tools._helpers import infer_protocol_from_path
 
-    return infer_protocol_from_path(filepath)
+    linked = linked_folder_of(filepath, workspace_root)
+    return infer_protocol_from_path(filepath if linked is None else linked[1])
 
 
 def compute_semantic_diagnostics(
     model: Any,
     filepath: str,
     source: str,
+    workspace_root: str = "",
 ) -> List[IvyDiagnostic]:
     """Compute diagnostics from the SemanticModel.
 
     Categories:
     - Orphaned RFC tags (Warning): RFC tags not matching any manifest
+    - Shadowed declarations (Hint): a name that another file of the protocol declares
+
+    Args:
+        model: The semantic model; None gives no diagnostics.
+        filepath: The file's real path.
+        source: The file's text.
+        workspace_root: The workspace root, which tells the protocol of a file whose
+            protocol folder is a link; "" when it is not known.
+
+    Returns:
+        The diagnostics.
     """
     if model is None:
         return []
@@ -394,28 +407,33 @@ def compute_semantic_diagnostics(
     # Two local nodes of one name and kind on one line (two members of one
     # module instance) would draw the identical warning: the second draws none.
     emitted_shadows: Set[Tuple[int, str]] = set()
+    # Asked once per file: the model holds many symbols of each.
+    protocol_of = functools.cache(
+        lambda path: _protocol_from_path(path, workspace_root)
+    )
     for name, nodes in model.name_index().items():
         sym_nodes = [n for n in nodes if isinstance(n, SymbolNode)]
         local_nodes = [n for n in sym_nodes if n.file == abs_path]
-        local_proto = _protocol_from_path(abs_path)
+        local_proto = protocol_of(abs_path)
         other_nodes = [
             n
             for n in sym_nodes
-            if n.file != abs_path and _protocol_from_path(n.file) == local_proto
+            if n.file != abs_path and protocol_of(n.file) == local_proto
         ]
         if local_nodes and other_nodes:
             for local in local_nodes:
                 for other in other_nodes:
                     if local.kind == other.kind:
-                        local_line = local.line
+                        # A node's line is 1-based (0: unknown), a position's 0-based.
+                        local_line = max(local.line - 1, 0)
                         line_len = (
                             len(lines[local_line]) if local_line < len(lines) else 0
                         )
                         other_basename = other.file.rsplit("/", 1)[-1]
+                        other_place = f" (line {other.line})" if other.line else ""
                         message = (
                             f"'{name}' shadows a declaration in"
-                            f" '{other_basename}'"
-                            f" (line {other.line + 1})."
+                            f" '{other_basename}'{other_place}."
                         )
                         if (local_line, message) in emitted_shadows:
                             break
@@ -432,7 +450,7 @@ def compute_semantic_diagnostics(
                                 related=[
                                     RelatedLocation(
                                         file=other.file,
-                                        line=other.line,
+                                        line=max(other.line - 1, 0),
                                         message=f"original declaration of '{name}'",
                                     )
                                 ],
@@ -456,8 +474,13 @@ def compute_diagnostics(
     If *parse_result* is provided (e.g. from a preceding pipeline.analyze()
     call), it is reused instead of invoking the parser again, avoiding
     redundant lock acquisition on ``_ivy_state_lock``.
+
+    *filepath* is the client's path of the document. The index is asked under the
+    file's real path, and an included file is shown under the client's.
     """
-    from ivy_lsp.lsp.diagnostics.publisher import _convert_error_to_diagnostic
+    from ivy_lsp.lsp.diagnostics.publisher import convert_errors
+
+    written, filepath = filepath, os.path.realpath(filepath)
 
     diags = check_structural_issues(source, filepath, indexer)
 
@@ -472,8 +495,12 @@ def compute_diagnostics(
     if result is None:
         return diags
     if not result.success:
-        for error in result.errors:
-            diags.append(_convert_error_to_diagnostic(error, source, filepath))
+        parsed = convert_errors(result.errors, source, written, indexer)
+        # The structural check's error for an include names it, and may suggest a
+        # name. The parser's error for the same include is left out.
+        includes = ("ivy.include.nearMiss", "ivy.module.unresolvedInclude")
+        missing = [d for d in diags if d.code in includes]
+        diags.extend(without_repeats(missing, parsed))
 
         # Surface fallback scanner lexer errors as diagnostics.
         # Skip if the parse result already carries lexer diagnostics
@@ -499,16 +526,23 @@ def compute_diagnostics(
     req_diags = compute_requirement_diagnostics(source, filepath, indexer)
 
     # Semantic model diagnostics
-    sem_diags = compute_semantic_diagnostics(semantic_model, filepath, source)
+    sem_diags = compute_semantic_diagnostics(
+        semantic_model, filepath, source, getattr(indexer, "workspace_root", "")
+    )
 
     # Coverage hint diagnostics (C1)
     coverage_hints: list[IvyDiagnostic] = []
     if indexer is not None:
         graph = getattr(indexer, "requirement_graph", None)
         if graph is not None:
+            from ivy_lsp.core.analysis.orphan_basis import orphan_basis_of
             from ivy_lsp.core.coverage_hints import compute_coverage_hints
 
-            coverage_hints = list(compute_coverage_hints(graph, filepath))
+            coverage_hints = list(
+                compute_coverage_hints(
+                    graph, filepath, basis=orphan_basis_of(semantic_model, indexer)
+                )
+            )
 
     # noMonitor has two producers that ask the requirement graph the same
     # question: this one locates actions by regex, compute_coverage_hints reads
@@ -563,8 +597,9 @@ def compute_diagnostics(
                     IvyDiagnostic(
                         code="ivy.action.missingFinalize",
                         message=(
-                            "Test file has exports but no _finalize action. "
-                            "Consider adding 'export action _finalize' for end-of-test assertions."
+                            "Test file has exports but no _finalize action. Consider "
+                            "adding 'export action _finalize' for "
+                            "end-of-test assertions."
                         ),
                         line=0,
                         severity=lsp.DiagnosticSeverity.Warning,
@@ -671,7 +706,10 @@ def compute_diagnostics(
             diags.append(
                 IvyDiagnostic(
                     code="ivy.action.noMonitor",
-                    message=f"Exported action '{exp_action}' has no before, after or around monitor in this file.",
+                    message=(
+                        f"Exported action '{exp_action}' has no before, after or "
+                        "around monitor in this file."
+                    ),
                     line=name_start.line,
                     character=name_start.character,
                     end_line=name_start.line,
@@ -749,3 +787,112 @@ def diagnostics_from_run(entries: List[Dict[str, Any]]) -> List[IvyDiagnostic]:
             )
         )
     return diags
+
+
+# What Ivy prints for a syntax error, a repeated declaration and a missing include.
+_IVY_SYNTAX_ERROR = re.compile(r"token '(.*)': syntax error")
+_IVY_REPEAT = re.compile(r"redefining (\S+)(?: \(from .*\))?")
+# ivy-pattern-exempt: this reads an error message that Ivy prints, not Ivy source.
+_IVY_MISSING_INCLUDE = re.compile(
+    r"module (?:.*/)?([^/]+)\.ivy not found"
+    # The server's own parse says no more than that.
+    r"(?: in current directory or module path)?"
+)
+# What both say of an unclosed block. Ivy gives it no line, the server the last one.
+_END_OF_INPUT = "unexpected end of input"
+
+
+def _in_the_parsers_words(message: str) -> str:
+    """Return Ivy's *message* as the server words the same error of its own parse."""
+    if match := _IVY_SYNTAX_ERROR.fullmatch(message):
+        return f"syntax error (unexpected token '{match[1]}')"
+    if match := _IVY_MISSING_INCLUDE.fullmatch(message):
+        return f"module {match[1]}.ivy not found"
+    return message
+
+
+def _same_mistake(own: lsp.Diagnostic, ivys: lsp.Diagnostic) -> bool:
+    """Return whether the server's own diagnostic reports the mistake Ivy's does.
+
+    The code of the server's own says its kind. The line and the token or name
+    must agree too, but for an unclosed block, which Ivy reports with no line.
+    The server words an included file's error with that file's name, so it equals
+    none of the document's.
+    """
+    parsed = own.code == "ivy.syntax.unexpectedToken"
+    if parsed and own.message == ivys.message == _END_OF_INPUT:
+        return True
+    if own.range.start.line != ivys.range.start.line:
+        return False
+    if parsed:
+        return own.message == _in_the_parsers_words(ivys.message)
+    if own.code == "ivy.naming.duplicateDecl":
+        match = _IVY_REPEAT.fullmatch(ivys.message)
+        return match is not None and own.message.startswith(
+            f"Duplicate declaration of '{match[1]}' ("
+        )
+    match = _IVY_MISSING_INCLUDE.fullmatch(ivys.message)
+    if match is None:
+        return False
+    if own.code == "ivy.module.unresolvedInclude":
+        return own.message == f"Unresolved include: {match[1]}"
+    return own.code == "ivy.include.nearMiss" and own.message.startswith(
+        f"Cannot resolve include '{match[1]}'."
+    )
+
+
+def _reported(own: List[lsp.Diagnostic], ivys: lsp.Diagnostic) -> bool:
+    """Return whether one of the server's *own* reports the mistake Ivy's does."""
+    return any(_same_mistake(diagnostic, ivys) for diagnostic in own)
+
+
+def without_repeats(
+    own: List[lsp.Diagnostic], ivys: List[lsp.Diagnostic]
+) -> List[lsp.Diagnostic]:
+    """Return Ivy's diagnostics but those that repeat one of the server's own.
+
+    A document that shows both lists shows one mistake once, by the server's own
+    diagnostic. The two are the same mistake when both report the same syntax
+    error, repeated declaration or missing include on the same line, or both
+    report an unclosed block. In doubt Ivy's stays.
+
+    Args:
+        own: The server's own diagnostics for the document's text.
+        ivys: The diagnostics an Ivy run gave the document, or the server's own
+            parse of it.
+
+    Returns:
+        A new list, in the order of *ivys*.
+    """
+    return [d for d in ivys if not _reported(own, d)]
+
+
+def _reported_missing(own: List[lsp.Diagnostic], ivys: lsp.Diagnostic) -> bool:
+    """Return whether the server's *own* say that the include of Ivy's is missing."""
+    return _IVY_MISSING_INCLUDE.fullmatch(ivys.message) is not None and _reported(
+        own, ivys
+    )
+
+
+def without_found_includes(
+    before: List[lsp.Diagnostic],
+    now: List[lsp.Diagnostic],
+    ivys: List[lsp.Diagnostic],
+) -> List[lsp.Diagnostic]:
+    """Return Ivy's diagnostics but the missing includes that are missing no more.
+
+    A new file mends a missing include and leaves the document's text as it was.
+    The include is found when the server reported it missing and does so no more,
+    not even with a ``Did you mean ...``.
+
+    Args:
+        before: The server's own diagnostics for the document's text.
+        now: Its own diagnostics for the same text, made later.
+        ivys: The diagnostics an Ivy run gave the document.
+
+    Returns:
+        A new list, in the order of *ivys*.
+    """
+    return [
+        d for d in ivys if not _reported_missing(before, d) or _reported_missing(now, d)
+    ]
