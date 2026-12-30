@@ -378,6 +378,9 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
   delegation deadline before, 930 s for `ivy_verify`. A Language Server that is slow, or stands still, is waited for
   as before. The new `ivy_lsp/mcp/reply_connection.py` makes the HTTP client that reports the lost reply, and the
   `mcp` extra now names `httpx`, which that module imports.
+- With mcp 1.27 or later, a call whose reply did not come before the deadline is no longer cancelled on the Language
+  Server; a repeat of the call finds its result. The session of such a call stays open there: until the server ends
+  with mcp 1.26, for 30 idle minutes with mcp 1.30.
 - The slots for Ivy's command-line runs (`max_concurrent_tools`) now follow a changed limit in every event loop.
   Before, a loop could keep its old number once another loop had asked, and a new loop could get the slots of a dead
   one. A loop's slots now go with the loop. As before, runs that hold or wait for a slot at the change finish under
@@ -739,8 +742,11 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
   every build, so two builds of one corpus stored different `requirements.json` files and requirement graphs, and
   every reader of the text read an address, not a formula. Ivy's own AST (panther_ivy's `ivy/ivy_ast.py`) prints
   `Forall`, `Exists`, `NamedBinder` and `Isa` in its repr style, each in its own parentheses:
-  `(exists I:t. …)`, `(forall X:t,Y:t. …)`, `($f X:t. …)`, `(x isa t)`; the engine's formula-to-text code is
-  unchanged. A field read on a quantifier's bound variable (`forall X:s. p(X.f)`) is an Ivy `MethodCall`, which prints
+  `(exists I:t. …)`, `(forall X:t,Y:t. …)`, `($f X:t. …)`, `(x isa t)`. The `panther_ms_ivy` 1.10.1 on PyPI does not
+  print them, nor a field read or a `this`. Where the installed Ivy lacks one of these texts, the engine adds it to
+  Ivy's classes in its own process, so each of these kinds has the same text with either Ivy; the log names what was
+  added.
+  A field read on a quantifier's bound variable (`forall X:s. p(X.f)`) is an Ivy `MethodCall`, which prints
   its receiver and field in the same repr style, joined by a dot (its printer is in the same file):
   `(forall X:s. 'p'(X:S.'f'))`; the corpus holds no such read. A `this` that Ivy does not replace by an object's
   name prints as the name `this` prints. Ivy leaves it in place when it is written outside any object or module,
@@ -2529,6 +2535,7 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 - `extract_requirements_light` and `extract_exports_imports_light` use the regular expressions where Ivy cannot
   be imported, instead of raising ImportError.
 - When the size limit cut the rows of `ivy_visualize(mode="summary")`, the rows it kept showed a line one too high.
+- pygls 3 is not installed: the two repairs of pygls exist for 2.x only.
 - Two repairs of pygls apply to every 2.x version; they were off on any version but 2.0. A late response to a
   cancelled request is ignored: it no longer logs a traceback or shows "Error in server". A write the client can no
   longer read stops the background work and logs one INFO line that names the error, where it could log almost 200

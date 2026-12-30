@@ -21,7 +21,9 @@ classifiers = [
     "Topic :: Text Editors :: Integrated Development Environments (IDE)",
 ]
 dependencies = [
-    "pygls>=2.0",
+    # ivy_lsp/lsp/pygls_patches.py repairs pygls 2.x alone. On pygls 3 the server
+    # runs without the guard of a lost client. Lift the bound with that module.
+    "pygls>=2.0,<3",
     "lsprotocol",
     "panther_ms_ivy",
     # Exact on purpose: a z3 release can change what Ivy proves. Move the

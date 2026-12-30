@@ -119,6 +119,9 @@ class AstEnrichmentAdapter:
         if not defs:
             return
         name, location = defs[0][:2]
+        if location is None:
+            # The Ivy on PyPI locates only the name in a module's definition.
+            location = _first_local_location(decl, os.path.abspath(filename))
         if getattr(location, "reference", None) is not None:
             # A module of a module's body, which an ``instance`` line expanded.
             return

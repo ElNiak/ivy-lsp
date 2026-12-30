@@ -35,10 +35,12 @@ from tests.helpers.stand_in_runs import LEAVES_A_CHILD, STUBBORN, TIDY
 from tests.helpers.started_threads import wait_until_collected
 
 #: On SIGTERM the command cleans up with a command of its own, whose failure it notes
-#: by leaving no file ``tidied``; a later SIGTERM of its own does nothing.
+#: by leaving no file ``tidied``; a later SIGTERM of its own does nothing. The brackets
+#: keep that failure apart from the signal: dash, Linux's ``sh``, gives a command that
+#: ended while a signal came the exit status 143, whatever its own was.
 CLEANS_UP_WITH_A_COMMAND = (
     'trap \'trap : TERM; echo > "{folder}/cleaning"; '
-    'sleep 0.5 && echo done > "{folder}/tidied"; exit 0\' TERM\n'
+    '(sleep 0.5 && echo done > "{folder}/tidied"); exit 0\' TERM\n'
     "sleep 60 &\n{note}\nwait\n"
 )
 

@@ -9,6 +9,7 @@ from typing import Any, Callable, List, Optional, Tuple
 
 from ivy_lsp.core.environment import ivy_stdlib_dir
 from ivy_lsp.core.parsing import token_stream
+from ivy_lsp.core.parsing.ivy_printers import add_missing_printers
 from ivy_lsp.infra.config import get_config
 from ivy_lsp.infra.observability import get_logger
 from ivy_lsp.infra.observability.core import add_wait
@@ -186,6 +187,9 @@ class ParserSession:
             import ivy.ivy_ast as ia
             import ivy.ivy_parser as ip
             import ivy.ivy_utils as iu
+
+            # Here because no formula exists before a parse session opens.
+            add_missing_printers(ia)
 
             # Cache module refs for safe restore in __exit__
             self._ip = ip

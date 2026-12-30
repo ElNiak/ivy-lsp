@@ -12,6 +12,8 @@ import asyncio
 import datetime
 import ipaddress
 import ssl
+import threading
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -19,7 +21,12 @@ from mcp.client.streamable_http import create_mcp_http_client
 from mcp.server.fastmcp import FastMCP
 from starlette.responses import JSONResponse, Response
 
-from ivy_lsp.mcp.client import HOST_QUALIFIES, call_sidecar_once, check_sidecar_host
+from ivy_lsp.mcp.client import (
+    HOST_QUALIFIES,
+    LostInFlight,
+    call_sidecar_once,
+    check_sidecar_host,
+)
 from ivy_lsp.mcp.reply_connection import reply_reporting_client
 from tests.helpers.http_host import served
 
@@ -163,3 +170,39 @@ async def test_a_request_without_a_message_is_sent_too():
     async with served(host) as port, reply_reporting_client() as client:
         reply = await client.delete(f"http://127.0.0.1:{port}/session")
     assert reply.status_code == 200
+
+
+@pytest.mark.parametrize("answered", [True, False])
+async def test_the_session_is_ended_only_when_no_reply_is_awaited(answered):
+    """From mcp 1.27 on, a server stops the calls of a session that ends."""
+    host = FastMCP("host")
+    go_on = threading.Event()
+    asked = []
+
+    @host.tool()
+    async def ivy_verify() -> str:
+        await asyncio.to_thread(go_on.wait, 10)
+        return "done"
+
+    def noting_each_request():
+        app = host.streamable_http_app()
+
+        async def answer(scope, receive, send):
+            asked.append(scope.get("method"))
+            await app(scope, receive, send)
+
+        return answer
+
+    if answered:
+        go_on.set()
+    noted = SimpleNamespace(streamable_http_app=noting_each_request)
+    async with served(noted) as port:
+        try:
+            reply = await call_sidecar_once(
+                port, "ivy_verify", {}, 10.0 * answered + 0.5
+            )
+        finally:
+            go_on.set()
+
+    assert isinstance(reply, LostInFlight) is not answered
+    assert ("DELETE" in asked) is answered
