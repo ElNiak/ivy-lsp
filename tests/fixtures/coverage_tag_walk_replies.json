@@ -1,0 +1,1403 @@
+{
+ "apt {\"max_items\": 0, \"mode\": \"gaps\"}": {
+  "analysed": {
+   "files": 1,
+   "of": 1
+  },
+  "counting_method": "requirement_graph_with_stats_overlay",
+  "extraction_tiers": [
+   "ast"
+  ],
+  "orphanRequirements": [],
+  "scope_reading": {
+   "files": 1,
+   "path": "protocol-testing/apt",
+   "read_as": "protocol"
+  },
+  "summary": {
+   "orphanReqCount": 0,
+   "totalActions": 1,
+   "totalRequirements": 2,
+   "totalRfcReqs": 0,
+   "totalStateVars": 0,
+   "uncoveredRfcCount": 0,
+   "unguardedCount": 0,
+   "unguardedExpansionCount": 0
+  },
+  "uncoveredRfcRequirements": [],
+  "unguardedStateVars": [],
+  "warnings": [
+   "The requirement graph holds no state variables, so unguardedStateVars is empty for that reason, not because every state variable is guarded.",
+   "No requirements manifest under protocol-testing/apt/, so there is no requirement to cover: this is a fact about the protocol, not about coverage"
+  ]
+ },
+ "apt {\"max_items\": 0, \"mode\": \"matrix\"}": {
+  "analysed": {
+   "files": 1,
+   "of": 1
+  },
+  "coarse_matches": 2,
+  "covered": 0,
+  "covered_raw": 0,
+  "extraction_tiers": [
+   "ast"
+  ],
+  "matrix": [],
+  "outcome": {
+   "contract_version": "1.0.0",
+   "detail": "No requirements manifest under protocol-testing/apt/, so there is no requirement to cover: this is a fact about the protocol, not about coverage",
+   "evidence": {
+    "discharged": 0,
+    "evaluated": 0,
+    "kind": "requirements",
+    "refuted": 0,
+    "skipped": 0,
+    "subjects": [],
+    "unevaluated": [],
+    "witness": {
+     "covered_raw": 0,
+     "granularity": "requirements",
+     "trivial_assertions": [],
+     "vacuous_requirements": []
+    }
+   },
+   "freshness": {
+    "index": "stale_major",
+    "model": "ready"
+   },
+   "partial": false,
+   "reason": "no_obligations",
+   "status": "VACUOUS",
+   "tool": "ivy_coverage"
+  },
+  "scope_reading": {
+   "files": 1,
+   "path": "protocol-testing/apt",
+   "read_as": "protocol"
+  },
+  "total_requirements": 0,
+  "trivial_assertions": [],
+  "unasserted_ids": [],
+  "unasserted_total": 0,
+  "uncovered": 0,
+  "vacuous_requirements": [],
+  "warnings": [
+   "2 RFC tag sites (rfc9000) name no requirement of apt: no requirements manifest of apt lists one."
+  ]
+ },
+ "apt {\"mode\": \"matrix\"}": {
+  "analysed": {
+   "files": 1,
+   "of": 1
+  },
+  "coarse_matches": 2,
+  "covered": 0,
+  "covered_raw": 0,
+  "extraction_tiers": [
+   "ast"
+  ],
+  "matrix": [],
+  "outcome": {
+   "contract_version": "1.0.0",
+   "detail": "No requirements manifest under protocol-testing/apt/, so there is no requirement to cover: this is a fact about the protocol, not about coverage",
+   "evidence": {
+    "discharged": 0,
+    "evaluated": 0,
+    "kind": "requirements",
+    "refuted": 0,
+    "skipped": 0,
+    "subjects": [],
+    "unevaluated": [],
+    "witness": {
+     "covered_raw": 0,
+     "granularity": "requirements",
+     "trivial_assertions": [],
+     "vacuous_requirements": []
+    }
+   },
+   "freshness": {
+    "index": "stale_major",
+    "model": "ready"
+   },
+   "partial": false,
+   "reason": "no_obligations",
+   "status": "VACUOUS",
+   "tool": "ivy_coverage"
+  },
+  "scope_reading": {
+   "files": 1,
+   "path": "protocol-testing/apt",
+   "read_as": "protocol"
+  },
+  "total_requirements": 0,
+  "trivial_assertions": [],
+  "unasserted_ids": [],
+  "unasserted_total": 0,
+  "uncovered": 0,
+  "vacuous_requirements": [],
+  "warnings": [
+   "2 RFC tag sites (rfc9000) name no requirement of apt: no requirements manifest of apt lists one."
+  ]
+ },
+ "apt {\"mode\": \"stats\"}": {
+  "analysed": {
+   "files": 1,
+   "of": 1
+  },
+  "by_layer": {},
+  "by_level": {},
+  "coarse_matches": 2,
+  "confirmed": 0,
+  "counting_method": "manifest_annotations",
+  "coverage_percent": 0,
+  "covered": 0,
+  "covered_raw": 0,
+  "disputed": 0,
+  "extraction_tiers": [
+   "ast"
+  ],
+  "outcome": {
+   "contract_version": "1.0.0",
+   "detail": "No requirements manifest under protocol-testing/apt/, so there is no requirement to cover: this is a fact about the protocol, not about coverage",
+   "evidence": {
+    "discharged": 0,
+    "evaluated": 0,
+    "kind": "requirements",
+    "refuted": 0,
+    "skipped": 0,
+    "subjects": [],
+    "unevaluated": [],
+    "witness": {
+     "covered_raw": 0,
+     "granularity": "requirements",
+     "trivial_assertions": [],
+     "vacuous_requirements": []
+    }
+   },
+   "freshness": {
+    "index": "stale_major",
+    "model": "ready"
+   },
+   "partial": false,
+   "reason": "no_obligations",
+   "status": "VACUOUS",
+   "tool": "ivy_coverage"
+  },
+  "scope_reading": {
+   "files": 1,
+   "path": "protocol-testing/apt",
+   "read_as": "protocol"
+  },
+  "total": 0,
+  "trivial_assertions": [],
+  "unconfirmed": 0,
+  "uncovered": 0,
+  "uncovered_ids": [],
+  "vacuous_requirements": [],
+  "warnings": [
+   "2 RFC tag sites (rfc9000) name no requirement of apt: no requirements manifest of apt lists one."
+  ]
+ },
+ "bgp {\"max_items\": 0, \"mode\": \"gaps\"}": {
+  "analysed": {
+   "files": 2,
+   "of": 2
+  },
+  "counting_method": "requirement_graph_with_stats_overlay",
+  "extraction_tiers": [
+   "ast"
+  ],
+  "orphanRequirements": [],
+  "scope_reading": {
+   "files": 2,
+   "path": "protocol-testing/bgp",
+   "read_as": "protocol"
+  },
+  "summary": {
+   "orphanReqCount": 0,
+   "totalActions": 2,
+   "totalRequirements": 8,
+   "totalRfcReqs": 4,
+   "totalStateVars": 0,
+   "uncoveredRfcCount": 1,
+   "unguardedCount": 0,
+   "unguardedExpansionCount": 0
+  },
+  "uncoveredRfcRequirements": [
+   {
+    "id": "rfc4271:6.2",
+    "level": "SHOULD",
+    "rfc": "RFC4271",
+    "section": "6.2",
+    "text": "A receiver SHOULD validate the length."
+   }
+  ],
+  "unguardedStateVars": [],
+  "warnings": [
+   "The requirement graph holds no state variables, so unguardedStateVars is empty for that reason, not because every state variable is guarded."
+  ]
+ },
+ "bgp {\"max_items\": 0, \"mode\": \"matrix\"}": {
+  "analysed": {
+   "files": 2,
+   "of": 2
+  },
+  "coarse_matches": 4,
+  "covered": 3,
+  "covered_raw": 4,
+  "extraction_tiers": [
+   "ast"
+  ],
+  "matrix": [
+   {
+    "assertions": [
+     {
+      "exact": true,
+      "file": "protocol-testing/bgp/a_session.ivy",
+      "line": 8
+     },
+     {
+      "exact": true,
+      "file": "protocol-testing/bgp/b_frame.ivy",
+      "line": 11
+     },
+     {
+      "exact": false,
+      "file": "protocol-testing/bgp/a_session.ivy",
+      "line": 9
+     },
+     {
+      "exact": false,
+      "file": "protocol-testing/bgp/b_frame.ivy",
+      "line": 8
+     }
+    ],
+    "assertions_total": 4,
+    "covered": true,
+    "id": "rfc4271:6.1:open",
+    "level": "MUST",
+    "rfc": "RFC4271",
+    "section": "6.1",
+    "text": "A speaker MUST open the session before sending."
+   },
+   {
+    "assertions": [
+     {
+      "exact": true,
+      "file": "protocol-testing/bgp/a_session.ivy",
+      "line": 11
+     },
+     {
+      "exact": false,
+      "file": "protocol-testing/bgp/a_session.ivy",
+      "line": 9
+     },
+     {
+      "exact": false,
+      "file": "protocol-testing/bgp/b_frame.ivy",
+      "line": 8
+     }
+    ],
+    "assertions_total": 3,
+    "covered": true,
+    "id": "rfc4271:6.1:close",
+    "level": "MUST",
+    "rfc": "RFC4271",
+    "section": "6.1",
+    "text": "A speaker MUST close the session on error."
+   },
+   {
+    "assertions": [
+     {
+      "exact": true,
+      "file": "protocol-testing/bgp/a_session.ivy",
+      "line": 10
+     },
+     {
+      "exact": false,
+      "file": "protocol-testing/bgp/b_frame.ivy",
+      "line": 8
+     }
+    ],
+    "assertions_total": 2,
+    "covered": false,
+    "id": "rfc4271:6.2",
+    "level": "SHOULD",
+    "rfc": "RFC4271",
+    "section": "6.2",
+    "text": "A receiver SHOULD validate the length."
+   },
+   {
+    "assertions": [
+     {
+      "exact": true,
+      "file": "protocol-testing/bgp/b_frame.ivy",
+      "line": 11
+     }
+    ],
+    "assertions_total": 1,
+    "covered": true,
+    "id": "rfc4271:8.1",
+    "level": "MAY",
+    "rfc": "RFC4271",
+    "section": "8.1",
+    "text": "The address is checked."
+   }
+  ],
+  "outcome": {
+   "contract_version": "1.0.0",
+   "detail": "index is stale_major; coverage would understate reality",
+   "evidence": {
+    "discharged": 0,
+    "evaluated": 0,
+    "kind": "requirements",
+    "refuted": 0,
+    "skipped": 0,
+    "subjects": [],
+    "unevaluated": [],
+    "witness": {}
+   },
+   "freshness": {
+    "index": "stale_major",
+    "model": "ready"
+   },
+   "partial": false,
+   "reason": "index_stale",
+   "status": "INCOMPLETE",
+   "tool": "ivy_coverage"
+  },
+  "scope_reading": {
+   "files": 2,
+   "path": "protocol-testing/bgp",
+   "read_as": "protocol"
+  },
+  "tag_warnings": [
+   {
+    "count": 1,
+    "kind": "coarse",
+    "sites": [
+     {
+      "file": "protocol-testing/bgp/b_frame.ivy",
+      "line": 8
+     }
+    ],
+    "tag": "rfc4271:6",
+    "text": "is not an exact requirement ID; it only resolves via prefix expansion to 3 requirement(s), none credited by this tag. Credited by no tag in this reading: ['rfc4271:6.2']; credited by an exact tag elsewhere in this reading: ['rfc4271:6.1:close', 'rfc4271:6.1:open']. Use an exact tag per requirement."
+   },
+   {
+    "count": 1,
+    "kind": "coarse",
+    "sites": [
+     {
+      "file": "protocol-testing/bgp/a_session.ivy",
+      "line": 9
+     }
+    ],
+    "tag": "rfc4271:6.1",
+    "text": "is not an exact requirement ID; it only resolves via prefix expansion to 2 requirement(s), each already credited by an exact tag elsewhere in this reading: ['rfc4271:6.1:close', 'rfc4271:6.1:open']. This tag adds no coverage."
+   },
+   {
+    "count": 1,
+    "kind": "unresolvable",
+    "sites": [
+     {
+      "file": "protocol-testing/bgp/b_frame.ivy",
+      "line": 9
+     }
+    ],
+    "tag": "rfc4271:9.9:unknown",
+    "text": "does not match any requirement in the manifest, exactly or by prefix."
+   },
+   {
+    "count": 1,
+    "kind": "unresolvable",
+    "sites": [
+     {
+      "file": "protocol-testing/bgp/b_frame.ivy",
+      "line": 10
+     }
+    ],
+    "tag": "rfc7252:5.2",
+    "text": "does not match any requirement in the manifest, exactly or by prefix."
+   }
+  ],
+  "total_requirements": 4,
+  "trivial_assertions": [
+   {
+    "file": "<root>/protocol-testing/bgp/a_session.ivy",
+    "line": 10,
+    "tags": [
+     "rfc4271:6.2"
+    ],
+    "text": "require true;"
+   }
+  ],
+  "unasserted_ids": [],
+  "unasserted_total": 0,
+  "uncovered": 1,
+  "vacuous_requirements": [
+   "rfc4271:6.2"
+  ]
+ },
+ "bgp {\"mode\": \"matrix\"}": {
+  "analysed": {
+   "files": 2,
+   "of": 2
+  },
+  "coarse_matches": 4,
+  "covered": 3,
+  "covered_raw": 4,
+  "extraction_tiers": [
+   "ast"
+  ],
+  "matrix": [
+   {
+    "assertions": [
+     {
+      "exact": true,
+      "file": "protocol-testing/bgp/a_session.ivy",
+      "line": 8
+     },
+     {
+      "exact": true,
+      "file": "protocol-testing/bgp/b_frame.ivy",
+      "line": 11
+     },
+     {
+      "exact": false,
+      "file": "protocol-testing/bgp/a_session.ivy",
+      "line": 9
+     },
+     {
+      "exact": false,
+      "file": "protocol-testing/bgp/b_frame.ivy",
+      "line": 8
+     }
+    ],
+    "assertions_total": 4,
+    "covered": true,
+    "id": "rfc4271:6.1:open",
+    "level": "MUST",
+    "rfc": "RFC4271",
+    "section": "6.1",
+    "text": "A speaker MUST open the session before sending."
+   },
+   {
+    "assertions": [
+     {
+      "exact": true,
+      "file": "protocol-testing/bgp/a_session.ivy",
+      "line": 11
+     },
+     {
+      "exact": false,
+      "file": "protocol-testing/bgp/a_session.ivy",
+      "line": 9
+     },
+     {
+      "exact": false,
+      "file": "protocol-testing/bgp/b_frame.ivy",
+      "line": 8
+     }
+    ],
+    "assertions_total": 3,
+    "covered": true,
+    "id": "rfc4271:6.1:close",
+    "level": "MUST",
+    "rfc": "RFC4271",
+    "section": "6.1",
+    "text": "A speaker MUST close the session on error."
+   },
+   {
+    "assertions": [
+     {
+      "exact": true,
+      "file": "protocol-testing/bgp/a_session.ivy",
+      "line": 10
+     },
+     {
+      "exact": false,
+      "file": "protocol-testing/bgp/b_frame.ivy",
+      "line": 8
+     }
+    ],
+    "assertions_total": 2,
+    "covered": false,
+    "id": "rfc4271:6.2",
+    "level": "SHOULD",
+    "rfc": "RFC4271",
+    "section": "6.2",
+    "text": "A receiver SHOULD validate the length."
+   },
+   {
+    "assertions": [
+     {
+      "exact": true,
+      "file": "protocol-testing/bgp/b_frame.ivy",
+      "line": 11
+     }
+    ],
+    "assertions_total": 1,
+    "covered": true,
+    "id": "rfc4271:8.1",
+    "level": "MAY",
+    "rfc": "RFC4271",
+    "section": "8.1",
+    "text": "The address is checked."
+   }
+  ],
+  "outcome": {
+   "contract_version": "1.0.0",
+   "detail": "index is stale_major; coverage would understate reality",
+   "evidence": {
+    "discharged": 0,
+    "evaluated": 0,
+    "kind": "requirements",
+    "refuted": 0,
+    "skipped": 0,
+    "subjects": [],
+    "unevaluated": [],
+    "witness": {}
+   },
+   "freshness": {
+    "index": "stale_major",
+    "model": "ready"
+   },
+   "partial": false,
+   "reason": "index_stale",
+   "status": "INCOMPLETE",
+   "tool": "ivy_coverage"
+  },
+  "scope_reading": {
+   "files": 2,
+   "path": "protocol-testing/bgp",
+   "read_as": "protocol"
+  },
+  "tag_warnings": [
+   {
+    "count": 1,
+    "kind": "coarse",
+    "sites": [
+     {
+      "file": "protocol-testing/bgp/b_frame.ivy",
+      "line": 8
+     }
+    ],
+    "tag": "rfc4271:6",
+    "text": "is not an exact requirement ID; it only resolves via prefix expansion to 3 requirement(s), none credited by this tag. Credited by no tag in this reading: ['rfc4271:6.2']; credited by an exact tag elsewhere in this reading: ['rfc4271:6.1:close', 'rfc4271:6.1:open']. Use an exact tag per requirement."
+   },
+   {
+    "count": 1,
+    "kind": "coarse",
+    "sites": [
+     {
+      "file": "protocol-testing/bgp/a_session.ivy",
+      "line": 9
+     }
+    ],
+    "tag": "rfc4271:6.1",
+    "text": "is not an exact requirement ID; it only resolves via prefix expansion to 2 requirement(s), each already credited by an exact tag elsewhere in this reading: ['rfc4271:6.1:close', 'rfc4271:6.1:open']. This tag adds no coverage."
+   },
+   {
+    "count": 1,
+    "kind": "unresolvable",
+    "sites": [
+     {
+      "file": "protocol-testing/bgp/b_frame.ivy",
+      "line": 9
+     }
+    ],
+    "tag": "rfc4271:9.9:unknown",
+    "text": "does not match any requirement in the manifest, exactly or by prefix."
+   },
+   {
+    "count": 1,
+    "kind": "unresolvable",
+    "sites": [
+     {
+      "file": "protocol-testing/bgp/b_frame.ivy",
+      "line": 10
+     }
+    ],
+    "tag": "rfc7252:5.2",
+    "text": "does not match any requirement in the manifest, exactly or by prefix."
+   }
+  ],
+  "total_requirements": 4,
+  "trivial_assertions": [
+   {
+    "file": "<root>/protocol-testing/bgp/a_session.ivy",
+    "line": 10,
+    "tags": [
+     "rfc4271:6.2"
+    ],
+    "text": "require true;"
+   }
+  ],
+  "unasserted_ids": [],
+  "unasserted_total": 0,
+  "uncovered": 1,
+  "vacuous_requirements": [
+   "rfc4271:6.2"
+  ]
+ },
+ "bgp {\"mode\": \"stats\"}": {
+  "analysed": {
+   "files": 2,
+   "of": 2
+  },
+  "by_layer": {
+   "framing": {
+    "coverage_percent": 0.0,
+    "covered": 0,
+    "total": 1,
+    "uncovered": 1
+   },
+   "session": {
+    "coverage_percent": 100.0,
+    "covered": 2,
+    "total": 2,
+    "uncovered": 0
+   },
+   "transport": {
+    "coverage_percent": 100.0,
+    "covered": 1,
+    "total": 1,
+    "uncovered": 0
+   }
+  },
+  "by_level": {
+   "MAY": {
+    "coverage_percent": 100.0,
+    "covered": 1,
+    "total": 1,
+    "uncovered": 0
+   },
+   "MUST": {
+    "coverage_percent": 100.0,
+    "covered": 2,
+    "total": 2,
+    "uncovered": 0
+   },
+   "SHOULD": {
+    "coverage_percent": 0.0,
+    "covered": 0,
+    "total": 1,
+    "uncovered": 1
+   }
+  },
+  "coarse_matches": 4,
+  "confirmed": 0,
+  "counting_method": "manifest_annotations",
+  "coverage_percent": 75.0,
+  "covered": 3,
+  "covered_raw": 4,
+  "disputed": 0,
+  "extraction_tiers": [
+   "ast"
+  ],
+  "manifests": [
+   "protocol-testing/bgp/bgp_requirements.yaml"
+  ],
+  "outcome": {
+   "contract_version": "1.0.0",
+   "detail": "index is stale_major; coverage would understate reality",
+   "evidence": {
+    "discharged": 0,
+    "evaluated": 0,
+    "kind": "requirements",
+    "refuted": 0,
+    "skipped": 0,
+    "subjects": [],
+    "unevaluated": [],
+    "witness": {}
+   },
+   "freshness": {
+    "index": "stale_major",
+    "model": "ready"
+   },
+   "partial": false,
+   "reason": "index_stale",
+   "status": "INCOMPLETE",
+   "tool": "ivy_coverage"
+  },
+  "scope_reading": {
+   "files": 2,
+   "path": "protocol-testing/bgp",
+   "read_as": "protocol"
+  },
+  "tag_warnings": [
+   {
+    "count": 1,
+    "kind": "coarse",
+    "sites": [
+     {
+      "file": "protocol-testing/bgp/b_frame.ivy",
+      "line": 8
+     }
+    ],
+    "tag": "rfc4271:6",
+    "text": "is not an exact requirement ID; it only resolves via prefix expansion to 3 requirement(s), none credited by this tag. Credited by no tag in this reading: ['rfc4271:6.2']; credited by an exact tag elsewhere in this reading: ['rfc4271:6.1:close', 'rfc4271:6.1:open']. Use an exact tag per requirement."
+   },
+   {
+    "count": 1,
+    "kind": "coarse",
+    "sites": [
+     {
+      "file": "protocol-testing/bgp/a_session.ivy",
+      "line": 9
+     }
+    ],
+    "tag": "rfc4271:6.1",
+    "text": "is not an exact requirement ID; it only resolves via prefix expansion to 2 requirement(s), each already credited by an exact tag elsewhere in this reading: ['rfc4271:6.1:close', 'rfc4271:6.1:open']. This tag adds no coverage."
+   },
+   {
+    "count": 1,
+    "kind": "unresolvable",
+    "sites": [
+     {
+      "file": "protocol-testing/bgp/b_frame.ivy",
+      "line": 9
+     }
+    ],
+    "tag": "rfc4271:9.9:unknown",
+    "text": "does not match any requirement in the manifest, exactly or by prefix."
+   },
+   {
+    "count": 1,
+    "kind": "unresolvable",
+    "sites": [
+     {
+      "file": "protocol-testing/bgp/b_frame.ivy",
+      "line": 10
+     }
+    ],
+    "tag": "rfc7252:5.2",
+    "text": "does not match any requirement in the manifest, exactly or by prefix."
+   }
+  ],
+  "total": 4,
+  "trivial_assertions": [
+   {
+    "file": "<root>/protocol-testing/bgp/a_session.ivy",
+    "line": 10,
+    "tags": [
+     "rfc4271:6.2"
+    ],
+    "text": "require true;"
+   }
+  ],
+  "unconfirmed": 3,
+  "uncovered": 1,
+  "uncovered_ids": [
+   "rfc4271:6.2"
+  ],
+  "vacuous_requirements": [
+   "rfc4271:6.2"
+  ],
+  "warnings": [
+   "Read-backs were not consulted: No loaded index for protocol 'bgp'; run ivy_index first. Tag coverage is unaffected; every covered requirement reads as unconfirmed for this reason alone."
+  ]
+ },
+ "quic {\"max_items\": 0, \"mode\": \"gaps\"}": {
+  "analysed": {
+   "files": 2,
+   "of": 2
+  },
+  "counting_method": "requirement_graph_with_stats_overlay",
+  "extraction_tiers": [
+   "ast"
+  ],
+  "orphanRequirements": [],
+  "scope_reading": {
+   "files": 2,
+   "path": "protocol-testing/quic",
+   "read_as": "protocol"
+  },
+  "summary": {
+   "orphanReqCount": 0,
+   "totalActions": 2,
+   "totalRequirements": 8,
+   "totalRfcReqs": 4,
+   "totalStateVars": 0,
+   "uncoveredRfcCount": 1,
+   "unguardedCount": 0,
+   "unguardedExpansionCount": 0
+  },
+  "uncoveredRfcRequirements": [
+   {
+    "id": "rfc9000:6.2",
+    "level": "SHOULD",
+    "rfc": "RFC9000",
+    "section": "6.2",
+    "text": "A receiver SHOULD validate the length."
+   }
+  ],
+  "unguardedStateVars": [],
+  "warnings": [
+   "The requirement graph holds no state variables, so unguardedStateVars is empty for that reason, not because every state variable is guarded."
+  ]
+ },
+ "quic {\"max_items\": 0, \"mode\": \"matrix\"}": {
+  "analysed": {
+   "files": 2,
+   "of": 2
+  },
+  "coarse_matches": 4,
+  "covered": 3,
+  "covered_raw": 4,
+  "extraction_tiers": [
+   "ast"
+  ],
+  "matrix": [
+   {
+    "assertions": [
+     {
+      "exact": true,
+      "file": "protocol-testing/quic/a_session.ivy",
+      "line": 8
+     },
+     {
+      "exact": true,
+      "file": "protocol-testing/quic/b_frame.ivy",
+      "line": 11
+     },
+     {
+      "exact": false,
+      "file": "protocol-testing/quic/a_session.ivy",
+      "line": 9
+     },
+     {
+      "exact": false,
+      "file": "protocol-testing/quic/b_frame.ivy",
+      "line": 8
+     }
+    ],
+    "assertions_total": 4,
+    "covered": true,
+    "id": "rfc9000:6.1:open",
+    "level": "MUST",
+    "rfc": "RFC9000",
+    "section": "6.1",
+    "text": "A speaker MUST open the session before sending."
+   },
+   {
+    "assertions": [
+     {
+      "exact": true,
+      "file": "protocol-testing/quic/a_session.ivy",
+      "line": 11
+     },
+     {
+      "exact": false,
+      "file": "protocol-testing/quic/a_session.ivy",
+      "line": 9
+     },
+     {
+      "exact": false,
+      "file": "protocol-testing/quic/b_frame.ivy",
+      "line": 8
+     }
+    ],
+    "assertions_total": 3,
+    "covered": true,
+    "id": "rfc9000:6.1:close",
+    "level": "MUST",
+    "rfc": "RFC9000",
+    "section": "6.1",
+    "text": "A speaker MUST close the session on error."
+   },
+   {
+    "assertions": [
+     {
+      "exact": true,
+      "file": "protocol-testing/quic/a_session.ivy",
+      "line": 10
+     },
+     {
+      "exact": false,
+      "file": "protocol-testing/quic/b_frame.ivy",
+      "line": 8
+     }
+    ],
+    "assertions_total": 2,
+    "covered": false,
+    "id": "rfc9000:6.2",
+    "level": "SHOULD",
+    "rfc": "RFC9000",
+    "section": "6.2",
+    "text": "A receiver SHOULD validate the length."
+   },
+   {
+    "assertions": [
+     {
+      "exact": true,
+      "file": "protocol-testing/quic/b_frame.ivy",
+      "line": 11
+     }
+    ],
+    "assertions_total": 1,
+    "covered": true,
+    "id": "rfc9000:8.1",
+    "level": "MAY",
+    "rfc": "RFC9000",
+    "section": "8.1",
+    "text": "The address is checked."
+   }
+  ],
+  "outcome": {
+   "contract_version": "1.0.0",
+   "detail": "index is stale_major; coverage would understate reality",
+   "evidence": {
+    "discharged": 0,
+    "evaluated": 0,
+    "kind": "requirements",
+    "refuted": 0,
+    "skipped": 0,
+    "subjects": [],
+    "unevaluated": [],
+    "witness": {}
+   },
+   "freshness": {
+    "index": "stale_major",
+    "model": "ready"
+   },
+   "partial": false,
+   "reason": "index_stale",
+   "status": "INCOMPLETE",
+   "tool": "ivy_coverage"
+  },
+  "scope_reading": {
+   "files": 2,
+   "path": "protocol-testing/quic",
+   "read_as": "protocol"
+  },
+  "tag_warnings": [
+   {
+    "count": 1,
+    "kind": "unresolvable",
+    "sites": [
+     {
+      "file": "protocol-testing/quic/b_frame.ivy",
+      "line": 10
+     }
+    ],
+    "tag": "rfc7252:5.2",
+    "text": "does not match any requirement in the manifest, exactly or by prefix."
+   },
+   {
+    "count": 1,
+    "kind": "coarse",
+    "sites": [
+     {
+      "file": "protocol-testing/quic/b_frame.ivy",
+      "line": 8
+     }
+    ],
+    "tag": "rfc9000:6",
+    "text": "is not an exact requirement ID; it only resolves via prefix expansion to 3 requirement(s), none credited by this tag. Credited by no tag in this reading: ['rfc9000:6.2']; credited by an exact tag elsewhere in this reading: ['rfc9000:6.1:close', 'rfc9000:6.1:open']. Use an exact tag per requirement."
+   },
+   {
+    "count": 1,
+    "kind": "coarse",
+    "sites": [
+     {
+      "file": "protocol-testing/quic/a_session.ivy",
+      "line": 9
+     }
+    ],
+    "tag": "rfc9000:6.1",
+    "text": "is not an exact requirement ID; it only resolves via prefix expansion to 2 requirement(s), each already credited by an exact tag elsewhere in this reading: ['rfc9000:6.1:close', 'rfc9000:6.1:open']. This tag adds no coverage."
+   },
+   {
+    "count": 1,
+    "kind": "unresolvable",
+    "sites": [
+     {
+      "file": "protocol-testing/quic/b_frame.ivy",
+      "line": 9
+     }
+    ],
+    "tag": "rfc9000:9.9:unknown",
+    "text": "does not match any requirement in the manifest, exactly or by prefix."
+   }
+  ],
+  "total_requirements": 4,
+  "trivial_assertions": [
+   {
+    "file": "<root>/protocol-testing/quic/a_session.ivy",
+    "line": 10,
+    "tags": [
+     "rfc9000:6.2"
+    ],
+    "text": "require true;"
+   }
+  ],
+  "unasserted_ids": [],
+  "unasserted_total": 0,
+  "uncovered": 1,
+  "vacuous_requirements": [
+   "rfc9000:6.2"
+  ]
+ },
+ "quic {\"mode\": \"matrix\"}": {
+  "analysed": {
+   "files": 2,
+   "of": 2
+  },
+  "coarse_matches": 4,
+  "covered": 3,
+  "covered_raw": 4,
+  "extraction_tiers": [
+   "ast"
+  ],
+  "matrix": [
+   {
+    "assertions": [
+     {
+      "exact": true,
+      "file": "protocol-testing/quic/a_session.ivy",
+      "line": 8
+     },
+     {
+      "exact": true,
+      "file": "protocol-testing/quic/b_frame.ivy",
+      "line": 11
+     },
+     {
+      "exact": false,
+      "file": "protocol-testing/quic/a_session.ivy",
+      "line": 9
+     },
+     {
+      "exact": false,
+      "file": "protocol-testing/quic/b_frame.ivy",
+      "line": 8
+     }
+    ],
+    "assertions_total": 4,
+    "covered": true,
+    "id": "rfc9000:6.1:open",
+    "level": "MUST",
+    "rfc": "RFC9000",
+    "section": "6.1",
+    "text": "A speaker MUST open the session before sending."
+   },
+   {
+    "assertions": [
+     {
+      "exact": true,
+      "file": "protocol-testing/quic/a_session.ivy",
+      "line": 11
+     },
+     {
+      "exact": false,
+      "file": "protocol-testing/quic/a_session.ivy",
+      "line": 9
+     },
+     {
+      "exact": false,
+      "file": "protocol-testing/quic/b_frame.ivy",
+      "line": 8
+     }
+    ],
+    "assertions_total": 3,
+    "covered": true,
+    "id": "rfc9000:6.1:close",
+    "level": "MUST",
+    "rfc": "RFC9000",
+    "section": "6.1",
+    "text": "A speaker MUST close the session on error."
+   },
+   {
+    "assertions": [
+     {
+      "exact": true,
+      "file": "protocol-testing/quic/a_session.ivy",
+      "line": 10
+     },
+     {
+      "exact": false,
+      "file": "protocol-testing/quic/b_frame.ivy",
+      "line": 8
+     }
+    ],
+    "assertions_total": 2,
+    "covered": false,
+    "id": "rfc9000:6.2",
+    "level": "SHOULD",
+    "rfc": "RFC9000",
+    "section": "6.2",
+    "text": "A receiver SHOULD validate the length."
+   },
+   {
+    "assertions": [
+     {
+      "exact": true,
+      "file": "protocol-testing/quic/b_frame.ivy",
+      "line": 11
+     }
+    ],
+    "assertions_total": 1,
+    "covered": true,
+    "id": "rfc9000:8.1",
+    "level": "MAY",
+    "rfc": "RFC9000",
+    "section": "8.1",
+    "text": "The address is checked."
+   }
+  ],
+  "outcome": {
+   "contract_version": "1.0.0",
+   "detail": "index is stale_major; coverage would understate reality",
+   "evidence": {
+    "discharged": 0,
+    "evaluated": 0,
+    "kind": "requirements",
+    "refuted": 0,
+    "skipped": 0,
+    "subjects": [],
+    "unevaluated": [],
+    "witness": {}
+   },
+   "freshness": {
+    "index": "stale_major",
+    "model": "ready"
+   },
+   "partial": false,
+   "reason": "index_stale",
+   "status": "INCOMPLETE",
+   "tool": "ivy_coverage"
+  },
+  "scope_reading": {
+   "files": 2,
+   "path": "protocol-testing/quic",
+   "read_as": "protocol"
+  },
+  "tag_warnings": [
+   {
+    "count": 1,
+    "kind": "unresolvable",
+    "sites": [
+     {
+      "file": "protocol-testing/quic/b_frame.ivy",
+      "line": 10
+     }
+    ],
+    "tag": "rfc7252:5.2",
+    "text": "does not match any requirement in the manifest, exactly or by prefix."
+   },
+   {
+    "count": 1,
+    "kind": "coarse",
+    "sites": [
+     {
+      "file": "protocol-testing/quic/b_frame.ivy",
+      "line": 8
+     }
+    ],
+    "tag": "rfc9000:6",
+    "text": "is not an exact requirement ID; it only resolves via prefix expansion to 3 requirement(s), none credited by this tag. Credited by no tag in this reading: ['rfc9000:6.2']; credited by an exact tag elsewhere in this reading: ['rfc9000:6.1:close', 'rfc9000:6.1:open']. Use an exact tag per requirement."
+   },
+   {
+    "count": 1,
+    "kind": "coarse",
+    "sites": [
+     {
+      "file": "protocol-testing/quic/a_session.ivy",
+      "line": 9
+     }
+    ],
+    "tag": "rfc9000:6.1",
+    "text": "is not an exact requirement ID; it only resolves via prefix expansion to 2 requirement(s), each already credited by an exact tag elsewhere in this reading: ['rfc9000:6.1:close', 'rfc9000:6.1:open']. This tag adds no coverage."
+   },
+   {
+    "count": 1,
+    "kind": "unresolvable",
+    "sites": [
+     {
+      "file": "protocol-testing/quic/b_frame.ivy",
+      "line": 9
+     }
+    ],
+    "tag": "rfc9000:9.9:unknown",
+    "text": "does not match any requirement in the manifest, exactly or by prefix."
+   }
+  ],
+  "total_requirements": 4,
+  "trivial_assertions": [
+   {
+    "file": "<root>/protocol-testing/quic/a_session.ivy",
+    "line": 10,
+    "tags": [
+     "rfc9000:6.2"
+    ],
+    "text": "require true;"
+   }
+  ],
+  "unasserted_ids": [],
+  "unasserted_total": 0,
+  "uncovered": 1,
+  "vacuous_requirements": [
+   "rfc9000:6.2"
+  ]
+ },
+ "quic {\"mode\": \"stats\"}": {
+  "analysed": {
+   "files": 2,
+   "of": 2
+  },
+  "by_layer": {
+   "framing": {
+    "coverage_percent": 0.0,
+    "covered": 0,
+    "total": 1,
+    "uncovered": 1
+   },
+   "session": {
+    "coverage_percent": 100.0,
+    "covered": 2,
+    "total": 2,
+    "uncovered": 0
+   },
+   "transport": {
+    "coverage_percent": 100.0,
+    "covered": 1,
+    "total": 1,
+    "uncovered": 0
+   }
+  },
+  "by_level": {
+   "MAY": {
+    "coverage_percent": 100.0,
+    "covered": 1,
+    "total": 1,
+    "uncovered": 0
+   },
+   "MUST": {
+    "coverage_percent": 100.0,
+    "covered": 2,
+    "total": 2,
+    "uncovered": 0
+   },
+   "SHOULD": {
+    "coverage_percent": 0.0,
+    "covered": 0,
+    "total": 1,
+    "uncovered": 1
+   }
+  },
+  "coarse_matches": 4,
+  "confirmed": 0,
+  "counting_method": "manifest_annotations",
+  "coverage_percent": 75.0,
+  "covered": 3,
+  "covered_raw": 4,
+  "disputed": 0,
+  "extraction_tiers": [
+   "ast"
+  ],
+  "manifests": [
+   "protocol-testing/quic/quic_requirements.yaml"
+  ],
+  "outcome": {
+   "contract_version": "1.0.0",
+   "detail": "index is stale_major; coverage would understate reality",
+   "evidence": {
+    "discharged": 0,
+    "evaluated": 0,
+    "kind": "requirements",
+    "refuted": 0,
+    "skipped": 0,
+    "subjects": [],
+    "unevaluated": [],
+    "witness": {}
+   },
+   "freshness": {
+    "index": "stale_major",
+    "model": "ready"
+   },
+   "partial": false,
+   "reason": "index_stale",
+   "status": "INCOMPLETE",
+   "tool": "ivy_coverage"
+  },
+  "scope_reading": {
+   "files": 2,
+   "path": "protocol-testing/quic",
+   "read_as": "protocol"
+  },
+  "tag_warnings": [
+   {
+    "count": 1,
+    "kind": "unresolvable",
+    "sites": [
+     {
+      "file": "protocol-testing/quic/b_frame.ivy",
+      "line": 10
+     }
+    ],
+    "tag": "rfc7252:5.2",
+    "text": "does not match any requirement in the manifest, exactly or by prefix."
+   },
+   {
+    "count": 1,
+    "kind": "coarse",
+    "sites": [
+     {
+      "file": "protocol-testing/quic/b_frame.ivy",
+      "line": 8
+     }
+    ],
+    "tag": "rfc9000:6",
+    "text": "is not an exact requirement ID; it only resolves via prefix expansion to 3 requirement(s), none credited by this tag. Credited by no tag in this reading: ['rfc9000:6.2']; credited by an exact tag elsewhere in this reading: ['rfc9000:6.1:close', 'rfc9000:6.1:open']. Use an exact tag per requirement."
+   },
+   {
+    "count": 1,
+    "kind": "coarse",
+    "sites": [
+     {
+      "file": "protocol-testing/quic/a_session.ivy",
+      "line": 9
+     }
+    ],
+    "tag": "rfc9000:6.1",
+    "text": "is not an exact requirement ID; it only resolves via prefix expansion to 2 requirement(s), each already credited by an exact tag elsewhere in this reading: ['rfc9000:6.1:close', 'rfc9000:6.1:open']. This tag adds no coverage."
+   },
+   {
+    "count": 1,
+    "kind": "unresolvable",
+    "sites": [
+     {
+      "file": "protocol-testing/quic/b_frame.ivy",
+      "line": 9
+     }
+    ],
+    "tag": "rfc9000:9.9:unknown",
+    "text": "does not match any requirement in the manifest, exactly or by prefix."
+   }
+  ],
+  "total": 4,
+  "trivial_assertions": [
+   {
+    "file": "<root>/protocol-testing/quic/a_session.ivy",
+    "line": 10,
+    "tags": [
+     "rfc9000:6.2"
+    ],
+    "text": "require true;"
+   }
+  ],
+  "unconfirmed": 3,
+  "uncovered": 1,
+  "uncovered_ids": [
+   "rfc9000:6.2"
+  ],
+  "vacuous_requirements": [
+   "rfc9000:6.2"
+  ],
+  "warnings": [
+   "Read-backs were not consulted: No loaded index for protocol 'quic'; run ivy_index first. Tag coverage is unaffected; every covered requirement reads as unconfirmed for this reason alone."
+  ]
+ }
+}

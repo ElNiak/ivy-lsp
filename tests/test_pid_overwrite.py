@@ -1,40 +1,77 @@
-"""Test that the ivy_lsp process overwrites the PID file with its own PID."""
+"""A server writes its own PID over the one its launcher left in ``IVY_PID_FILE``.
+
+The launcher writes the PID of the wrapper it starts, which is gone once the wrapper
+has started the server. Each test runs the real ``ivy_lsp.__main__.main()`` in a
+child and reads what the file held once the server was up.
+"""
 
 import os
+import subprocess
+import sys
+
+import pytest
+
+from tests.helpers.entry_point import run_lsp_child
+
+pytestmark = pytest.mark.unit
+
+_RECLAIM_PREFIX = "Reclaimed stale PID file"
 
 
-def test_pid_overwrite_writes_current_pid(tmp_path, monkeypatch):
-    """When IVY_PID_FILE is set, __main__ should overwrite it with os.getpid()."""
-    pid_file = tmp_path / "test.pid"
-    pid_file.write_text("99999")  # Simulate stale wrapper PID
-
-    monkeypatch.setenv("IVY_PID_FILE", str(pid_file))
-
-    from ivy_lsp.__main__ import _overwrite_pid_file
-
-    result = _overwrite_pid_file()
-
-    assert pid_file.read_text().strip() == str(os.getpid())
-    assert result == str(pid_file)
+def _dead_pid() -> int:
+    """A PID that has certainly exited (its process is reaped)."""
+    proc = subprocess.Popen([sys.executable, "-c", "pass"])
+    proc.wait()
+    return proc.pid
 
 
-def test_pid_overwrite_noop_when_no_env(monkeypatch):
-    """When IVY_PID_FILE is not set, _overwrite_pid_file should return None."""
-    monkeypatch.delenv("IVY_PID_FILE", raising=False)
+def _reclaim_lines(files) -> list[str]:
+    """The log's lines on a reclaimed file, each without its date and time."""
+    return [
+        line.split(" ", 2)[2]
+        for line in files["log"].read_text().splitlines()
+        if _RECLAIM_PREFIX in line
+    ]
 
-    from ivy_lsp.__main__ import _overwrite_pid_file
 
-    assert _overwrite_pid_file() is None
+def test_pid_overwrite_noop_when_no_env(tmp_path):
+    """Without ``IVY_PID_FILE`` the server starts and touches no PID file."""
+    returncode, files, _pid = run_lsp_child(
+        tmp_path, hold="return", pid_text="99999", env={"IVY_PID_FILE": None}
+    )
+
+    assert returncode == 0
+    assert files["pid_file"].read_text() == "99999"
 
 
-def test_pid_overwrite_handles_missing_file(tmp_path, monkeypatch):
-    """When the PID file doesn't exist, overwrite should create it."""
-    pid_file = tmp_path / "nonexistent.pid"
-    monkeypatch.setenv("IVY_PID_FILE", str(pid_file))
+def test_pid_overwrite_handles_missing_file(tmp_path):
+    """When the PID file does not exist, the server creates it."""
+    _returncode, files, pid = run_lsp_child(tmp_path, hold="return", pid_text=None)
 
-    from ivy_lsp.__main__ import _overwrite_pid_file
+    assert files["ready"].read_text() == str(pid)
 
-    result = _overwrite_pid_file()
 
-    assert pid_file.read_text().strip() == str(os.getpid())
-    assert result == str(pid_file)
+def test_pid_overwrite_logs_a_reclaimed_stale_pid(tmp_path):
+    """The file of a process that is gone is reclaimed, and one INFO line says so."""
+    dead = _dead_pid()
+
+    _returncode, files, pid = run_lsp_child(tmp_path, hold="return", pid_text=str(dead))
+
+    assert files["ready"].read_text() == str(pid)
+    assert _reclaim_lines(files) == [
+        f"ivy_lsp.__main__ INFO: Reclaimed stale PID file {files['pid_file']} "
+        f"(PID {dead} was not running)"
+    ]
+
+
+@pytest.mark.parametrize(
+    "content",
+    [str(os.getpid()), "1", "not-a-pid"],
+    ids=["own-pid", "pid-1-not-ours", "unparseable"],
+)
+def test_pid_overwrite_does_not_log_a_live_or_unreadable_pid(tmp_path, content):
+    """A live PID (PermissionError included) or unparseable content: no line."""
+    _returncode, files, pid = run_lsp_child(tmp_path, hold="return", pid_text=content)
+
+    assert files["ready"].read_text() == str(pid)
+    assert _reclaim_lines(files) == []

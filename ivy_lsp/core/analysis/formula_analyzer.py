@@ -1,87 +1,69 @@
-"""Extract state variable references from Ivy formula AST nodes and text.
-
-Provides both AST-based extraction (full mode, walking Atom/App nodes) and
-text-based tokenization (light mode fallback).
-"""
+"""Match the names in Ivy formula text against the declared state variables."""
 
 from __future__ import annotations
 
-import logging
 import re
-from typing import Any, List, Set
+from typing import AbstractSet, List, Optional
 
-logger = logging.getLogger(__name__)
+# A name in formula text, dots and all. Ivy's parser prints a monitor's own
+# parameter as ``fml:x`` and a local as ``loc:x``: a ``:`` is part of the name, so
+# neither is taken for a state variable ``x``. What follows a ``.`` that no name
+# precedes (``f(X).src``) is a field, never a name of its own.
+_NAME_RE = re.compile(r"(?<![\w.:])[a-zA-Z_][\w.:]*")
 
-# Tokenizer for formula text: identifiers and dotted paths.
-_IDENT_RE = re.compile(r"[a-zA-Z_][a-zA-Z0-9_.]*")
 
+def match_state_var(name: str, known_vars: AbstractSet[str]) -> Optional[str]:
+    """Find the state variable a dotted name reads or writes.
 
-def extract_state_var_references(formula_node: Any, known_vars: Set[str]) -> List[str]:
-    """Walk a formula AST node and return referenced state variable names.
+    Ivy reads ``pkt.src`` as the field ``src`` of ``pkt`` when no declaration has the
+    whole name, so the longest dotted prefix that is a state variable is the one
+    meant. A map's element is cut in the same way, brackets and all:
+    ``m[k.l].src`` is of ``m``. The end of a name, or a part inside it, never is.
 
-    Traverses ``Atom`` and ``App`` nodes recursively, matching ``.relname``
-    against *known_vars*.  Returns a deduplicated list preserving first-seen
-    order.
+    Args:
+        name: The name as the formula or the assignment has it.
+        known_vars: The state variables' qualified names.
+
+    Returns:
+        *name* when it is a state variable, else its longest prefix that is one,
+        else None.
     """
-    found: list[str] = []
-    seen: set[str] = set()
+    while name:
+        if name in known_vars:
+            return name
+        name = _without_last_step(name)
+    return None
 
-    def _walk(node: Any) -> None:
-        if node is None:
-            return
 
-        relname = getattr(node, "relname", None)
-        if relname and relname in known_vars and relname not in seen:
-            seen.add(relname)
-            found.append(relname)
-
-        rep = getattr(node, "rep", None)
-        if rep and rep in known_vars and rep not in seen:
-            seen.add(rep)
-            found.append(rep)
-
-        for arg in getattr(node, "args", ()):
-            _walk(arg)
-
-    _walk(formula_node)
-    return found
+def _without_last_step(name: str) -> str:
+    """Cut a name's last field, or the brackets that end it and what they hold."""
+    if not name.endswith("]"):
+        return name.rpartition(".")[0]
+    depth = 0
+    for i in range(len(name) - 1, -1, -1):
+        depth += (name[i] == "]") - (name[i] == "[")
+        if depth == 0:
+            return name[:i]
+    return ""
 
 
 def extract_state_var_references_text(
-    formula_text: str, known_vars: Set[str]
+    formula_text: str, known_vars: AbstractSet[str]
 ) -> List[str]:
-    """Tokenize formula text and match against known state variable names.
+    """Name the state variables a formula's text reads.
 
-    This is the fallback for light mode or when the AST node is unavailable.
-    Handles dotted names (e.g. ``frame.ack.sent_pkt``) by matching both the
-    full dotted path and each suffix segment.
+    Args:
+        formula_text: The formula, as any extraction tier writes it.
+        known_vars: The state variables' qualified names.
+
+    Returns:
+        Each state variable :func:`match_state_var` finds for a name in the text,
+        once, in the order of first appearance.
     """
     if not formula_text or not known_vars:
         return []
-
-    found: list[str] = []
-    seen: set[str] = set()
-
-    for m in _IDENT_RE.finditer(formula_text):
-        token = m.group()
-        # Try full match first
-        if token in known_vars and token not in seen:
-            seen.add(token)
-            found.append(token)
-            continue
-
-        # Try suffix segments: "a.b.c" -> check "b.c", "c"
-        parts = token.split(".")
-        for i in range(1, len(parts)):
-            suffix = ".".join(parts[i:])
-            if suffix in known_vars and suffix not in seen:
-                seen.add(suffix)
-                found.append(suffix)
-
-        # Also check each individual part
-        for part in parts:
-            if part in known_vars and part not in seen:
-                seen.add(part)
-                found.append(part)
-
-    return found
+    matched = (
+        match_state_var(m.group().rstrip(".:"), known_vars)
+        for m in _NAME_RE.finditer(formula_text)
+    )
+    return list(dict.fromkeys(name for name in matched if name is not None))

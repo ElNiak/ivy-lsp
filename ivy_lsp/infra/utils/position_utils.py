@@ -7,7 +7,7 @@ This module provides helpers to bridge the two coordinate systems.
 from __future__ import annotations
 
 import re
-from typing import Any
+from typing import Any, Optional, Tuple
 
 from lsprotocol.types import Position, Range
 
@@ -96,16 +96,41 @@ def word_at_position(lines: list[str], position: Any) -> str:
     Returns:
         The word under the cursor, or ``""`` if none.
     """
-    if position.line < 0 or position.line >= len(lines):
+    span = word_span_at_position(lines, position)
+    if span is None:
         return ""
+    line: str = lines[position.line]
+    return line[span[0] : span[1]]
+
+
+def word_span_at_position(lines: list[str], position: Any) -> Optional[Tuple[int, int]]:
+    """Return the columns of the word :func:`word_at_position` reads at *position*.
+
+    The word is the run of ``[_a-zA-Z0-9.]`` characters holding the cursor, its
+    leading and trailing dots left out.
+
+    Args:
+        lines: The source split into lines.
+        position: An object with ``.line`` and ``.character`` attributes
+            (typically ``lsprotocol.types.Position``).
+
+    Returns:
+        The word's start and end columns on the cursor's line (end exclusive), or
+        None when the cursor is on no word.
+    """
+    if position.line < 0 or position.line >= len(lines):
+        return None
 
     line = lines[position.line]
 
     if position.character < 0 or position.character > len(line):
-        return ""
+        return None
 
     for m in re.finditer(r"[_a-zA-Z0-9.]+", line):
         if m.start() <= position.character < m.end():
-            return m.group().strip(".")
+            text = m.group()
+            start = m.start() + len(text) - len(text.lstrip("."))
+            end = m.end() - (len(text) - len(text.rstrip(".")))
+            return (start, end) if start < end else None
 
-    return ""
+    return None

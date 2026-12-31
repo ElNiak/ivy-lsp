@@ -25,9 +25,6 @@ IMPL_BLOCK_RE = re.compile(r"<<<\s*impl\b(.*?)>>>", re.DOTALL)
 # Match <<< member ... >>> blocks
 MEMBER_BLOCK_RE = re.compile(r"<<<\s*member\b(.*?)>>>", re.DOTALL)
 
-# Match inline C++ blocks: action name(...) = { <<< ... >>> }
-INLINE_CPP_RE = re.compile(r"<<<(.*?)>>>", re.DOTALL)
-
 # Extract C++ enum state declarations: enum { s1, s2, ... } state;
 CPP_ENUM_RE = re.compile(r"enum\s*\{([^}]+)\}\s*(\w+)\s*;", re.DOTALL)
 

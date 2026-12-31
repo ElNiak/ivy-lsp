@@ -1,6 +1,7 @@
 """Tests for AstEnrichmentAdapter -- Tier 2 type information extraction.
 
-All tests use mock AST objects so ``ivy`` does NOT need to be installed.
+All tests use mock AST objects; of ``ivy`` only the lexer is real, which the
+adapter reads an action's keyword line with.
 The adapter's ``_process_decl`` dispatches via ``isinstance()``, which
 requires real ``ivy.ivy_ast`` classes.  We therefore test via
 ``extract_type_info`` and ``_extract_type_decl`` / ``_extract_action_decl``
@@ -14,7 +15,8 @@ from types import SimpleNamespace
 from typing import Any, List
 from unittest.mock import MagicMock, patch
 
-import pytest
+# Loaded before a test replaces the ``ivy`` package, whose stand-in has no lexer.
+import ivy.ivy_lexer  # noqa: F401
 
 from ivy_lsp.core.adapters.ast_enrichment_adapter import (
     AstEnrichmentAdapter,
@@ -68,6 +70,9 @@ def _make_action_decl(
 ) -> SimpleNamespace:
     """Create a mock ActionDecl.
 
+    A formal's ``rep`` carries the ``fml:`` prefix Ivy's parser gives it, so the
+    extractor's own reading of the name is what a test sees (engine-landing 411).
+
     Parameters:
         name: Action name (e.g. ``"send"``).
         line: 1-based line number.
@@ -77,13 +82,13 @@ def _make_action_decl(
     formal_params = []
     if params:
         for pname, psort in params:
-            p = SimpleNamespace(rep=pname, relname=pname, sort=psort)
+            p = SimpleNamespace(rep=f"fml:{pname}", relname=pname, sort=psort)
             formal_params.append(p)
 
     formal_returns = []
     if returns:
         for rname, rsort in returns:
-            r = SimpleNamespace(rep=rname, relname=rname, sort=rsort)
+            r = SimpleNamespace(rep=f"fml:{rname}", relname=rname, sort=rsort)
             formal_returns.append(r)
 
     action_def = SimpleNamespace(
@@ -225,7 +230,7 @@ class TestExtractActionDecl:
         assert ta.sort_name == "action"
         assert ta.arity == 2
         assert ta.params == ["src:cid", "dst:cid"]
-        assert ta.return_sort == "bool"
+        assert ta.return_sort == "result:bool"
         assert ta.file == "test.ivy"
         assert ta.line == 6
 
@@ -308,9 +313,17 @@ class _FakeActionDecl:
     pass
 
 
+class _FakeModuleDecl:
+    """Stand-in for ``ivy.ivy_ast.ModuleDecl``."""
+
+
 def _make_fake_ia_module() -> SimpleNamespace:
-    """Return a fake ``ivy.ivy_ast`` module with TypeDecl and ActionDecl."""
-    return SimpleNamespace(TypeDecl=_FakeTypeDecl, ActionDecl=_FakeActionDecl)
+    """Return a fake ``ivy.ivy_ast`` module with the declarations dispatched on."""
+    return SimpleNamespace(
+        TypeDecl=_FakeTypeDecl,
+        ActionDecl=_FakeActionDecl,
+        ModuleDecl=_FakeModuleDecl,
+    )
 
 
 def _patch_ivy_ast():
@@ -358,11 +371,15 @@ def _as_action_decl(
     formal_params = []
     if params:
         for pname, psort in params:
-            formal_params.append(SimpleNamespace(rep=pname, relname=pname, sort=psort))
+            formal_params.append(
+                SimpleNamespace(rep=f"fml:{pname}", relname=pname, sort=psort)
+            )
     formal_returns = []
     if returns:
         for rname, rsort in returns:
-            formal_returns.append(SimpleNamespace(rep=rname, relname=rname, sort=rsort))
+            formal_returns.append(
+                SimpleNamespace(rep=f"fml:{rname}", relname=rname, sort=rsort)
+            )
     action_def = SimpleNamespace(
         formal_params=formal_params, formal_returns=formal_returns
     )
@@ -418,7 +435,7 @@ class TestProcessDeclDispatch:
         assert annotations[0].sort_name == "action"
 
     def test_dispatch_unknown_decl_type_produces_nothing(self):
-        """Declarations that are neither TypeDecl nor ActionDecl are skipped."""
+        """Declarations of any other kind are skipped."""
         adapter = AstEnrichmentAdapter()
 
         # A plain object that is not an instance of either fake class
@@ -463,7 +480,7 @@ class TestExtractTypeInfoIntegration:
         assert action_ann.name == "send"
         assert action_ann.sort_name == "action"
         assert action_ann.params == ["src:cid"]
-        assert action_ann.return_sort == "bool"
+        assert action_ann.return_sort == "ok:bool"
 
     def test_failing_decl_is_skipped(self):
         """A decl whose processing raises an exception is skipped gracefully."""
@@ -471,7 +488,9 @@ class TestExtractTypeInfoIntegration:
 
         # First decl will break because defines() raises
         bad_decl = _FakeTypeDecl()
-        bad_decl.defines = MagicMock(side_effect=RuntimeError("boom"))  # type: ignore[attr-defined]
+        bad_decl.defines = MagicMock(  # type: ignore[attr-defined]
+            side_effect=RuntimeError("boom")
+        )
 
         good_decl = _as_type_decl("ok_sort", line=5)
 
@@ -494,7 +513,7 @@ class TestTypeAnnotationNaming:
     """M6: name should be short leaf, qualified_name should be full path."""
 
     def test_dotted_type_name_splits_correctly(self):
-        """For 'quic.frame_type', name should be 'frame_type', qualified_name 'quic.frame_type'."""
+        """'quic.frame_type': name 'frame_type', qualified_name 'quic.frame_type'."""
         adapter = AstEnrichmentAdapter()
         decl = _make_type_decl("quic.frame_type", line=5)
         annotations: List[TypeAnnotation] = []

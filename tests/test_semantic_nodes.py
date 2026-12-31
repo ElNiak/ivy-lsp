@@ -1,7 +1,5 @@
 """Tests for semantic model node and edge types."""
 
-import pytest
-
 from ivy_lsp.core.analysis.requirement_graph import (
     ActionNode,
     EdgeType,
@@ -9,7 +7,6 @@ from ivy_lsp.core.analysis.requirement_graph import (
     RequirementNode,
     StateVarNode,
 )
-from ivy_lsp.core.semantic.edges import SemanticEdgeType
 from ivy_lsp.core.semantic.nodes import (
     MonitorNode,
     RfcAnnotation,
@@ -127,7 +124,7 @@ class TestBackwardCompatReexports:
             kind="require",
             formula_text="true",
             line=0,
-            col=0,
+            start_col=0,
             file="x",
             monitor_action="a",
             mixin_kind="before",
@@ -135,11 +132,15 @@ class TestBackwardCompatReexports:
         assert n.kind == "require"
 
     def test_state_var_node_importable(self):
-        n = StateVarNode(id="v", name="v", qualified_name="v", file="x", line=0)
+        n = StateVarNode(
+            id="/v", name="v", qualified_name="v", file="x", line=0, protocol=""
+        )
         assert n.is_relation is False
 
     def test_action_node_importable(self):
-        n = ActionNode(id="a", name="a", qualified_name="a", file="x", line=0)
+        n = ActionNode(
+            id="/a", name="a", qualified_name="a", file="x", line=0, protocol=""
+        )
         assert n.name == "a"
 
     def test_property_node_importable(self):
@@ -154,15 +155,7 @@ class TestBackwardCompatReexports:
         assert n.kind == "invariant"
 
 
-class TestSemanticEdgeType:
-    def test_all_values_iterable(self):
-        values = list(SemanticEdgeType)
-        assert len(values) >= 13  # 5 existing + 8 new
-        names = {e.name for e in values}
-        assert "READS" in names
-        assert "COVERS" in names
-        assert "HAS_TYPE" in names
-
+class TestEdgeType:
     def test_existing_edge_type_still_works(self):
         assert EdgeType.READS.value == "reads"
         assert EdgeType.CONSTRAINS.value == "constrains"

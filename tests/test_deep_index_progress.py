@@ -1,6 +1,5 @@
 """Tests for deep index progress tracking data structures."""
 
-import threading
 import time
 from unittest.mock import MagicMock, patch
 
@@ -9,6 +8,7 @@ from ivy_lsp.core.indexer.workspace_indexer import (
     FileIndexStatus,
     WorkspaceIndexer,
 )
+from tests.helpers.deep_index import index_to_the_end
 
 
 class TestFileIndexStatus:
@@ -106,23 +106,17 @@ class TestWorkspaceIndexerProgressTracking:
         resolver.resolve.return_value = None
 
         idx = WorkspaceIndexer(str(tmp_path), parser, resolver)
-        from ivy_lsp.core.analysis.test_scope import ExportImportInfo
-
-        idx._file_export_imports[str(f)] = ExportImportInfo(
-            file=str(f),
-            exports=["foo"],
-        )
 
         with patch(
             "ivy_lsp.core.parsing.ast_to_symbols.ast_to_symbols", return_value=[]
         ):
-            idx._deep_index_from_tests()
+            index_to_the_end(idx)
 
-        progress = idx._deep_index_progress
-        assert progress.total_test_files == 1
-        assert progress.completed_test_files == 1
-        assert progress.current_file is None  # Reset after loop
-        status = progress.file_statuses.get(str(f))
+        progress = idx.get_deep_index_progress()
+        assert progress["total_test_files"] == 1
+        assert progress["completed_test_files"] == 1
+        assert progress["current_file"] is None  # Reset after loop
+        status = progress["file_statuses"].get(str(f))
         assert status is not None
         assert status.deep_parse_attempted is True
         assert status.deep_parse_succeeded is True

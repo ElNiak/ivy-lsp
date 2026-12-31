@@ -1,44 +1,50 @@
-"""Tests for LSP navigation fixes (C6, C7, H4, H5, H6)."""
+"""Tests for go-to-definition on include lines and on declaration lines."""
 
-import re
-import sys
-from pathlib import Path
+from unittest.mock import MagicMock
 
-IVY_ROOT = Path(__file__).resolve().parent.parent
-if str(IVY_ROOT) not in sys.path:
-    sys.path.insert(0, str(IVY_ROOT))
+from lsprotocol import types as lsp
+
+from ivy_lsp.lsp.navigation.definition import goto_definition
+
+
+def _go(line, word, resolved=None):
+    """Go to the definition of *word* on *line*, with an index that holds no row.
+
+    Returns:
+        ``(the definition, the resolver)``. The resolver finds *resolved*.
+    """
+    indexer = MagicMock()
+    indexer.lookup_symbol.return_value = []
+    indexer.resolver.resolve.return_value = resolved
+    position = lsp.Position(0, line.index(word))
+    return goto_definition(indexer, "/ws/a.ivy", position, [line]), indexer.resolver
 
 
 class TestDefinitionInclude:
     """H5: Include lines should be detected."""
 
     def test_include_line_detected(self):
-        from ivy_lsp.lsp.navigation.definition import _INCLUDE_RE
-
-        m = _INCLUDE_RE.match("include collections")
-        assert m is not None
-        assert m.group(1) == "collections"
+        found, resolver = _go(
+            "include collections", "collections", "/lib/collections.ivy"
+        )
+        assert found.uri == "file:///lib/collections.ivy"
+        resolver.resolve.assert_called_once_with("collections", "/ws/a.ivy")
 
     def test_include_with_indent(self):
-        from ivy_lsp.lsp.navigation.definition import _INCLUDE_RE
-
-        m = _INCLUDE_RE.match("    include order")
-        assert m is not None
-        assert m.group(1) == "order"
+        found, resolver = _go("    include order", "order", "/lib/order.ivy")
+        assert found.uri == "file:///lib/order.ivy"
+        resolver.resolve.assert_called_once_with("order", "/ws/a.ivy")
 
     def test_non_include_not_matched(self):
-        from ivy_lsp.lsp.navigation.definition import _INCLUDE_RE
-
-        m = _INCLUDE_RE.match("action send_pkt")
-        assert m is None
+        found, resolver = _go("action send_pkt", "send_pkt", "/lib/send_pkt.ivy")
+        assert found.uri == "file:///ws/a.ivy"
+        resolver.resolve.assert_not_called()
 
 
 class TestDefinitionSelfDeclaration:
     """H6: Declaration lines should be detected."""
 
     def test_declaration_keyword_detected(self):
-        from ivy_lsp.lsp.navigation.definition import _DECL_RE
-
         lines = [
             ("relation stream_seen(C:cid, S:stream_id)", "stream_seen"),
             ("action send_pkt(dst:ip.endpoint)", "send_pkt"),
@@ -49,13 +55,16 @@ class TestDefinitionSelfDeclaration:
             ("object quic_stack", "quic_stack"),
             ("isolate quic_server_test", "quic_server_test"),
         ]
-        for line, expected_name in lines:
-            m = _DECL_RE.match(line)
-            assert m is not None, f"Failed to match: {line}"
-            assert m.group(1) == expected_name
+        for line, name in lines:
+            found, _ = _go(line, name)
+            assert found is not None, f"Failed to match: {line}"
+            assert found.uri == "file:///ws/a.ivy"
+            start = line.index(name)
+            assert found.range == lsp.Range(
+                lsp.Position(0, start), lsp.Position(0, start + len(name))
+            )
 
     def test_non_declaration_not_matched(self):
-        from ivy_lsp.lsp.navigation.definition import _DECL_RE
-
-        m = _DECL_RE.match("require x > 0")
-        assert m is None
+        for line, name in [("require x > 0", "x"), ("ensure y", "y")]:
+            found, _ = _go(line, name)
+            assert found is None, line

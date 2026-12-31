@@ -5,10 +5,13 @@ RequirementNode instances and assignment writes from Ivy source
 text using regex + brace-depth tracking, without the full Ivy parser.
 """
 
+from types import SimpleNamespace
+
 import pytest
 
 from ivy_lsp.core.analysis.light_mode_extractor import extract_requirements_light
-from ivy_lsp.core.analysis.requirement_graph import RequirementNode
+from ivy_lsp.core.analysis.requirement_graph import RequirementNode, StateWrite
+from tests.helpers.requirement_tiers import requirement_rows
 
 FILEPATH = "test_monitor.ivy"
 
@@ -46,7 +49,7 @@ class TestBeforeBlockRequire:
         source = "before foo.step {\n" "    require x ~= y;\n" "}\n"
         reqs, _ = extract_requirements_light(source, FILEPATH)
         assert len(reqs) == 1
-        # id should be "filepath:line"
+        # id should be "filepath:line:n"
         assert reqs[0].id.startswith(f"{FILEPATH}:")
 
 
@@ -216,18 +219,27 @@ class TestMultipleRequirements:
 
 
 # ---------------------------------------------------------------------------
-# Test case 6: bracket tag parsing
+# Test case 6: RFC tag parsing
 # ---------------------------------------------------------------------------
 
 
 class TestBracketTagParsing:
-    """Bracket tags (e.g. ``# [4]``) are parsed into bracket_tags."""
+    """RFC tags (e.g. ``# [rfc9000:4.1]``) are parsed into bracket_tags.
 
-    def test_simple_numeric_tag(self):
+    A local requirement label (``# [4]``) is not an RFC tag and is dropped.
+    """
+
+    def test_a_bare_number_is_not_kept(self):
         source = "before foo.step {\n" "    require x > 0; # [4]\n" "}\n"
         reqs, _ = extract_requirements_light(source, FILEPATH)
         assert len(reqs) == 1
-        assert reqs[0].bracket_tags == ["4"]
+        assert reqs[0].bracket_tags == []
+
+    def test_simple_rfc_tag(self):
+        source = "before foo.step {\n" "    require x > 0; # [rfc9000:4.1]\n" "}\n"
+        reqs, _ = extract_requirements_light(source, FILEPATH)
+        assert len(reqs) == 1
+        assert reqs[0].bracket_tags == ["rfc9000:4.1"]
 
     def test_no_tag_yields_empty_list(self):
         source = "before foo.step {\n" "    require x > 0;\n" "}\n"
@@ -235,12 +247,12 @@ class TestBracketTagParsing:
         assert len(reqs) == 1
         assert reqs[0].bracket_tags == []
 
-    def test_compound_tag(self):
-        """Tags with colons and dots like ``# [frame:ack.sent]``."""
+    def test_a_label_with_no_document_id_is_not_kept(self):
+        """A label with colons and dots like ``# [frame:ack.sent]``."""
         source = "before foo.step {\n" "    require x > 0; # [frame:ack.sent]\n" "}\n"
         reqs, _ = extract_requirements_light(source, FILEPATH)
         assert len(reqs) == 1
-        assert reqs[0].bracket_tags == ["frame:ack.sent"]
+        assert reqs[0].bracket_tags == []
 
     def test_multi_tag(self):
         """Comma-separated tags like ``# [rfc9000:4.1, rfc9000:8.1]``."""
@@ -254,8 +266,8 @@ class TestBracketTagParsing:
         assert reqs[0].bracket_tags == ["rfc9000:4.1", "rfc9000:8.1"]
 
     def test_tag_with_formula_preserved(self):
-        """Bracket tag does not corrupt the formula text."""
-        source = "before foo.step {\n" "    require x > 0; # [4]\n" "}\n"
+        """An RFC tag does not corrupt the formula text."""
+        source = "before foo.step {\n" "    require x > 0; # [rfc9000:4.1]\n" "}\n"
         reqs, _ = extract_requirements_light(source, FILEPATH)
         assert reqs[0].formula_text == "x > 0"
 
@@ -271,17 +283,19 @@ class TestAssignmentTracking:
     def test_simple_assignment(self):
         source = "before foo.step {\n" "    sent_pkt(C, N) := true;\n" "}\n"
         reqs, writes = extract_requirements_light(source, FILEPATH)
-        assert len(writes) == 1
-        var_name, filepath, line = writes[0]
-        assert var_name == "sent_pkt"
-        assert filepath == FILEPATH
-        assert isinstance(line, int)
+        assert writes == [StateWrite("sent_pkt", FILEPATH, 1, "foo.step")]
 
     def test_dotted_lhs_assignment(self):
         source = "before foo.step {\n" "    conn.state := established;\n" "}\n"
         _, writes = extract_requirements_light(source, FILEPATH)
         assert len(writes) == 1
-        assert writes[0][0] == "conn.state"
+        assert writes[0].var == "conn.state"
+
+    def test_an_assignment_on_the_braces_own_line(self):
+        """Read by pattern, as a text that Ivy's lexer refuses is."""
+        source = "`\nbefore foo.step { flag := true;\n}\n"
+        _, writes = extract_requirements_light(source, FILEPATH)
+        assert writes == [StateWrite("flag", FILEPATH, 1, "foo.step")]
 
     def test_mixed_reqs_and_writes(self):
         source = (
@@ -471,7 +485,7 @@ class TestMixedMonitorsAndActions:
         )
         _, writes = extract_requirements_light(source, FILEPATH)
         assert len(writes) == 2
-        var_names = {w[0] for w in writes}
+        var_names = {w.var for w in writes}
         assert "sent_pkt" in var_names
         assert "counter" in var_names
 
@@ -497,21 +511,21 @@ class TestRequirementKinds:
         assert reqs[0].kind == "assert"
 
 
-class TestKnownStateVarsParameter:
-    """The known_state_vars parameter does not alter extraction results."""
+class TestRelationInARequirement:
+    """A requirement that applies a relation is extracted as it is written."""
 
-    def test_state_vars_passed_through(self):
+    def test_the_formula_is_kept_as_written(self):
         source = "before foo.step {\n" "    require connected(src, dst);\n" "}\n"
-        known = {"connected", "sent_pkt"}
-        reqs, _ = extract_requirements_light(source, FILEPATH, known_state_vars=known)
+        reqs, _ = extract_requirements_light(source, FILEPATH)
         assert len(reqs) == 1
         assert reqs[0].formula_text == "connected(src, dst)"
 
-    def test_state_vars_none_default(self):
+    def test_a_second_extraction_gives_as_many(self):
         source = "before foo.step {\n" "    require connected(src, dst);\n" "}\n"
-        reqs1, _ = extract_requirements_light(source, FILEPATH)
-        reqs2, _ = extract_requirements_light(source, FILEPATH, known_state_vars=None)
-        assert len(reqs1) == len(reqs2)
+        first = extract_requirements_light(source, FILEPATH)
+        second = extract_requirements_light(source, FILEPATH)
+        assert len(first[0]) == 1
+        assert first == second
 
 
 class TestMonitorWithParameters:
@@ -554,7 +568,7 @@ class TestFilepathPropagation:
         custom = "/some/path/model.ivy"
         _, writes = extract_requirements_light(source, custom)
         assert len(writes) == 1
-        assert writes[0][1] == custom
+        assert writes[0].file == custom
 
 
 class TestCommentHandling:
@@ -610,14 +624,14 @@ class TestNativeBlockStringLiterals:
         scan, any C++ braces after that point corrupt the brace depth
         counter — returning the wrong closing brace.
         """
-        from ivy_lsp.core.analysis.light_mode_extractor import _find_matching_brace
+        from ivy_lsp.core.parsing.source_scan import find_matching_brace
 
         # The C++ code has: if(1) { ... ">>>" ... }
         # Without the fix, find(">>>") hits the string literal first,
         # then the C++ } is treated as Ivy's closing brace.
         source = 'action foo = { <<< if(1) { std::string s = ">>>"; } >>> }'
         open_pos = source.index("{")
-        result = _find_matching_brace(source, open_pos)
+        result = find_matching_brace(source, open_pos)
         assert result is not None
         # Should find the final } (the Ivy brace), not the C++ }
         assert result == len(source) - 1  # the final } is the last character
@@ -638,45 +652,117 @@ class TestNativeBlockStringLiterals:
         assert len(reqs) == 1
         assert reqs[0].formula_text == "x > 0"
 
+    def test_a_quote_character_in_native_code_opens_no_string(self):
+        """Its block ends at its own mark, so the action after it is read."""
+        source = (
+            "<<< impl\n    s << '\\\"' << '\"' << '\"';\n>>>\n"
+            "action foo = {\n    require true;\n}\n"
+        )
+        rows = requirement_rows(source, "regex")
+        assert [row.monitor_action for row in rows] == ["foo"]
+
     def test_escaped_quote_inside_native_string(self):
         """Escaped quotes inside C++ strings should not break parsing."""
-        from ivy_lsp.core.analysis.light_mode_extractor import _find_matching_brace
+        from ivy_lsp.core.parsing.source_scan import find_matching_brace
 
         source = r'action foo = { <<< std::string s = "a\">>>b"; >>> }'
         open_pos = source.index("{")
-        result = _find_matching_brace(source, open_pos)
+        result = find_matching_brace(source, open_pos)
         assert result is not None
         assert source[result] == "}"
 
 
+class TestQuotedSymbols:
+    """A brace, a ``#`` or a ``<<<`` inside an Ivy quoted symbol is not code."""
+
+    @pytest.mark.parametrize(
+        "symbol",
+        ['"}"', '"{"', '"#"', '"<<<"', '"a # } b"', '"\\"', '""'],
+        ids=["closing", "opening", "hash", "native", "mixed", "backslash", "empty"],
+    )
+    def test_the_matching_brace_is_the_bodys_own(self, symbol):
+        from ivy_lsp.core.parsing.source_scan import find_matching_brace
+
+        source = f"action foo = {{ m := {symbol} }} }}"
+        # The first } after the symbol closes the body; the last is one too many.
+        end = source.index("}", source.index(symbol) + len(symbol))
+        assert find_matching_brace(source, source.index("{")) == end
+
+    def test_a_quote_its_line_does_not_close_is_ordinary_text(self):
+        from ivy_lsp.core.parsing.source_scan import find_matching_brace
+
+        source = 'action foo = { "\n} "\n}'
+        assert find_matching_brace(source, source.index("{")) == source.index("}")
+
+    def test_the_brace_scan_goes_on_right_after_a_quoted_symbol(self):
+        from ivy_lsp.core.parsing.source_scan import find_matching_brace
+
+        source = 'action foo = { m := "a" } action bar = { n := "b" }'
+        assert find_matching_brace(source, source.index("{")) == source.index("}")
+
+    def test_the_filter_takes_a_quote_its_line_does_not_close_as_text(self):
+        from ivy_lsp.core.parsing.source_scan import mask_comments_and_native
+
+        assert mask_comments_and_native('m := "\n# c "\n') == 'm := "\n     \n'
+
+    def test_the_filter_keeps_quoted_text_and_blanks_the_comment_after_it(self):
+        from ivy_lsp.core.parsing.source_scan import mask_comments_and_native
+
+        code = 'x := "# {"; y := "<<<"; call log '
+        comment = '# "c"'
+        assert mask_comments_and_native(f"{code}{comment}\n") == (
+            code + " " * len(comment) + "\n"
+        )
+
+    def test_the_regex_path_reads_past_a_quoted_brace(self):
+        """A token stream with an error sends the extraction to the regexes."""
+        source = (
+            "before foo.step {\n"
+            '    m := "}";\n'
+            "    require x > 0;\n"
+            "}\n"
+            "before foo.stop {\n"
+            '    m := "{";\n'
+            "    require y > 0;\n"
+            "}\n"
+        )
+        reqs, _ = extract_requirements_light(
+            source, FILEPATH, token_stream=SimpleNamespace(error_info="failed")
+        )
+        assert [(r.monitor_action, r.formula_text) for r in reqs] == [
+            ("foo.step", "x > 0"),
+            ("foo.stop", "y > 0"),
+        ]
+
+
 # ---------------------------------------------------------------------------
-# H4: Bracket tags match rfc_annotations parser
+# H4: RFC tags match rfc_annotations parser
 # ---------------------------------------------------------------------------
 
 
 class TestBracketTagsMatchRfcAnnotationsParser:
-    """Ensure regex path produces same bracket tags as rfc_annotations.parse_rfc_tags."""
+    """Regex path produces the same RFC tags as rfc_annotations.parse_rfc_tags."""
 
     def test_bracket_tags_match_rfc_annotations_parser(self):
-        """Bracket tags extracted by the regex path must equal parse_rfc_tags output.
+        """RFC tags extracted by the regex path must equal parse_rfc_tags output.
 
         We rebuild a synthetic ``# [tags]`` line from the RequirementNode's
         bracket_tags and verify it round-trips through parse_rfc_tags.
         We also locate the actual source line containing the tag comment
         and confirm parse_rfc_tags agrees.
         """
-        from ivy_lsp.core.analysis.light_mode_extractor import (
-            _extract_requirements_regex,
-        )
         from ivy_lsp.core.semantic.rfc_annotations import parse_rfc_tags
 
+        # Ivy's lexer refuses the last line's character, so the regex path reads.
         source = (
             "after my_action {\n"
             "    require x > 0;  # [rfc9000:4.1, rfc9000:8.1]\n"
             "}\n"
+            "`\n"
         )
-        reqs, _ = _extract_requirements_regex(source, "/test.ivy")
+        reqs, _ = extract_requirements_light(source, "/test.ivy")
         assert len(reqs) >= 1
+        assert {r.extraction_tier for r in reqs} == {"regex"}
 
         # Find the actual source line that contains the bracket comment.
         tagged_lines = [line for line in source.split("\n") if parse_rfc_tags(line)]

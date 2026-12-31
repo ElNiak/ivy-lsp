@@ -3,41 +3,46 @@
 from __future__ import annotations
 
 import asyncio
-import logging
-import os
-import shutil
+import threading
 import time
 from datetime import datetime, timezone
-from typing import Any, Dict
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional
+
+from lsprotocol import types as lsp
 
 from ivy_lsp import __version__
+from ivy_lsp.core.indexer.include_resolver import DiskRefresh
+from ivy_lsp.core.ivy_run import readiness
 from ivy_lsp.core.protocols import IvyServerProtocol
+from ivy_lsp.infra.observability import get_logger
+from ivy_lsp.lsp.client_address import client_path
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
-# Cache tool availability at import time to avoid repeated PATH scans.
-_tool_cache: Dict[str, bool] | None = None
+#: Held while the finding of a look at the folders is handed on: one at a time.
+_hand_on_lock = threading.Lock()
 
-
-def _get_tool_cache() -> Dict[str, bool]:
-    global _tool_cache
-    if _tool_cache is None:
-        _tool_cache = {
-            "ivyCheck": shutil.which("ivy_check") is not None,
-            "ivyc": shutil.which("ivyc") is not None,
-            "ivyShow": shutil.which("ivy_show") is not None,
-        }
-    return _tool_cache
+# The status's name for each Ivy run, as the VS Code extension reads it.
+_STATUS_TOOLS = {"check": "ivyCheck", "compile": "ivyc", "show": "ivyShow"}
 
 
 # --- Pure handler functions (testable without LSP wiring) ---
 
 
 def handle_server_status(server: IvyServerProtocol) -> Dict[str, Any]:
-    """Return server status including mode, uptime, and tool availability."""
+    """Return server status including mode, uptime, and tool availability.
+
+    A tool is available when its Ivy run is ready: this server's interpreter
+    can import the Ivy module the run would start. It is read at each request,
+    so an Ivy installed or removed while the server runs shows at once.
+    """
     mode = "full" if server.full_mode else "light"
+    ready = readiness()["ready"]
     result = server.state_tracker.to_status_dict(
-        mode=mode, version=__version__, tools=_get_tool_cache()
+        mode=mode,
+        version=__version__,
+        tools={name: ready[run] for run, name in _STATUS_TOOLS.items()},
     )
     result["initializing"] = getattr(server, "initializing", False)
     return result
@@ -88,66 +93,199 @@ def handle_operation_history(server: IvyServerProtocol) -> Dict[str, Any]:
     return {"operations": ops}
 
 
-def handle_include_graph(server: IvyServerProtocol) -> Dict[str, Any]:
-    """Return the include dependency graph as nodes and edges."""
-    if server.indexer is None:
-        return {"nodes": [], "edges": []}
-    graph = server.indexer.include_graph
+def handle_reindex(
+    server: IvyServerProtocol,
+    on_removed: Optional[Callable[[List[str]], None]] = None,
+) -> Dict[str, Any]:
+    """Read the workspace from disk again, re-index it, and return the result.
 
-    # Snapshot dicts before iteration to avoid RuntimeError if
-    # background indexing mutates _includes/_included_by concurrently.
-    all_paths: set = set()
-    includes = dict(getattr(graph, "_includes", {}))
-    included_by_keys = set(getattr(graph, "_included_by", {}).keys())
-    all_paths.update(includes.keys())
-    for targets in includes.values():
-        all_paths.update(targets)
-    all_paths.update(included_by_keys)
+    A file found gone from disk leaves the semantic model, the analysis
+    pipeline's record, the compile cache, the diagnostic cache and the
+    requirement graph's compile-found actions; the removed paths are then
+    handed to *on_removed*, which clears them in the editor. Once the record
+    is cleared, the covered files are swept through Tier 1 beside the new deep
+    index, as at a start.
 
-    nodes = []
-    for fpath in sorted(all_paths):
-        # Normalize to absolute path so get_symbols() cache lookup works
-        abs_path = os.path.abspath(fpath)
-        symbol_count = len(server.indexer.get_symbols(abs_path))
-        nodes.append({"uri": abs_path, "symbolCount": symbol_count, "hasErrors": False})
+    Args:
+        server: The language server.
+        on_removed: Receives the removed files' paths, sorted, when any file
+            was removed.
 
-    edges = []
-    for src, targets in includes.items():
-        for tgt in targets:
-            edges.append({"from": os.path.abspath(src), "to": os.path.abspath(tgt)})
-
-    return {"nodes": nodes, "edges": edges}
-
-
-def handle_reindex(server: IvyServerProtocol) -> Dict[str, Any]:
-    """Trigger a workspace re-index and return the result."""
+    Returns:
+        ``success`` and a ``message`` for the editor.
+    """
     if server.indexer is None:
         return {"success": False, "message": "No indexer available"}
     try:
         server.state_tracker.set_indexing()
         start = time.time()
-        server.indexer.reindex()
+        refresh = server.indexer.reindex()
+        removed = sorted(refresh.removed)
+        _forget_removed_files(server, removed)
+        server.start_tier1_sweep()
         duration = time.time() - start
         server.state_tracker.set_indexed(duration)
+        if removed and on_removed is not None:
+            on_removed(removed)
         return {"success": True, "message": f"Re-indexed in {duration:.1f}s"}
     except Exception as e:
         server.state_tracker.set_index_error(str(e))
         return {"success": False, "message": str(e)}
 
 
-def handle_clear_cache(server: IvyServerProtocol) -> Dict[str, Any]:
-    """Clear the resolver staging cache and re-index the workspace."""
-    if server.indexer is None:
-        return {"success": False, "message": "No indexer available"}
+def handle_clear_cache(
+    server: IvyServerProtocol,
+    on_removed: Optional[Callable[[List[str]], None]] = None,
+) -> Dict[str, Any]:
+    """Re-index the workspace, then forget every compile result the server holds.
+
+    Everything :func:`handle_reindex` does happens first, so the staging
+    folder is re-linked in place, never removed. Then the language server's
+    compiler manager forgets every cached result, and its next bulk compile
+    compiles every test again; the requirement graph forgets every test's
+    compile-found actions with them. The MCP process's manager is not
+    reached.
+
+    Args:
+        server: The language server.
+        on_removed: As for :func:`handle_reindex`.
+
+    Returns:
+        ``success`` and a ``message`` for the editor.
+    """
+    result = handle_reindex(server, on_removed)
+    if not result["success"]:
+        return result
     try:
-        resolver = server.indexer.resolver
-        staging = getattr(resolver, "_staging_dir", None) if resolver else None
-        if staging and os.path.exists(staging):
-            shutil.rmtree(staging)
-        server.indexer.reindex()
+        if server.compiler_manager is not None:
+            server.compiler_manager.invalidate_all()
+        if server.indexer is not None:
+            server.indexer.requirement_graph.drop_compile_found()
         return {"success": True, "message": "Cache cleared and re-indexed"}
     except Exception as e:
         return {"success": False, "message": str(e)}
+
+
+def _forget_removed_files(server: IvyServerProtocol, removed: List[str]) -> List[str]:
+    """Drop files gone from disk from the index, the model, the record and the caches.
+
+    The one forget for a Re-index, the look at the workspace's folders and
+    ``ivy_index``'s refresh. The index's own rows of a gone file go too
+    (``forget_files``): a Re-index has already left them out by then, and
+    nothing else rebuilds the index after a look or a refresh.
+
+    Returns:
+        The files that included a gone file, which its includer pass owes a
+        re-index; none after a Re-index.
+    """
+    if not removed:
+        return []
+    includers = (
+        server.indexer.forget_files(removed) if server.indexer is not None else []
+    )
+    model = server.semantic_model
+    manager = server.compiler_manager
+    diagnostics = getattr(server, "diagnostic_cache", None)
+    graph = server.indexer.requirement_graph if server.indexer is not None else None
+    for path in removed:
+        if model is not None:
+            model.remove_file(path)
+        if manager is not None:
+            manager.invalidate(path)
+        if graph is not None:
+            graph.drop_compile_found(path)
+        if diagnostics is not None:
+            for uri in _addresses(server, path):
+                diagnostics.invalidate(uri)
+    if server.analysis_pipeline is not None:
+        server.analysis_pipeline.invalidate_files(set(removed))
+    return includers
+
+
+def follow_disk_refresh(
+    server: Any,
+    refresh: DiskRefresh,
+    own: Optional[str] = None,
+    loop: Optional[asyncio.AbstractEventLoop] = None,
+) -> None:
+    """Bring the server's view to a refresh of its workspace files from disk.
+
+    The one follow-up of the look at the workspace's folders, at a tool call, a
+    verify, a compile, a refresh of the open documents or a document event, and
+    of ``ivy_index``'s refresh. Each removed file is forgotten as a Re-index
+    forgets it and cleared in the editor. One that is there again is not: it is an
+    arrival of a later look, which can have been handed on before this one. The files
+    that included a removed one, and each added file but *own*, are re-indexed on the
+    server's event loop by the entry the diagnostics publisher registers
+    (``reindex_after_disk_refresh``): an added file gets the Live re-index an open
+    gives it, without being opened. Nothing here waits for that.
+
+    A caller hands on a refresh that found no file added or removed too: a file that
+    went and returned between two looks can have left an open document a wrong list.
+
+    Args:
+        server: The language server.
+        refresh: What the refresh found added and removed.
+        own: The file of the document event that looked, which that event
+            analyses itself.
+        loop: The server's event loop; ``server.event_loop`` when not given.
+    """
+    loop = loop if loop is not None else getattr(server, "event_loop", None)
+    with _hand_on_lock:
+        gone = refresh.removed
+        if gone and server.indexer is not None:
+            gone = gone.difference(server.indexer.resolver.find_all_ivy_files())
+        removed = sorted(gone)
+        includers = _forget_removed_files(server, removed)
+        if removed:
+            if loop is None or _running_loop() is loop:
+                _publish_empty(server, removed)
+            else:
+                loop.call_soon_threadsafe(_publish_empty, server, removed)
+        added = sorted(path for path in refresh.added if path != own)
+        entry = getattr(server, "reindex_after_disk_refresh", None)
+        if entry is not None:
+            entry(added, removed, includers, loop)
+
+
+def _running_loop() -> Optional[asyncio.AbstractEventLoop]:
+    """The event loop running in this thread, or None."""
+    try:
+        return asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+
+
+def _addresses(server: Any, path: str) -> List[str]:
+    """The URIs a file's diagnostics may stand at: its real one and the client's."""
+    spelled = client_path(server, path)
+    return [Path(each).as_uri() for each in dict.fromkeys((path, spelled))]
+
+
+def _publish_empty(server: Any, paths: List[str]) -> None:
+    """Publish an empty diagnostics list for each file, as a closed document gets."""
+    for uri in [uri for path in paths for uri in _addresses(server, path)]:
+        try:
+            server.text_document_publish_diagnostics(
+                lsp.PublishDiagnosticsParams(uri=uri, diagnostics=[])
+            )
+        except Exception:
+            logger.warning("Clearing the diagnostics of %s failed", uri, exc_info=True)
+
+
+def _clear_in_editor(
+    server: Any, loop: asyncio.AbstractEventLoop
+) -> Callable[[List[str]], None]:
+    """Return a hand-off that clears files' diagnostics in the editor, on *loop*.
+
+    The handlers run in a worker thread, and a publish belongs on the event
+    loop, so the hand-off only schedules it there.
+    """
+
+    def clear(paths: List[str]) -> None:
+        loop.call_soon_threadsafe(_publish_empty, server, paths)
+
+    return clear
 
 
 def handle_feature_status(server: IvyServerProtocol) -> Dict[str, Any]:
@@ -305,12 +443,26 @@ def handle_feature_status(server: IvyServerProtocol) -> Dict[str, Any]:
                 reqs = {r.id: r for r in reqs_list}
                 if reqs:
                     stats = compute_coverage(annotations, reqs)
-                    rfc_feature["coverage"] = {
+                    coverage_payload: Dict[str, Any] = {
                         "total": stats.total,
                         "covered": stats.covered,
                         "uncovered": stats.uncovered,
                         "byLevel": stats.by_level,
                     }
+                    # Exact-match coverage counting (see compute_coverage's
+                    # docstring) can report a lower "covered" number than a
+                    # reader may expect from a prior run. summaryLine and
+                    # warnings are additive fields -- omitted when there is
+                    # nothing to explain -- so a client reading only the
+                    # known total/covered/uncovered/byLevel keys is
+                    # unaffected, while one that surfaces them can show WHY
+                    # the number dropped instead of it reading as a
+                    # regression.
+                    if stats.summary_line:
+                        coverage_payload["summaryLine"] = stats.summary_line
+                    if stats.warnings:
+                        coverage_payload["warnings"] = stats.warnings
+                    rfc_feature["coverage"] = coverage_payload
             except Exception:
                 logger.debug("RFC coverage stats unavailable", exc_info=True)
         features.append(rfc_feature)
@@ -368,6 +520,7 @@ def handle_feature_status(server: IvyServerProtocol) -> Dict[str, Any]:
         "bulkCompileRunning": False,
         "bulkCompileTotal": 0,
         "bulkCompileCompleted": 0,
+        "bulkCompileSkipped": None,
         "cachedFiles": 0,
         "activeProcesses": 0,
         "maxConcurrent": 0,
@@ -453,6 +606,7 @@ def handle_compilation_progress(server: IvyServerProtocol) -> Dict[str, Any]:
 
     Reads from the unified ``AnalysisPipeline.get_pipeline_state()``
     which includes both bulk compile tracking and CompilerManager stats.
+    ``skipped`` is why the start-up bulk compile was skipped, or None.
     """
     pipeline = server.analysis_pipeline
     if pipeline is not None:
@@ -461,6 +615,7 @@ def handle_compilation_progress(server: IvyServerProtocol) -> Dict[str, Any]:
             "running": ps.get("bulkCompileRunning", False),
             "total": ps.get("bulkCompileTotal", 0),
             "completed": ps.get("bulkCompileCompleted", 0),
+            "skipped": ps.get("bulkCompileSkipped"),
             "cachedFiles": ps.get("cachedFiles", 0),
             "activeProcesses": ps.get("activeProcesses", 0),
             "maxConcurrent": ps.get("maxConcurrent", 0),
@@ -469,6 +624,7 @@ def handle_compilation_progress(server: IvyServerProtocol) -> Dict[str, Any]:
         "running": False,
         "total": 0,
         "completed": 0,
+        "skipped": None,
         "cachedFiles": 0,
         "activeProcesses": 0,
         "maxConcurrent": 0,
@@ -478,7 +634,7 @@ def handle_compilation_progress(server: IvyServerProtocol) -> Dict[str, Any]:
 def handle_analysis_pipeline_detail(
     server: IvyServerProtocol, params: dict | None = None
 ) -> Dict[str, Any]:
-    """Combined analysis pipeline detail: tiers, T3 per-file, compilation, bulk, semantic."""
+    """The analysis pipeline: tiers, T3 per file, compilation, bulk, semantic."""
     has_pipeline = server.analysis_pipeline is not None
 
     # Tier counts
@@ -505,6 +661,7 @@ def handle_analysis_pipeline_detail(
             "bulkCompileRunning": False,
             "bulkCompileTotal": 0,
             "bulkCompileCompleted": 0,
+            "bulkCompileSkipped": None,
             "cachedFiles": 0,
             "activeProcesses": 0,
             "maxConcurrent": 0,
@@ -550,18 +707,29 @@ def handle_analysis_pipeline_detail(
 
 
 def handle_test_feature_matrix(server: IvyServerProtocol) -> Dict[str, Any]:
-    """Return per-test feature availability matrix."""
+    """Return the feature availability of every test scope, with its kind.
+
+    Args:
+        server: The language server.
+
+    Returns:
+        ``{"tests": [...]}``, one entry per test entry point or verification
+        harness: its file, its scope kind, and each feature's availability.
+    """
     if server.indexer is None:
         return {"tests": []}
-    # Thread-safe snapshots via public accessors.
-    export_imports = server.indexer.get_file_export_imports()
+    graph = server.indexer.requirement_graph
+    if graph is None:
+        return {"tests": []}
+    # Snapshots via public accessors. The progress snapshot is taken under the
+    # indexer's progress lock; iter_test_scopes() sorts the graph's scopes
+    # without taking any lock.
+    scopes = graph.iter_test_scopes()
     progress_snap = server.indexer.get_deep_index_progress()
     file_statuses = progress_snap["file_statuses"]
 
     tests = []
-    for filepath, info in export_imports.items():
-        if not info.has_exports:
-            continue
+    for filepath, scope in scopes:
         status = file_statuses.get(filepath)
         deep_ok = status is not None and status.deep_parse_succeeded
         if deep_ok:
@@ -582,7 +750,7 @@ def handle_test_feature_matrix(server: IvyServerProtocol) -> Dict[str, Any]:
                 "codeLens": "unavailable",
                 "rfcCoverage": "unavailable",
             }
-        tests.append({"file": filepath, "features": features})
+        tests.append({"file": filepath, "kind": scope.kind, "features": features})
     return {"tests": tests}
 
 
@@ -602,6 +770,24 @@ def handle_batch_status(server: IvyServerProtocol) -> Dict[str, Any]:
 # --- LSP wiring ---
 
 
+async def _read_again(
+    server: Any, handle: Callable[..., Dict[str, Any]]
+) -> Dict[str, Any]:
+    """Re-index by *handle*, then publish the open documents again.
+
+    Their lists may hold errors of included files that the disk has no more.
+    """
+    from ivy_lsp.lsp.commands_helpers import _refresh_open_diagnostics_async
+
+    loop = asyncio.get_running_loop()
+    result = await loop.run_in_executor(
+        None, handle, server, _clear_in_editor(server, loop)
+    )
+    if result["success"]:
+        await _refresh_open_diagnostics_async(server)
+    return result
+
+
 def register(server: Any) -> None:
     """Register monitoring request handlers on the server."""
 
@@ -617,20 +803,13 @@ def register(server: Any) -> None:
     async def on_operation_history(params: Any = None) -> Dict[str, Any]:
         return handle_operation_history(server)
 
-    @server.feature("ivy/includeGraph")
-    async def on_include_graph(params: Any = None) -> Dict[str, Any]:
-        loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(None, handle_include_graph, server)
-
     @server.feature("ivy/reindex")
     async def on_reindex(params: Any = None) -> Dict[str, Any]:
-        loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(None, handle_reindex, server)
+        return await _read_again(server, handle_reindex)
 
     @server.feature("ivy/clearCache")
     async def on_clear_cache(params: Any = None) -> Dict[str, Any]:
-        loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(None, handle_clear_cache, server)
+        return await _read_again(server, handle_clear_cache)
 
     @server.feature("ivy/featureStatus")
     async def on_feature_status(params: Any = None) -> Dict[str, Any]:
@@ -641,10 +820,6 @@ def register(server: Any) -> None:
         return handle_deep_index_progress(
             server, params if isinstance(params, dict) else None
         )
-
-    @server.feature("ivy/compilationStatus")
-    async def on_compilation_status(params: Any = None) -> Dict[str, Any]:
-        return handle_compilation_progress(server)
 
     @server.feature("ivy/analysisPipelineDetail")
     async def on_analysis_pipeline_detail(params: Any = None) -> Dict[str, Any]:

@@ -10,13 +10,18 @@ from __future__ import annotations
 import re
 from typing import List
 
-from ivy_lsp.core.rfc.parser import RfcSection
+from ivy_lsp.core.rfc.parser import RfcSection, clean_rfc_text
 from ivy_lsp.core.rfc.types import CrossReference, NormativeStatement
 
+# The BCP 14 keywords (RFC 2119 sections 1-5). A sentence that holds several
+# takes the one listed first, so every negative ranks above every positive. A
+# phrase precedes any phrase it begins with ("MUST NOT" before "MUST"), since the
+# regex below tries them in this order.
 _KEYWORD_PRIORITY = [
     "MUST NOT",
     "SHALL NOT",
     "SHOULD NOT",
+    "NOT RECOMMENDED",
     "MUST",
     "SHALL",
     "REQUIRED",
@@ -43,13 +48,32 @@ _BARE_RFC_RE = re.compile(r"(?:\[RFC\s*(\d+)\]|RFC\s+(\d+))", re.IGNORECASE)
 _RFC_PREFIX_RE = re.compile(r"\[RFC\s*\d+\]\s*,?\s*$", re.IGNORECASE)
 
 
+# RFC page furniture (the parser's PAGE_FOOTER_RE and PAGE_HEADER_RE, and the
+# form feed between them) must be removed before lines are joined --
+# `_join_lines` collapses `\n\s+`, and `\s` matches newlines, so the blank run
+# around a break folds the furniture inline and the sentence splitter then breaks
+# at the footer's "et al.", truncating any sentence that spans the page boundary.
+# clean_rfc_text closes it, and rejoins line-end splits, before the fold; a bare
+# snippet is its own document for the split's one-line forms.
 def _join_lines(text: str) -> str:
-    return re.sub(r"\n\s+", " ", text).strip()
+    return re.sub(r"\n\s+", " ", clean_rfc_text(text)).strip()
+
+
+# Abbreviations whose trailing period must never be treated as a sentence
+# boundary, even when followed by a capitalized word (e.g. "i.e. Early Data").
+# "et al" also guards body-text citations, independently of the page-furniture
+# cleaning above.
+_ABBREVIATIONS = ("e.g", "i.e", "etc", "vs", "cf", "et al")
+
+_SENTENCE_SPLIT_RE = re.compile(
+    "".join(rf"(?<!\b{re.escape(a)})" for a in _ABBREVIATIONS)
+    + r"\.(?:\s+(?=[A-Z])|\s*$)"
+)
 
 
 def _split_sentences(text: str) -> List[str]:
     joined = _join_lines(text)
-    parts = re.split(r"\.(?:\s+(?=[A-Z])|\s*$)", joined)
+    parts = _SENTENCE_SPLIT_RE.split(joined)
     return [p.strip() + "." for p in parts if p.strip()]
 
 

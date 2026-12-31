@@ -4,32 +4,44 @@ Methods on this mixin operate on ``self`` attributes from
 :class:`~ivy_lsp.lsp.server.IvyLanguageServer` via Python's MRO.
 """
 
+import asyncio
+import contextlib
+import contextvars
 import logging
 import os
 import threading
 import time
 import uuid
-from typing import TYPE_CHECKING, Optional, Set
+from typing import TYPE_CHECKING, Any, Callable, Dict, Optional, Set
 
 from lsprotocol import types as lsp
 
 from ivy_lsp.core.parsing.symbols import IncludeGraph
 from ivy_lsp.core.workspace.context import StalenessInfo
 from ivy_lsp.infra.config import get_config
-from ivy_lsp.infra.observability import LogCategory, LogEvent, StructuredLogAdapter
+from ivy_lsp.infra.observability import (
+    LogCategory,
+    LogEvent,
+    StructuredLogAdapter,
+    get_logger,
+)
 from ivy_lsp.infra.utils.hashing import file_sha256
+from ivy_lsp.infra.utils.path_normalize import PathResolver
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 slog = StructuredLogAdapter(logger, {})
 
 CASCADE_BUDGET_RATIO = 0.5
 
 
 def _validate_changes(staleness: StalenessInfo, protocol_dir: str) -> Set[str]:
-    """Hash-validate mtime-flagged files. Returns truly changed abs paths."""
+    """Hash-validate mtime-flagged files. Returns truly changed files' real paths."""
     dirty: Set[str] = set()
+    paths = PathResolver(protocol_dir)
     for fc in staleness.file_changes:
-        abs_path = os.path.join(protocol_dir, fc.rel_path)
+        # Another protocol's or the standard library's file reads "../...";
+        # its real path is the include graph's key, so its includers are found.
+        abs_path = paths.to_absolute(fc.rel_path)
         if fc.reason == "removed":
             dirty.add(abs_path)
             continue
@@ -44,6 +56,31 @@ def _validate_changes(staleness: StalenessInfo, protocol_dir: str) -> Set[str]:
         if current_sha != fc.cached_sha256:
             dirty.add(abs_path)
     return dirty
+
+
+def _reads_every_layer(indexer: Any, context: Any) -> bool:
+    """Return whether a server reads every layer of a layered workspace.
+
+    True when the indexer's resolver maps files to layers, the predicate
+    ``staging_target_for`` reads, and the workspace context's selection is
+    not set.  A missing resolver, context or selection answers False: that
+    server compiles as before.
+
+    Args:
+        indexer: The server's workspace indexer.
+        context: The server's workspace context, or None.
+
+    Returns:
+        Whether the start-up bulk compile would build every layer's tests.
+    """
+    resolver = getattr(indexer, "resolver", None)
+    selection = getattr(context, "active_workspace", None)
+    if resolver is None or selection is None:
+        return False
+    lock = getattr(resolver, "staging_lock", None)
+    with lock if lock is not None else contextlib.nullcontext():
+        layered = bool(getattr(resolver, "file_to_layer", None))
+    return layered and not selection.is_set()
 
 
 def _expand_dirty_set(dirty_files: Set[str], include_graph: IncludeGraph) -> Set[str]:
@@ -67,12 +104,61 @@ def expand_with_budget(
     return expanded
 
 
+async def run_on_shared_threads(
+    server: Any,
+    target: Callable[[], None],
+    name: str,
+    *,
+    refusal_level: int = logging.DEBUG,
+) -> None:
+    """Run *target* on the running loop's default executor, and log its failure.
+
+    ``asyncio.run`` cancels this task when the server's main loop ends, then
+    waits for every thread of the default executor. A client that only closes
+    stdin sends no ``shutdown``, so the cancellation sets the two stop events
+    here. The stop still waits for the step *target* is in, since it reads the
+    events only between steps, such as one file's analysis or the compile's look
+    at its cache for one file. What *target* raises after the cancellation is not
+    logged here.
+
+    A worker handed over in the loop's last moments is not told to stop. If the
+    executor still takes work, the stop waits for *target*, which ends early only
+    if a ``shutdown`` or another worker's cancellation set the events. If not, or
+    if this task never gets its turn, *target* does not run.
+
+    Args:
+        server: The language server whose stop events the cancellation sets.
+        target: The work, called with no arguments.
+        name: The name its failure is logged under.
+        refusal_level: The level at which the executor's refusal is logged. A
+            start-up job dropped as the loop ends is no failure; work a client
+            asked for is.
+
+    Raises:
+        asyncio.CancelledError: When the task is cancelled, once the events are set.
+    """
+    try:
+        job = asyncio.get_running_loop().run_in_executor(None, target)
+    except RuntimeError as refused:  # mostly a loop whose executor shut down
+        logger.log(refusal_level, "Background worker %s not started: %s", name, refused)
+        return
+    try:
+        await job
+    except asyncio.CancelledError:
+        server.shutdown_event.set()
+        server.bulk_analysis_cancel.set()
+        raise
+    except Exception:
+        logger.exception("Background worker %s failed", name)
+
+
 if TYPE_CHECKING:
     from pygls.lsp.server import LanguageServer as _LS
 
     from ivy_lsp.lsp._protocols import IvyServerHost
 
-    class _BulkBase(IvyServerHost, _LS): ...  # type: ignore[misc]
+    class _BulkBase(IvyServerHost, _LS):  # type: ignore[misc]
+        ...
 
 else:
     _BulkBase = object
@@ -82,6 +168,15 @@ class BulkOrchestrationMixin(_BulkBase):
     """Background analysis and compilation orchestration for IvyLanguageServer."""
 
     _incremental_stats: Optional[dict] = None
+    # Latest {attempted, succeeded, failed} of each bulk stage in this
+    # process start; None until that stage has run.
+    _t1t2_counts: Optional[Dict[str, int]] = None
+    _t3_counts: Optional[Dict[str, int]] = None
+
+    @property
+    def incremental_stats(self) -> Optional[dict]:
+        """What the bulk pass reused of a stored index that was not fresh, else None."""
+        return self._incremental_stats
 
     def _cleanup_staging(self) -> None:
         """Clean up the staging directory on shutdown."""
@@ -95,132 +190,56 @@ class BulkOrchestrationMixin(_BulkBase):
             except Exception:
                 logger.exception("Failed to clean up staging directory")
 
-    def _filter_files_to_workspace(self, all_files: list[str]) -> list[str]:
-        """Filter file list to only files within active workspace layers.
-
-        If no workspace is active or no layer routing is available,
-        returns all files unchanged.
-        """
-        resolver = self._indexer.resolver if self._indexer else None
-        if resolver is None or not hasattr(resolver, "_active_layers"):
-            return all_files
-
-        active = getattr(resolver, "_active_layers", set())
-        if not active:
-            return all_files
-
-        file_to_layer = getattr(resolver, "_file_to_layer", {})
-        if not file_to_layer:
-            return all_files
-
-        filtered = [f for f in all_files if file_to_layer.get(f) in active]
-
-        if filtered:
-            slog.info(
-                "Workspace-scoped bulk analysis: %d/%d files (layers: %s)",
-                len(filtered),
-                len(all_files),
-                sorted(active),
-                extra={
-                    "event": LogEvent(LogCategory.DIAGNOSTIC, "bulk_workspace_filter")
-                },
-            )
-            return filtered
-
-        # Fallback: if filtering produced empty set, use all files
-        logger.debug(
-            "Workspace filter produced empty set — using all %d files",
-            len(all_files),
-        )
-        return all_files
-
     def _send_model_ready_notification(self) -> None:
-        """Send ``ivy/modelReady`` notification so the client can refresh immediately."""
+        """Send ``ivy/modelReady`` notification so the client can refresh immediately.
+
+        Every send carries one stage-aware payload: the graph's action and
+        requirement counts plus the latest ``t1t2`` and ``t3`` stage counts,
+        each ``None`` while that stage has not finished in this process start.
+        """
         if self._shutdown_event.is_set():
             return
         try:
             graph = self._indexer.requirement_graph if self._indexer else None
-            action_count = len(graph.actions) if graph else 0
-            req_count = len(graph.requirements) if graph else 0
+            # Both counts from one copy of the graph, so they name one moment.
+            snap = graph.snapshot() if graph else None
+            action_count = len(snap.actions) if snap else 0
+            req_count = len(snap.requirements) if snap else 0
+            t1t2, t3 = self._t1t2_counts, self._t3_counts
             self.protocol.notify(
                 "ivy/modelReady",
-                {"actionCount": action_count, "requirementCount": req_count},
+                {
+                    "actionCount": action_count,
+                    "requirementCount": req_count,
+                    "t1t2": t1t2,
+                    "t3": t3,
+                },
+            )
+            enriched = (
+                f"{t3['succeeded']} of {t3['attempted']}"
+                if t3 is not None
+                else "not attempted"
             )
             slog.info(
-                "Sent ivy/modelReady: %d actions, %d requirements",
+                "Sent ivy/modelReady: %d actions, %d requirements, enriched=%s",
                 action_count,
                 req_count,
+                enriched,
                 extra={
                     "event": LogEvent(
                         LogCategory.MILESTONE,
                         "model_ready",
-                        {"actions": action_count, "requirements": req_count},
+                        {
+                            "actions": action_count,
+                            "requirements": req_count,
+                            "t1t2": t1t2,
+                            "t3": t3,
+                        },
                     )
                 },
             )
         except Exception:
             logger.warning("Failed to send ivy/modelReady notification", exc_info=True)
-
-    def _write_shared_cache(self) -> None:
-        """Persist SemanticModel to .ivy-index/ per-protocol directories.
-
-        Called after bulk T1+T2 analysis completes so the MCP process can
-        load the model from .ivy-index/ instead of rebuilding from scratch.
-
-        Uses fcntl file locking to avoid races with concurrent indexing.
-        """
-        import fcntl
-        import glob as glob_mod
-        import gzip
-        import pickle
-
-        try:
-            indexer = self._indexer
-            if indexer is None or self._semantic_model is None:
-                return
-            root = indexer._workspace_root
-
-            # Find all .ivy-index/ directories under protocol-testing/*/
-            pattern = os.path.join(root, "protocol-testing", "*", ".ivy-index")
-            index_dirs = [d for d in glob_mod.glob(pattern) if os.path.isdir(d)]
-
-            # Also include workspace-level .ivy-index/ if it exists
-            ws_index = os.path.join(root, ".ivy-index")
-            if os.path.isdir(ws_index):
-                index_dirs.append(ws_index)
-
-            if not index_dirs:
-                logger.debug("No .ivy-index/ directories found, skipping write")
-                return
-
-            for index_dir in index_dirs:
-                lock_path = os.path.join(index_dir, ".build.lock")
-                try:
-                    lock_fd = open(lock_path, "w")
-                    try:
-                        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                        out_path = os.path.join(index_dir, "semantic_model.pickle.gz")
-                        with gzip.open(out_path, "wb") as f:
-                            pickle.dump(
-                                self._semantic_model,
-                                f,
-                                protocol=pickle.HIGHEST_PROTOCOL,
-                            )
-                        logger.info("Wrote model to %s", out_path)
-                    except BlockingIOError:
-                        logger.debug(
-                            "Index lock held for %s, skipping write", index_dir
-                        )
-                    finally:
-                        try:
-                            fcntl.flock(lock_fd, fcntl.LOCK_UN)
-                        except Exception:
-                            pass
-                        lock_fd.close()
-                except OSError:
-                    logger.debug("Cannot write to %s", index_dir, exc_info=True)
-        except Exception:
-            logger.debug("Model write to .ivy-index/ skipped", exc_info=True)
 
     def _send_server_ready_notification(self, init_start: float) -> None:
         """Send ``ivy/serverReady`` notification after initialization completes."""
@@ -248,7 +267,7 @@ class BulkOrchestrationMixin(_BulkBase):
         except Exception:
             logger.warning("Failed to send ivy/serverReady notification", exc_info=True)
 
-    def _make_progress_callback(
+    def make_progress_callback(
         self,
         title: str,
         begin_msg: str,
@@ -288,12 +307,12 @@ class BulkOrchestrationMixin(_BulkBase):
                 server.work_done_progress.create(token)
             except Exception:
                 state["disabled"] = True
-                logger.debug(
+                logger.warning(
                     "Client does not support work-done progress", exc_info=True
                 )
 
         def _callback(completed: int, total: int, current_file):
-            if server._shutdown_event.is_set():
+            if self._shutdown_event.is_set():
                 return
             with state_lock:
                 if state["disabled"]:
@@ -311,6 +330,12 @@ class BulkOrchestrationMixin(_BulkBase):
                         )
                         state["begun"] = True
                     except Exception:
+                        logger.warning(
+                            "Progress begin failed; disabling progress reports "
+                            "for %s",
+                            title,
+                            exc_info=True,
+                        )
                         state["disabled"] = True
                         return
 
@@ -323,7 +348,7 @@ class BulkOrchestrationMixin(_BulkBase):
                             ),
                         )
                     except Exception:
-                        logger.debug("Failed to end progress", exc_info=True)
+                        logger.warning("Failed to end progress", exc_info=True)
                     return
 
                 if throttle_seconds > 0:
@@ -343,19 +368,37 @@ class BulkOrchestrationMixin(_BulkBase):
                     ),
                 )
             except Exception:
-                logger.debug("Failed to report progress", exc_info=True)
+                logger.warning("Failed to report progress", exc_info=True)
 
         return _callback
 
     def _start_bulk_analysis(self) -> None:
-        """Kick off background T1+T2 analysis of all workspace files.
+        """Start the bulk compile, then the background T1+T2 analysis.
 
-        Called as the ``done_callback`` from :class:`WorkspaceIndexer`
-        after Phase 2 (deep indexing) completes.  This runs on a pygls
-        thread-pool thread, so we schedule on the event loop via
-        ``run_coroutine_threadsafe`` when possible, falling back to a
-        plain daemon thread if no loop is available.
+        Called as the ``done_callback`` from :class:`WorkspaceIndexer` after
+        Phase 2 (deep indexing) completes, on the deep index's own thread.
+        Each pass runs on a worker of its own: a thread of the event loop's
+        default executor while the loop runs, else a daemon thread.
+
+        The bulk compile's worker starts first, on every path through here,
+        and its compile runs beside the analysis: it reads only the active
+        test entry points, and its compiles never take the parser lock.
+        Only ``bulk_compile``, a shutdown, and a layered workspace with no
+        workspace selected keep it from compiling; that last server records
+        the compile skipped.
+
+        The analysis covers the indexer's ``covered_files()``: every
+        workspace file when no workspace is active, otherwise the active
+        workspace's own files and what its test scopes include.
+        ``bulk_analysis`` turns it off, and a cached semantic model whose
+        protocol indexes are fresh, or whose changed files are all
+        hash-clean, lets it skip, until a re-index restarts the pipeline's
+        record: the pass after it gives every covered file Tier 1, and
+        every one in a test scope Tier 2.
         """
+        self._start_worker(
+            self._start_bulk_compilation_via_pipeline, "ivy-bulk-compile"
+        )
         if not get_config().bulk_analysis:
             slog.info(
                 "Bulk analysis disabled via IVY_LSP_BULK_ANALYSIS=0",
@@ -364,14 +407,14 @@ class BulkOrchestrationMixin(_BulkBase):
             return
         if self._analysis_pipeline is None or self._indexer is None:
             return
+        pipeline = self._analysis_pipeline
 
         include_t2 = get_config().bulk_analysis_t2
-        all_files = self._indexer.get_all_ivy_file_paths()
-        all_files = self._filter_files_to_workspace(all_files)
+        all_files = self._indexer.covered_files()
         if not all_files:
             return
 
-        progress_cb = self._make_progress_callback(
+        progress_cb = self.make_progress_callback(
             "Ivy Background Analysis",
             "Analysing {total} files...",
             "Analysed {total} files",
@@ -380,8 +423,12 @@ class BulkOrchestrationMixin(_BulkBase):
         def _run():
             try:
                 # If semantic model was loaded from offline cache AND all
-                # protocol indexes are fresh, skip T1/T2 entirely.
-                if getattr(self, "_semantic_model_from_cache", False):
+                # protocol indexes are fresh, skip T1/T2 entirely -- unless a
+                # re-index has restarted the record since.
+                if (
+                    getattr(self, "_semantic_model_from_cache", False)
+                    and not pipeline.record_restarted()
+                ):
                     ws_ctx = getattr(self, "_workspace_context", None)
                     all_fresh = True
                     if ws_ctx is not None:
@@ -391,7 +438,8 @@ class BulkOrchestrationMixin(_BulkBase):
                                 break
                     if all_fresh:
                         slog.info(
-                            "Cached semantic model is fresh; skipping T1/T2 for %d files",
+                            "Cached semantic model is fresh; skipping "
+                            "T1/T2 for %d files",
                             len(all_files),
                             extra={
                                 "event": LogEvent(
@@ -400,8 +448,6 @@ class BulkOrchestrationMixin(_BulkBase):
                                 )
                             },
                         )
-                        # Skip _write_shared_cache() — data hasn't changed,
-                        # avoids unnecessary 113MB serialize + file lock.
                         self._send_model_ready_notification()
                         if progress_cb:
                             progress_cb(len(all_files), len(all_files), None)
@@ -437,7 +483,8 @@ class BulkOrchestrationMixin(_BulkBase):
                                 hash_clean = mtime_count - len(dirty)
 
                                 slog.info(
-                                    "Protocol %s: %d mtime-changed, %d hash-dirty, %d hash-clean",
+                                    "Protocol %s: %d mtime-changed, %d "
+                                    "hash-dirty, %d hash-clean",
                                     proto_idx.protocol,
                                     mtime_count,
                                     len(dirty),
@@ -465,7 +512,8 @@ class BulkOrchestrationMixin(_BulkBase):
                                 "files_from_cache": len(all_files),
                             }
                             slog.info(
-                                "All %d mtime-changed files are hash-clean; skipping T1/T2",
+                                "All %d mtime-changed files are "
+                                "hash-clean; skipping T1/T2",
                                 total_mtime,
                                 extra={
                                     "event": LogEvent(
@@ -510,6 +558,10 @@ class BulkOrchestrationMixin(_BulkBase):
                                     )
                                 },
                             )
+                            # Tier 1 is all a file outside every test scope
+                            # gets, and it leaves the rows stored of its old text.
+                            for filepath in all_dirty:
+                                self._semantic_model.remove_file(filepath)
                             self._analysis_pipeline.reset_tracking()
                         else:
                             slog.info(
@@ -541,34 +593,18 @@ class BulkOrchestrationMixin(_BulkBase):
                                 self._semantic_model.remove_file(filepath)
                             self._analysis_pipeline.invalidate_files(expanded)
 
+                # The pipeline logs the one bulk T1/T2 summary record.
                 result = self._analysis_pipeline.run_bulk_t1_t2(
                     filepaths=all_files,
                     progress_callback=progress_cb,
                     cancel_event=self._bulk_analysis_cancel,
                     include_t2=include_t2,
                 )
-                slog.info(
-                    "Bulk analysis complete: %d T1, %d T2, %d errors, cancelled=%s",
-                    result.t1_completed,
-                    result.t2_completed,
-                    len(result.errors),
-                    result.cancelled,
-                    extra={
-                        "event": LogEvent(
-                            LogCategory.MILESTONE,
-                            "bulk_t1t2",
-                            {
-                                "t1": result.t1_completed,
-                                "t2": result.t2_completed,
-                                "errors": len(result.errors),
-                                "cancelled": result.cancelled,
-                            },
-                        )
-                    },
-                )
+                self._t1t2_counts = result.stage_counts()
                 self._send_model_ready_notification()
-                self._write_shared_cache()
-                self._start_bulk_compilation_via_pipeline()
+                # The live model is not written to .ivy-index/: it is one
+                # workspace-wide, layer-filtered model, and each protocol's
+                # index holds only the model its own build produced.
             except RuntimeError as exc:
                 msg = str(exc).lower()
                 if "shutdown" in msg or "interpreter" in msg:
@@ -580,51 +616,157 @@ class BulkOrchestrationMixin(_BulkBase):
                     return
                 logger.exception("Bulk analysis failed")
 
-        # Schedule on event loop if available; fall back to daemon thread
-        try:
-            loop = self.loop  # type: ignore[attr-defined]  # pygls LanguageServer exposes the event loop
-            if loop is not None and loop.is_running():
-                loop.run_in_executor(None, _run)
-                return
-        except AttributeError:
-            pass
+        self._start_worker(_run, "ivy-bulk-analysis")
 
-        thread = threading.Thread(
-            target=_run,
-            daemon=True,
-            name="ivy-bulk-analysis",
-        )
+    def start_tier1_sweep(self) -> None:
+        """Give every covered file Tier 1 on a worker of its own, beside the deep index.
+
+        A start calls it once its analysis pipeline exists, and a Re-index once
+        it has cleared the pipeline's record. Coverage and the semantic layer
+        of diagnostics read Tier 1 only, so the sweep closes their analysis
+        window long before the deep index ends and starts the bulk pass. The
+        sweep is the pipeline's own pass with Tier 2 left out (``sweep=True``):
+        a bulk pass that starts during it takes it over, and it gives way to a
+        pass already running. It opens no progress bar, sends no
+        ``ivy/modelReady`` and leaves the bulk pass's stage counts alone.
+
+        Nothing runs when the analysis pass is turned off
+        (``IVY_LSP_BULK_ANALYSIS=0``), or before the indexer and the pipeline
+        exist. It never raises: a failure is logged, as the bulk pass's is.
+        """
+        if not get_config().bulk_analysis:
+            return
+        indexer, pipeline = self._indexer, self._analysis_pipeline
+        if indexer is None or pipeline is None:
+            return
+        cancel = self._bulk_analysis_cancel
+
+        def _sweep() -> None:
+            try:
+                pipeline.run_bulk_t1_t2(
+                    indexer.covered_files(),
+                    cancel_event=cancel,
+                    include_t2=False,
+                    sweep=True,
+                )
+            except RuntimeError as exc:
+                msg = str(exc).lower()
+                if "shutdown" in msg or "interpreter" in msg:
+                    logger.debug("Tier 1 sweep interrupted by interpreter shutdown")
+                else:
+                    logger.exception("Tier 1 sweep failed")
+            except Exception:
+                if self._shutdown_event.is_set():
+                    return
+                logger.exception("Tier 1 sweep failed")
+
+        self._start_worker(_sweep, "ivy-tier1-sweep")
+
+    def _start_worker(self, target: Callable[[], None], thread_name: str) -> None:
+        """Run *target* off the calling thread.
+
+        While the server's event loop runs, *target* runs on that loop's default
+        executor, the threads the requests share. When the loop ends, *target* is
+        told to stop and the server waits for the step it is in; a worker started
+        as the loop ends may be dropped (:func:`run_on_shared_threads` says
+        when). With no loop known (before ``initialize``) or a loop that does not
+        run, *target* runs on a daemon thread named *thread_name*, which no stop
+        waits for.
+
+        Args:
+            target: The work, called with no arguments.
+            thread_name: The daemon thread's name; on the executor, the name a
+                failure is logged under.
+        """
+        loop = getattr(self, "event_loop", None)
+        if loop is not None and loop.is_running():
+            work = run_on_shared_threads(self, target, thread_name)
+            try:
+                # In an empty context, as a new thread has: the executor copies
+                # its submitter's, and the worker's call id and waits are not
+                # those of the request that started it.
+                contextvars.Context().run(asyncio.run_coroutine_threadsafe, work, loop)
+                return
+            except RuntimeError:  # the loop closed after it was asked
+                work.close()
+
+        thread = threading.Thread(target=target, daemon=True, name=thread_name)
         thread.start()
 
     def _send_compilation_progress(
-        self, completed: int, total: int, filepath: str, success: bool
+        self,
+        completed: int,
+        total: int,
+        filepath: Optional[str],
+        success: Optional[bool],
+        *,
+        succeeded: int,
+        failed: int,
+        cache_hits: int,
+        final_counts: Optional[Dict[str, int]],
+        estimate: Optional[Dict[str, Any]] = None,
     ) -> None:
-        """Send ``ivy/compilationProgress`` push notification to the client."""
+        """Send ``ivy/compilationProgress``; at the run's final, ``ivy/modelReady``.
+
+        Args:
+            completed: Files of this bulk T3 run completed so far.
+            total: Files the run was given.
+            filepath: The file this call reports, or None for a final reached
+                after the submission loop.
+            success: That file's outcome, or None when there is no file.
+            succeeded: Cumulative successful compiles in this run.
+            failed: Cumulative failed compiles in this run.
+            cache_hits: Cumulative completions in this run that the compile
+                cache served; every payload carries it as ``cacheHits``.
+            final_counts: The T3 stage counts ``{attempted, succeeded,
+                failed}`` when this call is the run's final, else None.
+            estimate: The run's start-line estimate ``{files, seconds,
+                workers, perFileSeconds, basis}``, carried in the payload
+                when given.
+        """
         if self._shutdown_event.is_set():
             return
+        payload: Dict[str, Any] = {
+            "completed": completed,
+            "total": total,
+            "currentFile": os.path.basename(filepath) if filepath else None,
+            "success": success,
+            "succeeded": succeeded,
+            "failed": failed,
+            "cacheHits": cache_hits,
+        }
+        if estimate is not None:
+            payload["estimate"] = estimate
         try:
-            self.protocol.notify(
-                "ivy/compilationProgress",
-                {
-                    "completed": completed,
-                    "total": total,
-                    "currentFile": os.path.basename(filepath),
-                    "success": success,
-                },
-            )
+            self.protocol.notify("ivy/compilationProgress", payload)
         except Exception:
             logger.warning(
                 "Failed to send compilationProgress notification",
                 exc_info=True,
             )
-        if completed >= total:
+        if final_counts is not None:
+            self._t3_counts = final_counts
             self._send_model_ready_notification()
 
     def _start_bulk_compilation_via_pipeline(self) -> None:
         """Delegate bulk T3 compilation to the analysis pipeline.
 
-        Called after bulk T1+T2 analysis completes.
+        Started on a worker of its own by :meth:`_start_bulk_analysis`, the
+        deep index's done-callback, beside the bulk T1+T2 analysis.  It
+        compiles only the indexer's active test entry points, read from the
+        requirement graph's test scopes, and blocks until submission ends.
+        A verification harness has a scope but is not compiled.  Nothing starts
+        once shutdown is set: the done-callback also fires after a deep index
+        that a shutdown stopped.
+
+        A server in a layered workspace whose session selected no workspace
+        compiles nothing, since its active entry points are every layer's: it
+        records the run skipped (the pipeline's ``run_bulk_tier3`` row and a
+        milestone line naming how to get a compile) and returns.  The off
+        switch is read first and records no skip.
         """
+        if self._shutdown_event.is_set():
+            return
         if self._analysis_pipeline is None or self._indexer is None:
             return
         if self._compiler_manager is None:
@@ -635,43 +777,60 @@ class BulkOrchestrationMixin(_BulkBase):
                 extra={"event": LogEvent(LogCategory.DIAGNOSTIC, "compile_bulk")},
             )
             return
+        if _reads_every_layer(self._indexer, getattr(self, "_workspace_context", None)):
+            reason = "no workspace selected"
+            self._analysis_pipeline.skip_bulk_tier3(reason)
+            slog.info(
+                "Bulk compilation skipped: no workspace is selected in this layered "
+                "workspace, so the start-up compile would build every layer's tests. "
+                "To compile at start, start the session with a starting workspace "
+                "(the plugin's starting_workspace option, or IVY_STARTING_WORKSPACE "
+                "for one launch); an editor that offers it can send ivy/recompileAll.",
+                extra={
+                    "event": LogEvent(
+                        LogCategory.MILESTONE,
+                        "compile_bulk",
+                        {"status": "skipped", "reason": reason},
+                    )
+                },
+            )
+            return
 
         try:
-            graph = self._indexer.requirement_graph
-        except AttributeError:
-            return
+            try:
+                graph = self._indexer.requirement_graph
+            except AttributeError:
+                return
 
-        from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel
+            from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel
 
-        if not isinstance(graph, ScopedRequirementModel):
-            return
+            if not isinstance(graph, ScopedRequirementModel):
+                return
 
-        test_files = graph.list_test_files()
-        if not test_files:
-            logger.info("No test files found for bulk compilation")
-            return
+            # A bulk compile takes the test entry points of the active layers
+            # only: a verification harness has a scope but is not compiled.
+            test_files = self._indexer.active_entry_points()
+            if not test_files:
+                logger.info("No test files found for bulk compilation")
+                return
 
-        slog.info(
-            "Starting bulk compilation for %d test files",
-            len(test_files),
-            extra={
-                "event": LogEvent(
-                    LogCategory.MILESTONE,
-                    "compile_bulk",
-                    {"test_files": len(test_files)},
-                )
-            },
-        )
+            progress_cb = self.make_progress_callback(
+                "Ivy Compilation",
+                "Compiling {total} test files...",
+                "Compiled {total} test files",
+                throttle_seconds=1.0,
+            )
 
-        progress_cb = self._make_progress_callback(
-            "Ivy Compilation",
-            "Compiling {total} test files...",
-            "Compiled {total} test files",
-            throttle_seconds=1.0,
-        )
-
-        self._analysis_pipeline.run_bulk_tier3(
-            test_files,
-            progress_callback=progress_cb,
-            cancel_event=self._bulk_analysis_cancel,
-        )
+            self._analysis_pipeline.run_bulk_tier3(
+                test_files,
+                progress_callback=progress_cb,
+                cancel_event=self._bulk_analysis_cancel,
+            )
+        except Exception:
+            # The worker this runs on has no caller to report to, so an error
+            # here reaches the log only through this handler.
+            # run_bulk_tier3 has already logged a submission error at WARNING
+            # before re-raising it.
+            if self._shutdown_event.is_set():
+                return
+            logger.exception("Bulk compilation failed")

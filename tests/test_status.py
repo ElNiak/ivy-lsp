@@ -1,6 +1,6 @@
-"""Tests for server state tracking: OperationTracker, IndexingState, ServerStateTracker."""
+"""Server state tracking: OperationTracker, IndexingState, ServerStateTracker."""
 
-import pytest
+import threading
 
 from ivy_lsp.lsp.ui.status import (
     IndexingState,
@@ -77,7 +77,7 @@ class TestOperationTracker:
     def test_multiple_active_operations(self):
         tracker = OperationTracker()
         id1 = tracker.record_start("verify", "a.ivy")
-        id2 = tracker.record_start("compile", "b.ivy")
+        tracker.record_start("compile", "b.ivy")
         assert len(tracker.get_active()) == 2
         tracker.record_end(id1, success=True, message="OK", duration=1.0)
         assert len(tracker.get_active()) == 1
@@ -141,30 +141,29 @@ class TestServerStateTracker:
 
 
 class TestStatusDictAtomicity:
-    """H4: get_active() must be called before acquiring self._lock to avoid nested locking."""
+    """H4: get_active() must run before the state's own lock is taken."""
 
     def test_active_ops_computed_before_lock(self):
-        """get_active() must NOT be called while self._lock is held.
+        """The state answers another thread while its active operations are read.
 
-        Acquiring OperationTracker._lock inside ServerStateTracker._lock would
-        create a nested locking order that risks deadlock if any code path ever
-        acquires the same two locks in the reverse order.  The fix snapshots
-        active operations first (OperationTracker._lock only), then reads own
-        state (ServerStateTracker._lock only), keeping the two locks disjoint.
+        Reading them takes the operation tracker's own lock. Inside the state's lock
+        that would be a nested order, and a deadlock once any path took the same two
+        locks in the reverse order. So the active operations are read first, then the
+        state, and the two locks are never held together.
         """
         tracker = ServerStateTracker()
-        lock_was_held = []
-
+        answered = []
         original_get_active = tracker.operation_tracker.get_active
 
         def tracked_get_active():
-            lock_was_held.append(tracker._lock.locked())
+            other = threading.Thread(target=tracker.set_indexing, daemon=True)
+            other.start()
+            other.join(timeout=2)
+            answered.append(not other.is_alive())
             return original_get_active()
 
         tracker.operation_tracker.get_active = tracked_get_active
-        tracker.to_status_dict("full", "0.8.0", {})
+        status = tracker.to_status_dict("full", "0.8.0", {})
 
-        assert lock_was_held == [False], (
-            "get_active() must be called before self._lock is acquired to "
-            "eliminate nested locking (H4)"
-        )
+        assert answered == [True], "the state's lock was held (H4)"
+        assert status["indexingState"] == "indexing"

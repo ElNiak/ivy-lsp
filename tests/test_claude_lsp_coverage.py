@@ -120,9 +120,9 @@ class TestGoToDefinition:
         indexer = _index(ws)
         fp = str(tmp_path / "a.ivy")
         lines = Path(fp).read_text().split("\n")
+        # Cursor on the "type" keyword, which declares nothing
         result = goto_definition(indexer, fp, lsp.Position(line=2, character=0), lines)
-        # Cursor on "type" keyword — may return self-loc or None
-        # Either is acceptable
+        assert result is None
 
 
 # =========================================================================
@@ -312,6 +312,7 @@ class TestCallHierarchyCoverage:
         fp = str(tmp_path / "conn.ivy")
         result = get_outgoing_calls(indexer, "connect", fp)
         # connect's body references conn_seen and connected_to
-        # These are relations/functions, which may or may not be in the action symbol table
+        # These are relations/functions, which may or may not be in the action symbol
+        # table
         # The test verifies the function runs without error
         assert isinstance(result, list)

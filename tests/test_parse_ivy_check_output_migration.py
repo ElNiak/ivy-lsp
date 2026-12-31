@@ -1,14 +1,16 @@
-"""Migration tests for parse_ivy_check_output.
+"""Tests for the conversion of an Ivy check's output into diagnostics.
 
-Asserts the deep-diagnostic parser returns List[IvyDiagnostic] with
-verify-namespaced codes and registry-matching source strings.
+Asserts that ``diagnostics_from_run`` over ``parse_ivy_output`` returns
+List[IvyDiagnostic] with verify-namespaced codes and registry-matching source
+strings.
 """
 
 import pytest
 
 from ivy_lsp.core.diagnostics.codes import DIAGNOSTIC_REGISTRY
 from ivy_lsp.core.diagnostics.rich_diagnostic import IvyDiagnostic
-from ivy_lsp.lsp.diagnostics.compute import parse_ivy_check_output
+from ivy_lsp.infra.utils.ivy_output import parse_ivy_output
+from ivy_lsp.lsp.diagnostics.compute import diagnostics_from_run
 
 pytestmark = pytest.mark.unit
 
@@ -31,11 +33,11 @@ SAMPLE_VERBOSE = "file.ivy: line 10: error: isolate iso_security failed\n"
 
 class TestReturnType:
     def test_returns_list(self):
-        result = parse_ivy_check_output("")
+        result = diagnostics_from_run(parse_ivy_output(""))
         assert isinstance(result, list)
 
     def test_invariant_failure_returns_ivydiagnostic(self):
-        result = parse_ivy_check_output(SAMPLE_INVARIANT_FAIL)
+        result = diagnostics_from_run(parse_ivy_output(SAMPLE_INVARIANT_FAIL))
         assert len(result) >= 1
         for d in result:
             assert isinstance(
@@ -43,7 +45,7 @@ class TestReturnType:
             ), f"expected IvyDiagnostic, got {type(d).__name__}"
 
     def test_compile_error_returns_ivydiagnostic(self):
-        result = parse_ivy_check_output(SAMPLE_COMPILE_ERROR)
+        result = diagnostics_from_run(parse_ivy_output(SAMPLE_COMPILE_ERROR))
         assert len(result) >= 1
         for d in result:
             assert isinstance(
@@ -51,7 +53,7 @@ class TestReturnType:
             ), f"expected IvyDiagnostic, got {type(d).__name__}"
 
     def test_verbose_format_returns_ivydiagnostic(self):
-        result = parse_ivy_check_output(SAMPLE_VERBOSE)
+        result = diagnostics_from_run(parse_ivy_output(SAMPLE_VERBOSE))
         assert len(result) >= 1
         for d in result:
             assert isinstance(
@@ -61,7 +63,7 @@ class TestReturnType:
 
 class TestVerifyNamespacedCodes:
     def test_invariant_failure_uses_check_error_code(self):
-        result = parse_ivy_check_output(SAMPLE_INVARIANT_FAIL)
+        result = diagnostics_from_run(parse_ivy_output(SAMPLE_INVARIANT_FAIL))
         error_diags = [d for d in result if d.severity.value == 1]  # Error
         assert len(error_diags) >= 1
         assert all(d.code == "ivy.verify.checkError" for d in error_diags), (
@@ -70,7 +72,7 @@ class TestVerifyNamespacedCodes:
         )
 
     def test_invariant_warning_uses_check_warning_code(self):
-        result = parse_ivy_check_output(SAMPLE_INVARIANT_FAIL)
+        result = diagnostics_from_run(parse_ivy_output(SAMPLE_INVARIANT_FAIL))
         warn_diags = [d for d in result if d.severity.value == 2]  # Warning
         assert len(warn_diags) >= 1
         assert all(d.code == "ivy.verify.checkWarning" for d in warn_diags), (
@@ -79,7 +81,7 @@ class TestVerifyNamespacedCodes:
         )
 
     def test_compile_error_uses_compile_error_code(self):
-        result = parse_ivy_check_output(SAMPLE_COMPILE_ERROR)
+        result = diagnostics_from_run(parse_ivy_output(SAMPLE_COMPILE_ERROR))
         error_diags = [d for d in result if d.severity.value == 1]
         assert len(error_diags) >= 1
         assert all(d.code == "ivy.verify.compileError" for d in error_diags), (
@@ -89,7 +91,7 @@ class TestVerifyNamespacedCodes:
 
     def test_all_codes_use_verify_namespace(self):
         for sample in (SAMPLE_INVARIANT_FAIL, SAMPLE_COMPILE_ERROR, SAMPLE_VERBOSE):
-            result = parse_ivy_check_output(sample)
+            result = diagnostics_from_run(parse_ivy_output(sample))
             codes = [d.code for d in result]
             assert all(
                 c.startswith("ivy.verify.") for c in codes
@@ -103,7 +105,7 @@ class TestSourceConsistency:
     """
 
     def test_emitted_source_matches_descriptor_for_check_errors(self):
-        result = parse_ivy_check_output(SAMPLE_INVARIANT_FAIL)
+        result = diagnostics_from_run(parse_ivy_output(SAMPLE_INVARIANT_FAIL))
         for d in result:
             descriptor = DIAGNOSTIC_REGISTRY[d.code]
             assert d.source == descriptor.source, (
@@ -112,7 +114,7 @@ class TestSourceConsistency:
             )
 
     def test_emitted_source_matches_descriptor_for_compile_errors(self):
-        result = parse_ivy_check_output(SAMPLE_COMPILE_ERROR)
+        result = diagnostics_from_run(parse_ivy_output(SAMPLE_COMPILE_ERROR))
         for d in result:
             descriptor = DIAGNOSTIC_REGISTRY[d.code]
             assert d.source == descriptor.source, (
@@ -127,7 +129,7 @@ class TestLspConversionBoundary:
     def test_to_lsp_produces_lsp_diagnostic(self):
         from lsprotocol import types as lsp
 
-        result = parse_ivy_check_output(SAMPLE_INVARIANT_FAIL)
+        result = diagnostics_from_run(parse_ivy_output(SAMPLE_INVARIANT_FAIL))
         lsp_diags = [d.to_lsp() for d in result]
         for d in lsp_diags:
             assert isinstance(d, lsp.Diagnostic)
@@ -135,7 +137,7 @@ class TestLspConversionBoundary:
     def test_to_lsp_severity_preserved(self):
         from lsprotocol import types as lsp
 
-        result = parse_ivy_check_output(SAMPLE_INVARIANT_FAIL)
+        result = diagnostics_from_run(parse_ivy_output(SAMPLE_INVARIANT_FAIL))
         lsp_diags = [d.to_lsp() for d in result]
         error_diags = [
             d for d in lsp_diags if d.severity == lsp.DiagnosticSeverity.Error
@@ -145,7 +147,7 @@ class TestLspConversionBoundary:
     def test_to_lsp_range_uses_next_line_convention(self):
         """Converted diagnostics use lineno+1, char=0 for full-line span."""
         output = "test.ivy:5: error: something went wrong"
-        result = parse_ivy_check_output(output)
+        result = diagnostics_from_run(parse_ivy_output(output))
         assert len(result) == 1
         d = result[0].to_lsp()
         assert d.range.start.line == 4  # 0-indexed: 5-1
@@ -154,7 +156,21 @@ class TestLspConversionBoundary:
         assert d.range.end.character == 0
 
     def test_to_lsp_source_matches_descriptor(self):
-        result = parse_ivy_check_output(SAMPLE_INVARIANT_FAIL)
+        result = diagnostics_from_run(parse_ivy_output(SAMPLE_INVARIANT_FAIL))
         lsp_diags = [d.to_lsp() for d in result]
         for d in lsp_diags:
             assert d.source == "ivy_check"
+
+    def test_an_error_with_its_line_in_brackets_is_placed_at_that_line(self):
+        output = "dup.ivy(4): error: redefining r (from dup.ivy: line 3)"
+        (found,) = diagnostics_from_run(parse_ivy_output(output))
+        d = found.to_lsp()
+        assert d.range.start.line == 3  # 0-indexed: 4-1
+        assert d.code == "ivy.verify.checkError"
+
+    def test_an_error_with_no_line_is_placed_on_the_first_line(self):
+        output = "eof.ivy: error: unexpected end of input"
+        (found,) = diagnostics_from_run(parse_ivy_output(output))
+        d = found.to_lsp()
+        assert d.range.start.line == 0
+        assert d.code == "ivy.verify.checkError"

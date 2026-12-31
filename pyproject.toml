@@ -4,11 +4,11 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ivy-lsp"
-version = "0.12.0"
+version = "0.13.0"
 description = "Language Server Protocol implementation for the Ivy formal specification language"
 readme = "README.md"
 license = {text = "MIT"}
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 authors = [{name = "ElNiak"}]
 keywords = ["ivy", "lsp", "language-server", "formal-verification"]
 classifiers = [
@@ -16,32 +16,49 @@ classifiers = [
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
-    "Programming Language :: Python :: 3.12",
     "Topic :: Software Development :: Testing",
     "Topic :: Text Editors :: Integrated Development Environments (IDE)",
 ]
 dependencies = [
-    "pygls>=2.0",
+    # ivy_lsp/lsp/pygls_patches.py repairs pygls 2.x alone. On pygls 3 the server
+    # runs without the guard of a lost client. Lift the bound with that module.
+    "pygls>=2.0,<3",
     "lsprotocol",
     "panther_ms_ivy",
     # Exact on purpose: a z3 release can change what Ivy proves. Move the
     # pin only after re-running Ivy's checks on the new release.
     "z3-solver==5.1.0.0",
     "pyyaml>=6.0",
-    'exceptiongroup>=1.0.0; python_version < "3.11"',
+    # A process's footprint rows: current memory and its descendants
+    # (ivy-lsp-performance 04, R3 and R14). PANTHER pins <6, Serena 7.0.0.
+    "psutil>=5.9.0,<8",
 ]
 
 [project.optional-dependencies]
 full = []
 # mcp 2 removed mcp.server.fastmcp, which the engine imports. Keep the upper
 # bound until the engine uses mcp 2's interface.
-mcp = ["mcp>=1.26.0,<2", "anyio>=4.13.0", "docker>=7.0", "pyyaml>=6.0", "uvicorn>=0.30"]
+mcp = [
+    "mcp>=1.26.0,<2",
+    "anyio>=4.13.0",
+    "docker>=7.0",
+    "httpx>=0.27.1",
+    "pyyaml>=6.0",
+    "uvicorn>=0.30",
+]
+# The tools IVY_LSP_PROFILE starts in a profiled run (ivy-lsp-performance
+# tickets 05 and 13): the record of the pins. Lab-only: never installed into
+# .venv-3.11; a lab run installs these with --no-deps into a folder it puts on
+# PYTHONPATH, with the three packages memray imports when it loads and
+# .venv-3.11 lacks: rich==15.0.0, markdown-it-py==4.2.0 and mdurl==0.1.2.
+profile = ["yappi==1.7.6", "memray==1.20.0"]
 dev = [
     "pytest",
     "pytest-asyncio",
     "pytest-cov",
+    "pytest-timeout",
+    "pytest-xdist",
     "black",
     "isort",
     "flake8",
@@ -50,6 +67,7 @@ dev = [
     "bandit[toml]",
     "pyright",
     "pre-commit",
+    "vulture==2.16",
 ]
 
 [project.scripts]
@@ -60,20 +78,59 @@ Homepage = "https://github.com/ElNiak/ivy-lsp"
 Repository = "https://github.com/ElNiak/ivy-lsp"
 Issues = "https://github.com/ElNiak/ivy-lsp/issues"
 
+# The two environments of the commit guard (see README.md), as exact pins.
+# `guard` is what .venv-guard holds: the format tools, at the versions that
+# .pre-commit-config.yaml gives the CI. `suite` is what the tests need in
+# .venv-3.11 beside the package and its `mcp` extra.
+[dependency-groups]
+guard = [
+    "black==24.10.0",
+    "isort==5.13.2",
+    "ruff==0.8.6",
+    "bandit==1.9.4",
+    "flake8==7.1.2",
+]
+suite = [
+    "pytest==9.0.2",
+    "pytest-asyncio==1.3.0",
+    "pytest-cov==7.1.0",
+    "pytest-timeout==2.4.0",
+    "pytest-xdist==3.8.0",
+    "vulture==2.16",
+]
+
 [tool.setuptools.packages.find]
 include = ["ivy_lsp*"]
 
 [tool.black]
-target-version = ["py310"]
+target-version = ["py311"]
 line-length = 88
 
 [tool.isort]
 profile = "black"
 
+[tool.vulture]
+# The dead-code scan. tests/test_vulture_findings_are_whitelisted.py holds its
+# findings equal to tests/_vulture_whitelist.py, so the whitelist only shrinks.
+paths = ["ivy_lsp", "tests"]
+min_confidence = 60
+# Called by registration, not by name: the LSP server's features, the MCP
+# server's tools, and pytest's fixtures.
+ignore_decorators = [
+    "@server.feature",
+    "@self.feature",
+    "@mcp.tool",
+    "@safe_tool",
+    "@pytest.fixture",
+]
+# Read by pytest by name.
+ignore_names = ["pytestmark", "pytest_*"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["tests"]
 asyncio_mode = "auto"
+xfail_strict = true
 addopts = [
     "-ra",
     "--strict-markers",
@@ -107,7 +164,7 @@ select = ["D"]
 convention = "google"
 
 [tool.mypy]
-python_version = "3.10"
+python_version = "3.11"
 warn_return_any = true
 warn_unused_configs = true
 warn_unused_ignores = true
@@ -143,7 +200,7 @@ reportUnusedClass = "information"
 reportUnusedFunction = "information"
 reportUnusedVariable = "warning"
 reportIncompatibleMethodOverride = "warning"
-pythonVersion = "3.10"
+pythonVersion = "3.11"
 pythonPlatform = "All"
 stubPath = "ivy_lsp/stubs"
 

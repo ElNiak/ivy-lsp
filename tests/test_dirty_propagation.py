@@ -2,7 +2,6 @@
 
 from unittest.mock import MagicMock, patch
 
-from ivy_lsp.core.analysis.test_scope import ExportImportInfo
 from ivy_lsp.core.indexer.workspace_indexer import WorkspaceIndexer
 
 
@@ -33,15 +32,16 @@ class TestReindexFileWithDependents:
             str(tmp_path / "base.ivy"),
         )
         idx._fast_index_all_files()
+        base = str(tmp_path / "base.ivy")
 
         with patch.object(
             idx,
-            "_index_single_file",
-            wraps=idx._index_single_file,
-        ) as mock_index:
-            idx.reindex_file_with_dependents(str(tmp_path / "base.ivy"))
+            "_parse_for_index",
+            wraps=idx._parse_for_index,
+        ) as mock_parse:
+            idx.reindex_file_with_dependents(base, idx.next_reindex_generation(base))
 
-        indexed_files = {c.args[0] for c in mock_index.call_args_list}
+        indexed_files = {c.args[0] for c in mock_parse.call_args_list}
         assert str(tmp_path / "base.ivy") in indexed_files
         assert str(tmp_path / "uses_base.ivy") in indexed_files
         assert str(tmp_path / "unrelated.ivy") not in indexed_files
@@ -58,15 +58,16 @@ class TestReindexFileWithDependents:
         idx._include_graph.add_edge(str(tmp_path / "b.ivy"), str(tmp_path / "a.ivy"))
         idx._include_graph.add_edge(str(tmp_path / "c.ivy"), str(tmp_path / "b.ivy"))
         idx._fast_index_all_files()
+        a = str(tmp_path / "a.ivy")
 
         with patch.object(
             idx,
-            "_index_single_file",
-            wraps=idx._index_single_file,
-        ) as mock_index:
-            idx.reindex_file_with_dependents(str(tmp_path / "a.ivy"))
+            "_parse_for_index",
+            wraps=idx._parse_for_index,
+        ) as mock_parse:
+            idx.reindex_file_with_dependents(a, idx.next_reindex_generation(a))
 
-        indexed_files = {c.args[0] for c in mock_index.call_args_list}
+        indexed_files = {c.args[0] for c in mock_parse.call_args_list}
         assert str(tmp_path / "a.ivy") in indexed_files
         assert str(tmp_path / "b.ivy") in indexed_files
         assert str(tmp_path / "c.ivy") in indexed_files

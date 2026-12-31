@@ -140,16 +140,6 @@ class TestEmittedCodes:
         codes = [d.code for d in diags]
         assert "ivy.rfc.orphanedTag" in codes
 
-    def test_missing_bracket_tag_emit_site_uses_canonical_code(self):
-        model = _make_empty_model()
-        diags = compute_semantic_diagnostics(
-            model=model,
-            filepath="/tmp/x.ivy",
-            source="#lang ivy1.7\nbefore foo {\n  require x > 0;\n}\n",
-        )
-        codes = [d.code for d in diags]
-        assert "ivy.rfc.missingBracketTag" in codes
-
     def test_shadow_declaration_emit_site_uses_canonical_code(self):
         model, filepath = _make_model_with_shadow()
         diags = compute_semantic_diagnostics(
@@ -228,21 +218,3 @@ class TestRangePrecision:
         bracket_open = line_text.index("[")
         assert d.character == bracket_open + 1
         assert d.end_character == d.character + len("rfc9000:99.99")
-
-    def test_missing_bracket_tag_spans_assertion(self):
-        """Span the assertion keyword + body, not full line."""
-        model = _make_empty_model()
-        # Line 2 = "  require x > 0;"; assertion starts at col 2 ("require").
-        source = "#lang ivy1.7\nbefore foo {\n  require x > 0;\n}\n"
-        diags = compute_semantic_diagnostics(
-            model=model,
-            filepath="/tmp/x.ivy",
-            source=source,
-        )
-        d = next(x for x in diags if x.code == "ivy.rfc.missingBracketTag")
-        assert d.line == 2
-        line_text = source.splitlines()[2]
-        # Span starts at the keyword (skipping leading whitespace).
-        assert d.character == line_text.index("require")
-        # Span ends at the `;`.
-        assert d.end_character == line_text.index(";") + 1

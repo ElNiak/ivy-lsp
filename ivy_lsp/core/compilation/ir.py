@@ -11,6 +11,28 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Dict, FrozenSet, Literal, Optional, Sequence, Tuple
 
+# Why a compile produced no usable result.  Closed set: never widened.  The
+# parent sets the first four on the path that produced the result; ``stale``
+# is the bulk run's, for a result whose include closure changed while it
+# compiled, or whose own file on disk no longer holds the text it compiled
+# when it held it at submission, or that the manager withdrew.
+COMPILE_CAUSES: tuple[str, ...] = (
+    "queue_timeout",
+    "compile_error",
+    "crashed",
+    "timed_out",
+    "stale",
+)
+
+# Why a result was withdrawn by the manager itself.  Record-only: a marker is
+# never a cause and COMPILE_CAUSES is never widened to hold one.  The bulk run
+# counts a marked result as its own ``stale``.  ``superseded`` is set when a
+# newer submission of the same file replaces this one; ``cancelled`` is set by
+# the manager's shutdown, on every compile it holds, running or queued, and on
+# every submission made after it, and by a waiting caller that is cancelled, on
+# its own compile.
+COMPILE_MARKERS: tuple[str, ...] = ("superseded", "cancelled")
+
 
 @dataclass(frozen=True)
 class SortIR:
@@ -157,28 +179,85 @@ class CompiledModuleIR:
     success: bool = False
     source_file: str = ""
     compile_duration: float = 0.0
+    # One of COMPILE_CAUSES on a failed result, None on success.  The compile
+    # child never sets it (hence the default); the parent assigns it.
+    cause: Optional[str] = None
+    # One of COMPILE_MARKERS when the manager withdrew the result itself, else
+    # None.  A marked result is a failure and carries no cause.
+    marker: Optional[str] = None
+    # True when the manager found the include closure changed between the
+    # compile's submission and its delivery, or its own file on disk no
+    # longer holds the text it compiled, when it held it at submission.
+    # Record-only, like the marker: it is never a cause, and a success stays
+    # a success.  The compile child never sets it (hence the default).
+    closure_changed: bool = False
+    # The manager's count of the submissions it was asked for, set when it
+    # delivers this result.  It is never stored with a cache entry, and is
+    # compared only between results for one file.  The compile child never
+    # sets it; it is None when no manager delivered the result.
+    submission_order: Optional[int] = None
 
     def __post_init__(self) -> None:
-        """Validate that success and errors are not mutually contradictory."""
+        """Validate that success, errors, cause and marker are not contradictory."""
         if self.success and self.errors:
             raise ValueError(
                 "CompiledModuleIR: success=True is incompatible with non-empty errors"
             )
+        if self.cause is not None:
+            if self.success:
+                raise ValueError(
+                    "CompiledModuleIR: success=True is incompatible with a cause"
+                )
+            if self.cause not in COMPILE_CAUSES:
+                raise ValueError(
+                    f"CompiledModuleIR: cause {self.cause!r} not in {COMPILE_CAUSES}"
+                )
+        if self.marker is not None:
+            if self.marker not in COMPILE_MARKERS:
+                raise ValueError(
+                    f"CompiledModuleIR: marker {self.marker!r} not in {COMPILE_MARKERS}"
+                )
+            if self.success:
+                raise ValueError(
+                    "CompiledModuleIR: success=True is incompatible with a marker"
+                )
+            if self.cause is not None:
+                raise ValueError("CompiledModuleIR: a marked result carries no cause")
 
     @staticmethod
     def empty(
         source_file: str,
         errors: Optional[Sequence[str]] = None,
         duration: float = 0.0,
+        cause: Optional[str] = None,
+        marker: Optional[str] = None,
     ) -> "CompiledModuleIR":
         """Create a failed / empty IR with only metadata populated.
 
         Useful for returning a well-typed result when compilation fails
         or when a stub IR is needed for testing.
+
+        Args:
+            source_file: The file the compile was for.
+            errors: Error messages, first one first.
+            duration: Seconds the attempt took.
+            cause: One of :data:`COMPILE_CAUSES`, or None when the producer
+                does not know it (the parent assigns it).
+            marker: One of :data:`COMPILE_MARKERS` when the manager withdrew
+                the result itself (then *cause* must be None), else None.
+
+        Returns:
+            A ``success=False`` IR.
+
+        Raises:
+            ValueError: If *cause* is not in :data:`COMPILE_CAUSES`, *marker*
+                is not in :data:`COMPILE_MARKERS`, or both are given.
         """
         return CompiledModuleIR(
             source_file=source_file,
             errors=tuple(errors) if errors is not None else (),
             compile_duration=duration,
             success=False,
+            cause=cause,
+            marker=marker,
         )

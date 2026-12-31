@@ -8,52 +8,31 @@ All handlers follow the pure-function pattern from monitoring.py.
 from __future__ import annotations
 
 import asyncio
-import json
-import logging
 import os
 import time
 from collections import defaultdict
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from ivy_lsp.core.analysis.requirement_graph import (
-    EdgeType,
     GraphSnapshot,
     RequirementGraph,
     RequirementNode,
     StateVarNode,
+    _covered_exact_ids,
 )
 from ivy_lsp.core.protocols import IvyServerProtocol
-from ivy_lsp.infra.observability import LogCategory, LogEvent, StructuredLogAdapter
+from ivy_lsp.core.semantic.rfc_annotations import ManifestLoadResult, load_manifests
+from ivy_lsp.infra.observability import (
+    LogCategory,
+    LogEvent,
+    StructuredLogAdapter,
+    get_logger,
+)
+from ivy_lsp.infra.utils.protocol_names import infer_protocol_from_path
+from ivy_lsp.infra.utils.response_cap import cap_response
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 slog = StructuredLogAdapter(logger, {})
-
-
-# ---------------------------------------------------------------------------
-# Response size cap
-# ---------------------------------------------------------------------------
-
-MAX_RESPONSE_BYTES = 2 * 1024 * 1024  # 2 MB
-
-
-def _cap_response(response: dict, list_key: str) -> dict:
-    """Truncate the main list in a response if serialized size exceeds MAX_RESPONSE_BYTES."""
-    encoded = json.dumps(response)
-    if len(encoded) <= MAX_RESPONSE_BYTES:
-        return response
-    items = response.get(list_key, [])
-    lo, hi = 0, len(items)
-    while lo < hi:
-        mid = (lo + hi + 1) // 2
-        response[list_key] = items[:mid]
-        if len(json.dumps(response)) <= MAX_RESPONSE_BYTES:
-            lo = mid
-        else:
-            hi = mid - 1
-    response[list_key] = items[:lo]
-    response["truncated"] = True
-    response["totalCount"] = len(items)
-    return response
 
 
 # ---------------------------------------------------------------------------
@@ -85,28 +64,40 @@ def _get_requirement_graph(server: IvyServerProtocol) -> Optional[RequirementGra
 
 
 def _resolve_scope(graph: Any, params: dict) -> dict:
-    """Determine active scope from params or active test or filePath."""
+    """Return the test scope a view request takes.
+
+    A request naming a test (``testFile``) takes that test's scope, when it
+    has one. A request naming a file (``filePath``) and no test takes the
+    file's own test scope, when the file is a test entry point or a
+    verification harness, and is otherwise unscoped: the tests that hold the
+    file and the active test are never consulted. Only a request naming
+    neither takes the active test's scope.
+
+    Args:
+        graph: The requirement graph. Only a ``ScopedRequirementModel`` holds
+            test scopes; any other graph answers unscoped.
+        params: The request, read for ``testFile`` and ``filePath``.
+
+    Returns:
+        ``testFile`` (the test named, the file whose own scope was taken, the
+        active test, or None), ``scoped`` (whether a scope was taken) and
+        ``_scope`` (that scope, or None).
+    """
     from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel
 
     test_file = params.get("testFile")
     file_path = params.get("filePath", "")
     scope = None
     if isinstance(graph, ScopedRequirementModel):
-        if test_file is None:
-            # Try to derive scope from filePath
-            if file_path:
-                tests = graph.get_tests_for_file(file_path)
-                if tests:
-                    test_file = next(iter(tests))  # Use first matching endpoint mirror
-                    scope = graph.get_test_scope(test_file)
-            # Fall back to active scope
-            if scope is None:
-                active = graph.get_active_scope()
-                if active:
-                    test_file = active.test_file
-                    scope = active
-        else:
+        if test_file is not None:
             scope = graph.get_test_scope(test_file)
+        elif file_path:
+            scope = graph.get_test_scope(file_path)
+            test_file = file_path if scope is not None else None
+        else:
+            scope = graph.get_active_scope()
+            if scope is not None:
+                test_file = scope.test_file
     return {"testFile": test_file, "scoped": scope is not None, "_scope": scope}
 
 
@@ -124,22 +115,38 @@ def _filter_by_scope(items: dict, scope_info: dict) -> dict:
     return {k: v for k, v in items.items() if v.file in closure}
 
 
+def _belongs_to_file(file_path: str) -> Callable[[str], bool]:
+    """Return the test that an item's own file is the file a caller named.
+
+    Both paths are compared once resolved the same way, as the real path of an
+    absolute path (the rule ``PathResolver.canonicalize`` applies), so a file
+    reached through a symlinked directory is still that file. Each path is
+    resolved once per call. A relative or empty path, on either side, matches
+    nothing: graph items name absolute files, and a file of the same name in
+    another directory is another file.
+
+    Args:
+        file_path: The file the caller named.
+
+    Returns:
+        A predicate on an item's file.
+    """
+    resolved: Dict[str, str] = {}
+
+    def real(path: str) -> str:
+        if path not in resolved:
+            resolved[path] = os.path.realpath(path) if os.path.isabs(path) else ""
+        return resolved[path]
+
+    target = real(file_path)
+    return lambda item_file: bool(target) and real(item_file) == target
+
+
 def _filter_by_protocol(items: dict, protocol_filter: Optional[str]) -> dict:
     """Filter items by protocol directory path substring."""
     if not protocol_filter:
         return items
     return {k: v for k, v in items.items() if protocol_filter in v.file}
-
-
-def _rel(path: str, server: Any) -> str:
-    """Relativize a path against server's workspace root."""
-    ws_root = getattr(server, "workspace_root", "")
-    if not path or not ws_root:
-        return path
-    if path.startswith(ws_root):
-        rel = path[len(ws_root) :]
-        return rel.lstrip(os.sep)
-    return path
 
 
 def _classify_direction(action_id: str, scope_info: dict) -> Optional[str]:
@@ -190,6 +197,7 @@ def _serialize_state_var(sv: StateVarNode) -> dict:
     return {
         "name": sv.name,
         "qualifiedName": sv.qualified_name,
+        "protocol": sv.protocol,
         "file": sv.file,
         "line": sv.line,
         "isRelation": sv.is_relation,
@@ -219,7 +227,8 @@ def handle_action_requirements(server: IvyServerProtocol, params: dict) -> dict:
             "handle_action_requirements: graph is None, returning modelReady=False"
         )
         _not_ready["_debug"] = (
-            f"graph=None, indexer={type(indexer).__name__ if indexer != 'MISSING' else 'MISSING'}"
+            "graph=None, "
+            f"indexer={type(indexer).__name__ if indexer != 'MISSING' else 'MISSING'}"
         )
         return _not_ready
 
@@ -268,20 +277,19 @@ def handle_action_requirements(server: IvyServerProtocol, params: dict) -> dict:
                 or k == action_filter
             }
         if file_filter:
-            # C8: Match by exact, basename, or suffix
-            exact = {
-                k: v for k, v in actions_to_process.items() if v.file == file_filter
+            # A compile-found action is not a file's own: it is listed, never
+            # answered for one file.
+            actions_to_process = {
+                k: v
+                for k, v in actions_to_process.items()
+                if k not in snap.compile_found_ids
             }
-            if exact:
-                actions_to_process = exact
-            else:
-                filter_base = os.path.basename(file_filter)
-                actions_to_process = {
-                    k: v
-                    for k, v in actions_to_process.items()
-                    if os.path.basename(v.file) == filter_base
-                    or v.file.endswith("/" + file_filter)
-                }
+            # C8: an action is the file's only when its own file is that file,
+            # never by basename or path suffix.
+            belongs = _belongs_to_file(file_filter)
+            actions_to_process = {
+                k: v for k, v in actions_to_process.items() if belongs(v.file)
+            }
 
         # Pagination: limit/offset to cap response size.
         # Default to returning all actions when no limit is specified,
@@ -307,7 +315,8 @@ def handle_action_requirements(server: IvyServerProtocol, params: dict) -> dict:
                 counts[r.kind] += 1
                 all_tags.update(r.bracket_tags)
 
-            direction = _classify_direction(action_id, scope_info)
+            # A test scope names its actions bare.
+            direction = _classify_direction(action_node.qualified_name, scope_info)
 
             seen_read_ids: Set[str] = set()
             state_vars_read: List[StateVarNode] = []
@@ -322,6 +331,7 @@ def handle_action_requirements(server: IvyServerProtocol, params: dict) -> dict:
                 {
                     "actionName": action_node.name,
                     "qualifiedName": action_node.qualified_name,
+                    "protocol": action_node.protocol,
                     "file": action_node.file,
                     "line": action_node.line,
                     "direction": direction,
@@ -370,7 +380,7 @@ def handle_action_requirements(server: IvyServerProtocol, params: dict) -> dict:
             (time.monotonic() - t0) * 1000,
             (t_snap - t0) * 1000,
         )
-        return _cap_response(result, "actions")
+        return cap_response(result, "actions")
     except Exception as exc:
         logger.exception("handle_action_requirements failed")
         _not_ready["error"] = f"{type(exc).__name__}: {exc}"
@@ -382,11 +392,118 @@ def handle_action_requirements(server: IvyServerProtocol, params: dict) -> dict:
 # ---------------------------------------------------------------------------
 
 
-def handle_model_summary_table(server: IvyServerProtocol, params: dict) -> dict:
+def _summary_protocol(params: dict) -> Optional[str]:
+    """Return the protocol a summary call is scoped to, or None.
+
+    ``protocol`` first, which the MCP layer sends when the protocol's folder is a
+    link, then ``protocolFilter`` -- the MCP layer sends it as
+    ``protocol-testing/<p>/`` -- else the ``protocol-testing/<p>/`` segment of
+    ``testFile``. An APT-layout path infers ``apt`` (the helper's documented
+    limitation).
+    """
+    named: Optional[str] = params.get("protocol")
+    if named:
+        return named
+    for key in ("protocolFilter", "testFile"):
+        value = params.get(key)
+        if value:
+            protocol = infer_protocol_from_path(value)
+            if protocol:
+                return protocol
+    return None
+
+
+def _listed_requirement_ids(
+    server: IvyServerProtocol,
+    snap: GraphSnapshot,
+    protocol: Optional[str],
+    unread: Optional[List[OSError]] = None,
+    loaded: Optional[List[ManifestLoadResult]] = None,
+) -> Set[str]:
+    """Return the manifest requirement ids the summary's RFC pair counts against.
+
+    They are read from the disk: the protocol's manifests, or every manifest of the
+    workspace with no protocol. With no workspace root to find manifests under, they
+    are the ids the graph has loaded.
+
+    Args:
+        server: The LSP server or MCP proxy; its workspace root locates the
+            manifests.
+        snap: The graph snapshot, whose loaded manifest ids are the fallback.
+        protocol: The protocol the call is scoped to, or None.
+        unread: Given to ``load_manifests``.
+        loaded: When given, gains what the read of each manifest gave.
+
+    Returns:
+        The union of the manifests' ids, or the loaded ids.
+    """
+    root = server.workspace_root
+    if not root:
+        logger.warning(
+            "handle_model_summary_table: no workspace root on the server, so the "
+            "requirement manifests of %s cannot be read; rfcTagsTotal counts "
+            "every loaded manifest requirement instead",
+            f"protocol {protocol!r}" if protocol else "the workspace",
+        )
+        return set(snap.rfc_requirements)
+    found = load_manifests(
+        root, protocol, exclude_paths=server.exclude_paths, unread=unread
+    )
+    if loaded is not None:
+        loaded.extend(found)
+    return {req_id for manifest in found for req_id in manifest.requirements}
+
+
+def _scoped_rfc_pair(
+    protocol_ids: Set[str],
+    scoped_reqs: List[RequirementNode],
+) -> Tuple[int, int]:
+    """Return ``(rfcTagsCovered, rfcTagsTotal)`` for the scoped set.
+
+    Covered counts the protocol's manifest ids that the scoped actions'
+    requirements tag exactly (``require true`` demoted); total is the number
+    of those manifest ids.
+
+    Args:
+        protocol_ids: The manifest ids the counts are against; empty when no
+            action is scoped.
+        scoped_reqs: Every requirement constraining one of the scoped actions.
+
+    Returns:
+        The covered and total counts; both 0 when no action is scoped.
+    """
+    return len(_covered_exact_ids(scoped_reqs, protocol_ids)), len(protocol_ids)
+
+
+def handle_model_summary_table(
+    server: IvyServerProtocol,
+    params: dict,
+    *,
+    unread: Optional[List[OSError]] = None,
+    loaded: Optional[List[ManifestLoadResult]] = None,
+) -> dict:
     """Handle ivy/modelSummaryTable request.
 
     Returns a flat summary table with one row per action and aggregated
-    totals for requirements, state variables, and RFC coverage.
+    totals for requirements, state variables, and RFC coverage. Every total
+    counts the scoped set: the actions left after the scope and protocol
+    filters, before ``limit`` and the response-size cap.
+
+    Each row credits its own action's requirements by the totals' rule: an id that
+    the manifests on disk list, the protocol's or with no protocol all of them, and
+    that one of those requirements tags exactly, ``require true`` demoted. Over the
+    scoped set, before ``limit`` and the size cap, the union of the rows'
+    ``rfcTagsCovered`` is the totals' covered set; rows never sum (an id two actions
+    check counts once).
+
+    Args:
+        server: The server whose requirement graph is read.
+        params: The request's scope, protocol filter and limit.
+        unread: Given to ``load_manifests`` when manifests are read: it gains the
+            error of each folder that could not be searched.
+        loaded: When given, gains what the read of each manifest gave: the
+            protocol's, or every one when the call is scoped to no protocol. None
+            is read when no action is in scope.
     """
     _not_ready = {
         "rows": [],
@@ -410,6 +527,8 @@ def handle_model_summary_table(server: IvyServerProtocol, params: dict) -> dict:
         scope_info = _resolve_scope(graph, params)
         rows: List[dict] = []
         total_reqs = 0
+        scoped_reqs: List[RequirementNode] = []
+        scoped_var_ids: Set[str] = set()
 
         # C2/H1: Apply scope and protocol filtering
         actions_to_iter = dict(snap.actions)
@@ -418,8 +537,19 @@ def handle_model_summary_table(server: IvyServerProtocol, params: dict) -> dict:
             actions_to_iter, params.get("protocolFilter")
         )
 
+        # Checked before any manifest read: find_manifests falls back to every
+        # manifest when protocol-testing/<p>/ does not exist.
+        protocol_ids: Set[str] = (
+            _listed_requirement_ids(
+                server, snap, _summary_protocol(params), unread, loaded
+            )
+            if actions_to_iter
+            else set()
+        )
+
         for action_id, action_node in actions_to_iter.items():
             reqs = snap.get_requirements_for_action(action_id)
+            scoped_reqs.extend(reqs)
             before_reqs = [r for r in reqs if r.mixin_kind == "before"]
             after_reqs = [r for r in reqs if r.mixin_kind == "after"]
 
@@ -430,23 +560,25 @@ def handle_model_summary_table(server: IvyServerProtocol, params: dict) -> dict:
             assume_count = sum(1 for r in reqs if r.kind == "assume")
             assert_count = sum(1 for r in reqs if r.kind == "assert")
 
-            rfc_tags: Set[str] = set()
-            for r in reqs:
-                rfc_tags.update(r.bracket_tags)
+            credited = _covered_exact_ids(reqs, protocol_ids)
 
             vars_read_ids: Set[str] = set()
             for r in reqs:
                 for sv in snap.get_state_vars_read_by(r.id):
                     vars_read_ids.add(sv.id)
             vars_written = snap.get_state_vars_written_by_action(action_id)
+            scoped_var_ids |= vars_read_ids
+            scoped_var_ids.update(sv.id for sv in vars_written)
 
-            direction = _classify_direction(action_id, scope_info)
+            # A test scope names its actions bare.
+            direction = _classify_direction(action_node.qualified_name, scope_info)
 
             total_reqs += len(reqs)
             rows.append(
                 {
                     "actionName": action_node.name,
                     "qualifiedName": action_node.qualified_name,
+                    "protocol": action_node.protocol,
                     "file": action_node.file,
                     "line": action_node.line,
                     "direction": direction,
@@ -459,20 +591,20 @@ def handle_model_summary_table(server: IvyServerProtocol, params: dict) -> dict:
                     "totalRequirements": len(reqs),
                     "stateVarsRead": len(vars_read_ids),
                     "stateVarsWritten": len(vars_written),
-                    "rfcTagsCovered": sorted(rfc_tags),
-                    "rfcCoverageCount": len(rfc_tags),
+                    "rfcTagsCovered": sorted(credited),
+                    "rfcCoverageCount": len(credited),
                 }
             )
 
-        coverage = snap.get_coverage_stats()
+        rfc_covered, rfc_total = _scoped_rfc_pair(protocol_ids, scoped_reqs)
         result = {
             "rows": rows,
             "totals": {
-                "actions": len(snap.actions),
+                "actions": len(actions_to_iter),
                 "requirements": total_reqs,
-                "stateVars": len(snap.state_vars),
-                "rfcTagsCovered": coverage.get("covered", 0),
-                "rfcTagsTotal": coverage.get("total", 0),
+                "stateVars": len(scoped_var_ids),
+                "rfcTagsCovered": rfc_covered,
+                "rfcTagsTotal": rfc_total,
             },
             "scopeInfo": {
                 "testFile": scope_info.get("testFile"),
@@ -484,7 +616,8 @@ def handle_model_summary_table(server: IvyServerProtocol, params: dict) -> dict:
             (time.monotonic() - t0) * 1000,
             (t_snap - t0) * 1000,
         )
-        return _cap_response(result, "rows")
+        # Under the key the MCP layer's limit cut uses, so one list has one total.
+        return cap_response(result, "rows", total_key="total")
     except Exception as exc:
         logger.exception("handle_model_summary_table failed")
         _not_ready["error"] = f"{type(exc).__name__}: {exc}"

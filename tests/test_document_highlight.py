@@ -1,14 +1,6 @@
 """Tests for textDocument/documentHighlight feature."""
 
-import sys
-from pathlib import Path
-
-import pytest
 from lsprotocol.types import DocumentHighlightKind, Position
-
-IVY_ROOT = Path(__file__).resolve().parent.parent
-if str(IVY_ROOT) not in sys.path:
-    sys.path.insert(0, str(IVY_ROOT))
 
 
 class TestDocumentHighlightImport:

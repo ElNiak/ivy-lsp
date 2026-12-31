@@ -3,9 +3,10 @@
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-import pytest
+import ivy  # noqa: F401
 
 from ivy_lsp.core.analysis.light_mode_extractor import extract_exports_imports_light
+from ivy_lsp.core.analysis.requirement_extractor import extract_exports_imports_full
 from ivy_lsp.core.analysis.test_scope import ExportImportInfo
 
 
@@ -137,6 +138,21 @@ class TestLightModeExportExtraction:
         assert info.imports == ["tls.handshake", "quic.connection"]
         assert info.file == "/test.ivy"
 
+    def test_keyword_after_export_form(self):
+        source = (
+            "#lang ivy1.7\n"
+            "type t\n"
+            "export action quic.send(x:t)\n"
+            "import action tls.handshake(x:t)\n"
+            "export action _finalize = {\n"
+            "}\n"
+        )
+        info = extract_exports_imports_light(source, "/test.ivy")
+        assert info.exports == ["quic.send", "_finalize"]
+        assert info.export_lines == {"quic.send": 2, "_finalize": 4}
+        assert info.imports == ["tls.handshake"]
+        assert info.import_lines == {"tls.handshake": 3}
+
 
 # ---------------------------------------------------------------------------
 # Fake ivy.ivy_ast types for isinstance dispatch (full-mode tests)
@@ -168,9 +184,11 @@ class _FakeImportDef:
     pass
 
 
-def _make_lineno(line: int) -> SimpleNamespace:
-    """Create a fake lineno with 1-based .line attribute."""
-    return SimpleNamespace(line=line)
+def _make_lineno(line: int, filename=None) -> SimpleNamespace:
+    """Create a fake lineno with 1-based .line and an optional .filename."""
+    if filename is None:
+        return SimpleNamespace(line=line)
+    return SimpleNamespace(line=line, filename=filename)
 
 
 def _make_fake_ia_module() -> SimpleNamespace:
@@ -227,7 +245,6 @@ def _make_import_decl(names_and_lines):
 # Full-mode AST-based export/import extraction tests
 # ---------------------------------------------------------------------------
 
-from ivy_lsp.core.analysis.requirement_extractor import extract_exports_imports_full
 
 FILEPATH = "/test/file.ivy"
 
@@ -395,3 +412,105 @@ class TestFullModeExportExtraction:
 
         assert info.exports == ["quic.send"]
         assert info.export_lines["quic.send"] == 0
+
+
+class TestFullModeRowsHoldTheFilesOwnDeclarations:
+    """A row lists only the declarations located in its own file."""
+
+    def test_an_export_located_in_another_file_is_dropped(self):
+        own = _make_export_decl([("quic.send", 5)])
+        own.lineno = _make_lineno(5, filename=FILEPATH)
+        foreign = _make_export_decl([("base.recv", 9)])
+        foreign.lineno = _make_lineno(9, filename="/test/base.ivy")
+        ast_obj = SimpleNamespace(decls=[foreign, own])
+
+        with _patch_ivy_ast_for_exports():
+            info = extract_exports_imports_full(ast_obj, FILEPATH, "")
+
+        assert info.exports == ["quic.send"]
+        assert info.export_lines == {"quic.send": 4}
+
+    def test_an_import_located_in_another_file_is_dropped(self):
+        own = _make_import_decl([("tls.handshake", 3)])
+        own.lineno = _make_lineno(3, filename=FILEPATH)
+        foreign = _make_import_decl([("base.show", 7)])
+        foreign.lineno = _make_lineno(7, filename="/test/base.ivy")
+        ast_obj = SimpleNamespace(decls=[own, foreign])
+
+        with _patch_ivy_ast_for_exports():
+            info = extract_exports_imports_full(ast_obj, FILEPATH, "")
+
+        assert info.imports == ["tls.handshake"]
+        assert info.import_lines == {"tls.handshake": 2}
+
+    def test_a_declaration_without_a_filename_is_kept(self):
+        decl = _make_export_decl([("quic.send", 5)])
+        assert not hasattr(decl.lineno, "filename")
+        ast_obj = SimpleNamespace(decls=[decl])
+
+        with _patch_ivy_ast_for_exports():
+            info = extract_exports_imports_full(ast_obj, FILEPATH, "")
+
+        assert info.exports == ["quic.send"]
+
+
+_BASE_WITH_MODULE = (
+    "#lang ivy1.7\n"
+    "\n"
+    "type t\n"
+    "\n"
+    "module m = {\n"
+    "    import action show(x:t)\n"
+    "}\n"
+    "\n"
+    "export action foo(x:t) = {\n"
+    "}\n"
+)
+
+_MAIN_INSTANTIATING = (
+    "#lang ivy1.7\n"
+    "\n"
+    "include base\n"
+    "\n"
+    "instance c : m\n"
+    "\n"
+    "export action bar(x:t) = {\n"
+    "}\n"
+)
+
+
+class TestFullModeRowsFromTheRealParser:
+    """The rule on real parses: included exports go, instance expansions stay."""
+
+    def _row(self, root):
+        from ivy_lsp.core.parsing.parser_session import IvyParserWrapper
+
+        (root / "base.ivy").write_text(_BASE_WITH_MODULE)
+        main = root / "main.ivy"
+        main.write_text(_MAIN_INSTANTIATING)
+        parsed = IvyParserWrapper().parse(_MAIN_INSTANTIATING, filename=str(main))
+        assert parsed.success and parsed.ast is not None
+        return extract_exports_imports_full(parsed.ast, str(main), _MAIN_INSTANTIATING)
+
+    def test_an_included_files_export_is_not_in_the_row(self, tmp_path):
+        info = self._row(tmp_path)
+
+        assert info.exports == ["bar"]
+        assert info.export_lines == {"bar": 6}
+
+    def test_an_instance_expansion_stays_at_the_instance_line(self, tmp_path):
+        info = self._row(tmp_path)
+
+        assert info.imports == ["c.show"]
+        assert info.import_lines == {"c.show": 4}
+
+    def test_the_row_is_the_same_under_a_symlinked_root(self, tmp_path):
+        real = tmp_path / "real"
+        real.mkdir()
+        link = tmp_path / "link"
+        link.symlink_to(real, target_is_directory=True)
+
+        info = self._row(link)
+
+        assert info.exports == ["bar"]
+        assert info.imports == ["c.show"]

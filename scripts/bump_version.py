@@ -25,7 +25,7 @@ VERSION_FILES = [
         '__version__ = "{version}"',
     ),
     (
-        "tests/test_task_1_1_scaffolding.py",
+        "tests/test_package_and_entry_point.py",
         "regex",
         r'ivy_lsp\.__version__\s*==\s*"[^"]+"',
         'ivy_lsp.__version__ == "{version}"',

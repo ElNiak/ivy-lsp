@@ -1,9 +1,5 @@
 """Tests for WorkspaceContext.detect_only / load_indexes split."""
 
-import os
-
-import pytest
-
 from ivy_lsp.core.workspace.context import WorkspaceContext
 
 
@@ -53,7 +49,7 @@ class TestLoadIndexes:
 
 
 class TestLoadEquivalence:
-    """WorkspaceContext.load() should produce the same result as detect_only + load_indexes."""
+    """WorkspaceContext.load() gives the same result as detect_only + load_indexes."""
 
     def test_load_matches_detect_plus_indexes(self, tmp_path):
         ctx_load = WorkspaceContext.load(str(tmp_path))

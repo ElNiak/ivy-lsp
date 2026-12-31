@@ -7,15 +7,37 @@ instead of maintaining their own data structures.
 
 from __future__ import annotations
 
+import copy
+import os
 import threading
 from collections import defaultdict
-from typing import Any, Dict, List, Optional, Set, Tuple, Type
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Type
 
 from ivy_lsp.core.semantic.edges import SemanticEdgeType
+from ivy_lsp.infra.utils.path_normalize import PathResolver
+from ivy_lsp.infra.utils.serialization import StalePickleFormat
 
 # ---------------------------------------------------------------------------
 # Model
 # ---------------------------------------------------------------------------
+
+# The format a stored model is pickled at. __setstate__ rejects a pickle with
+# no stamp or another one instead of upgrading it. An index of another
+# INDEX_FORMAT_VERSION is refused whole before its pickles are read, so this
+# guard meets only a model pickle that sits beside a manifest of this engine's
+# format without having been written at it.
+#
+# 2: every file, and the file part of every id and edge end, is relative to the
+# protocol directory; a model pickled at 1 names the absolute paths of the
+# checkout that built it.
+#
+# 3: the row of a line's RFC tags has the id ``file:line:tags``; in a model pickled at 2
+# it ends in ``:0``, as the id of a requirement on that line now does, so one of the two
+# would take the other's place in a model that holds both.
+#
+# 4: the row of a line's RFC tags says what its verdict on the line was read from, and
+# has a place for the predicate's normal form; one pickled at 3 has neither.
+SEMANTIC_MODEL_FORMAT = 4
 
 
 class SemanticModel:
@@ -31,6 +53,7 @@ class SemanticModel:
     def __init__(self) -> None:
         """Initialize empty node/edge stores with a reentrant lock."""
         self._lock = threading.RLock()
+        self._format: int = SEMANTIC_MODEL_FORMAT
 
         # Primary storage
         self._nodes: Dict[str, Any] = {}
@@ -49,18 +72,45 @@ class SemanticModel:
             list
         )
 
+        # What each file's rows were last made from, as (kind, digest): "text"
+        # for a digest of the text an analysis read, "bytes" for a stored
+        # index's digest of the file it was built from.
+        self._row_texts: Dict[str, Tuple[str, str]] = {}
+
     # -- Pickle support (shared cache) ------------------------------------
 
     def __getstate__(self) -> dict:
-        """Strip the unpicklable RLock before serialization."""
+        """Strip the unpicklable RLock, and the row-text record, before serialization.
+
+        A stored index's rows are vouched for by its manifest instead, so a
+        stored model carries no record of its own.
+        """
         state = self.__dict__.copy()
         del state["_lock"]
+        state.pop("_row_texts", None)
         return state
 
     def __setstate__(self, state: dict) -> None:
-        """Rebuild the RLock after deserialization."""
+        """Rebuild the RLock, and an empty row-text record, after deserialization.
+
+        Rejects a state whose ``_format`` is missing or is not
+        ``SEMANTIC_MODEL_FORMAT``, as ``RequirementGraph.__setstate__`` does,
+        before any of it is applied. The caller (``_load_pickle`` in
+        ``workspace/context.py``) quarantines the file, names it ``stale`` and
+        returns ``None``, so the model is rebuilt, never upgraded in place.
+
+        Raises:
+            StalePickleFormat: If the state's format stamp is missing or
+                different.
+        """
+        if state.get("_format") != SEMANTIC_MODEL_FORMAT:
+            raise StalePickleFormat(
+                "Stale SemanticModel pickle format: expected "
+                f"{SEMANTIC_MODEL_FORMAT!r}, got {state.get('_format')!r}"
+            )
         self.__dict__.update(state)
         self._lock = threading.RLock()
+        self._row_texts = {}
 
     # -- Name index helpers (caller must hold _lock) -------------------------
 
@@ -75,6 +125,20 @@ class SemanticModel:
         existing = self._nodes_by_name.get(name, [])
         self._nodes_by_name[name] = [n for n in existing if n.id != node_id] + [node]
 
+    def _forget_replaced(
+        self, node_id: str, old_node: Any, name: Optional[str]
+    ) -> None:
+        """Drop a replaced node's by-type entry, and its name entry if renamed.
+
+        IMPORTANT: Caller MUST hold ``self._lock`` before invoking.
+        """
+        old_type_dict = self._nodes_by_type.get(type(old_node))
+        if old_type_dict:
+            old_type_dict.pop(node_id, None)
+        old_name = getattr(old_node, "name", None)
+        if old_name and old_name != name:
+            self._unindex_name(old_name, node_id)
+
     @property
     def files(self) -> Set[str]:
         """All files with nodes in the model."""
@@ -84,15 +148,20 @@ class SemanticModel:
     # -- Mutation -----------------------------------------------------------
 
     def add_node(self, node: Any) -> None:
-        """Add or replace a node in the model."""
+        """Add or replace a node in the model.
+
+        A replaced node leaves no by-type entry, nor a name entry when the new
+        node's name differs.
+
+        Args:
+            node: The node to store under its ``id``.
+        """
         node_id = node.id
         name = getattr(node, "name", None)
         with self._lock:
             old_node = self._nodes.get(node_id)
             if old_node is not None:
-                old_name = getattr(old_node, "name", None)
-                if old_name and old_name != name:
-                    self._unindex_name(old_name, node_id)
+                self._forget_replaced(node_id, old_node, name)
             self._nodes[node_id] = node
             self._nodes_by_type[type(node)][node_id] = node
             if name:
@@ -120,6 +189,7 @@ class SemanticModel:
     def remove_file(self, filepath: str) -> None:
         """Remove all nodes and edges originating from *filepath*."""
         with self._lock:
+            self._row_texts.pop(filepath, None)
             node_ids = set(self._nodes_by_file.pop(filepath, set()))
             if not node_ids:
                 return
@@ -160,16 +230,27 @@ class SemanticModel:
         nodes: List[Any],
         edges: List[Tuple[str, SemanticEdgeType, str]],
         tier: str,
+        text_digest: Optional[str] = None,
     ) -> None:
         """Atomically replace nodes/edges for *filepath* at *tier*.
 
         Preserves data from other tiers for the same file.  Higher tiers
         overwrite lower-tier data for the same node id.
+
+        Args:
+            filepath: The file the rows belong to.
+            nodes: The file's nodes at *tier*.
+            edges: The edges those nodes start.
+            tier: ``"tier1"``, ``"tier2"`` or ``"tier3"``.
+            text_digest: The digest of the text the rows were made from, if
+                known; it becomes the file's row-text record.
         """
         tier_rank = {"tier1": 1, "tier2": 2, "tier3": 3}
         new_rank = tier_rank.get(tier, 0)
 
         with self._lock:
+            if text_digest is not None:
+                self._row_texts[filepath] = ("text", text_digest)
             # Collect ids to remove: same file, same or lower tier
             old_ids = set(self._nodes_by_file.get(filepath, set()))
             ids_to_remove: Set[str] = set()
@@ -227,12 +308,7 @@ class SemanticModel:
                 name = getattr(node, "name", None)
                 old_node = self._nodes.get(nid)
                 if old_node is not None:
-                    old_type_dict = self._nodes_by_type.get(type(old_node))
-                    if old_type_dict:
-                        old_type_dict.pop(nid, None)
-                    old_name = getattr(old_node, "name", None)
-                    if old_name and old_name != name:
-                        self._unindex_name(old_name, nid)
+                    self._forget_replaced(nid, old_node, name)
                 self._nodes[nid] = node
                 self._nodes_by_type[type(node)][nid] = node
                 self._nodes_by_file[filepath].add(nid)
@@ -248,6 +324,28 @@ class SemanticModel:
                     self._outgoing[src].append((etype, dst))
                     self._incoming[dst].append((etype, src))
             self._version += 1
+
+    def note_stored_rows(self, digests: Dict[str, str]) -> None:
+        """Record which file text a stored index made each file's rows from.
+
+        A file whose rows an analysis has already written keeps that record.
+
+        Args:
+            digests: File path -> the stored index's digest of the file's bytes.
+        """
+        with self._lock:
+            for filepath, digest in digests.items():
+                self._row_texts.setdefault(filepath, ("bytes", digest))
+
+    def row_texts(self) -> Dict[str, Tuple[str, str]]:
+        """Return what each file's rows were last made from, as (kind, digest).
+
+        The kind is ``"text"`` for a digest of the analysed text and ``"bytes"``
+        for a stored index's digest of the file's bytes. A file whose rows no
+        analysis or stored index vouched for is absent.
+        """
+        with self._lock:
+            return dict(self._row_texts)
 
     def _rebuild_adjacency(self) -> None:
         """Rebuild adjacency indices from the edge list.
@@ -265,12 +363,15 @@ class SemanticModel:
         """Merge all nodes and edges from *other* into this model.
 
         Used to combine per-protocol SemanticModels (from offline indexes)
-        into a single workspace-wide model for the MCP server.
+        into a single workspace-wide model. A stored model is merged through
+        :meth:`placed_in`: its own paths are relative to its protocol, so two
+        protocols' files of one name would be one file.
 
         Both ``add_node`` and ``add_edge`` are idempotent, so merging
         the same model twice is safe.  If two protocols produce nodes
         with the same ``id``, the last merge wins (consistent with
-        ``add_node`` replace semantics).
+        ``add_node`` replace semantics): the replaced node leaves no by-type
+        entry, nor an entry under its old name when the new node's name differs.
 
         Note: ``other._lock`` is NOT acquired — the caller must ensure
         ``other`` is not being concurrently mutated (e.g. a deserialized
@@ -280,6 +381,10 @@ class SemanticModel:
             # Inline node/edge insertion (avoids per-item lock re-acquisition)
             for node in other._nodes.values():
                 node_id = node.id
+                name = getattr(node, "name", None)
+                old_node = self._nodes.get(node_id)
+                if old_node is not None:
+                    self._forget_replaced(node_id, old_node, name)
                 self._nodes[node_id] = node
                 self._nodes_by_type[type(node)][node_id] = node
                 file_attr = getattr(node, "file", None)
@@ -288,7 +393,6 @@ class SemanticModel:
                 tier = getattr(node, "tier", None)
                 if tier:
                     self._node_tiers[node_id] = tier
-                name = getattr(node, "name", None)
                 if name:
                     self._index_name(name, node_id, node)
             # Copy edges
@@ -299,6 +403,68 @@ class SemanticModel:
                     self._outgoing[src].append((etype, dst))
                     self._incoming[dst].append((etype, src))
             self._version += 1
+
+    # -- The two forms of a path --------------------------------------------
+
+    def relative_to(self, protocol_dir: str) -> "SemanticModel":
+        """Return a copy whose paths are relative to *protocol_dir*.
+
+        The form a stored index holds, and the only one that is written: a
+        node's file, the file part of its id, and both ends of an edge. A node
+        with no file, such as an RFC requirement, keeps its id. This model and
+        its nodes are not changed.
+
+        Args:
+            protocol_dir: The protocol directory, named as the model's files
+                name it.
+
+        Returns:
+            The copy. A file outside *protocol_dir* is named through ``..``.
+        """
+        return self._with_files(lambda path: os.path.relpath(path, protocol_dir))
+
+    def placed_in(self, protocol_dir: str) -> "SemanticModel":
+        """Return a copy of a stored model whose paths are the files' real ones.
+
+        The inverse of :meth:`relative_to`, and what a merge takes: a stored
+        model says where a file lies in its protocol, and the reader says where
+        the protocol lies now. A link is followed, so a row's file reads as the
+        index names it and as every event does.
+
+        Args:
+            protocol_dir: The absolute protocol directory, as the reader names it.
+
+        Returns:
+            The copy. The stored model stays relative.
+        """
+        return self._with_files(PathResolver(protocol_dir).to_absolute)
+
+    def _with_files(self, name_of: Callable[[str], str]) -> "SemanticModel":
+        # A copy of the model, every node copied, each file renamed by *name_of*.
+        # ``RfcAnnotation.node_id``, a linked node's id, is copied as it is: no
+        # code fills it.
+        twin = SemanticModel()
+        names: Dict[str, str] = {}
+        ids: Dict[str, str] = {}
+        with self._lock:
+            for old_id, node in self._nodes.items():
+                node = copy.copy(node)
+                file = getattr(node, "file", None)
+                if file:
+                    if file not in names:
+                        names[file] = name_of(file)
+                    # The id opens with the file; a file's name may hold a colon.
+                    if old_id.startswith(f"{file}:"):
+                        node.id = names[file] + old_id[len(file) :]
+                    node.file = names[file]
+                ids[old_id] = node.id
+                twin.add_node(node)
+            for source, targets in self._outgoing.items():
+                for edge_type, target in targets:
+                    twin.add_edge(
+                        ids.get(source, source), edge_type, ids.get(target, target)
+                    )
+        return twin
 
     # -- Queries ------------------------------------------------------------
 
@@ -322,6 +488,15 @@ class SemanticModel:
         """Return all nodes with the given name (O(1) lookup)."""
         with self._lock:
             return list(self._nodes_by_name.get(name, []))
+
+    def name_index(self) -> Dict[str, List[Any]]:
+        """Return a copy of the name index: each name with the nodes that carry it.
+
+        The copy is taken under the lock, so a caller iterating it never meets
+        a concurrent write.
+        """
+        with self._lock:
+            return {name: list(nodes) for name, nodes in self._nodes_by_name.items()}
 
     def get_nodes_in_file(self, filepath: str) -> List[Any]:
         """Return all nodes defined in *filepath*."""
@@ -358,45 +533,3 @@ class SemanticModel:
         """Return total number of edges."""
         with self._lock:
             return len(self._edges)
-
-    # -- Domain query methods (RequirementGraph compatibility) -----------------
-
-    def get_requirements_for_action(self, action_id: str) -> List[Any]:
-        """Get all requirement nodes constraining an action via CONSTRAINS edges."""
-        with self._lock:
-            incoming = self._incoming.get(action_id, [])
-            return [
-                self._nodes[src]
-                for et, src in incoming
-                if et == SemanticEdgeType.CONSTRAINS and src in self._nodes
-            ]
-
-    def get_state_vars_read_by(self, node_id: str) -> List[Any]:
-        """Get state variable nodes read by a requirement/property via READS edges."""
-        with self._lock:
-            outgoing = self._outgoing.get(node_id, [])
-            return [
-                self._nodes[tgt]
-                for et, tgt in outgoing
-                if et == SemanticEdgeType.READS and tgt in self._nodes
-            ]
-
-    def get_coverage_stats(self) -> Dict[str, Any]:
-        """Get RFC coverage statistics from the semantic graph."""
-        from ivy_lsp.core.analysis.requirement_graph import RequirementNode
-
-        with self._lock:
-            reqs = list(self._nodes_by_type.get(RequirementNode, {}).values())
-            covered = [
-                r
-                for r in reqs
-                if any(
-                    et == SemanticEdgeType.COVERS
-                    for et, _ in self._outgoing.get(r.id, [])
-                )
-            ]
-            return {
-                "total_requirements": len(reqs),
-                "covered": len(covered),
-                "uncovered": len(reqs) - len(covered),
-            }

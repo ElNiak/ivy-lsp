@@ -14,13 +14,13 @@ from lsprotocol import types as lsp
 
 from ivy_lsp.core.analysis.requirement_graph import (
     ActionNode,
-    EdgeType,
     RequirementGraph,
     StateVarNode,
 )
 from ivy_lsp.core.coverage_hints import compute_coverage_hints
 from ivy_lsp.core.diagnostics.codes import DIAGNOSTIC_REGISTRY
 from ivy_lsp.core.diagnostics.rich_diagnostic import IvyDiagnostic
+from tests.helpers.state_writes import add_write
 
 pytestmark = pytest.mark.unit
 
@@ -28,28 +28,30 @@ FILEPATH = "/fake/migration_test.ivy"
 
 
 def _make_graph_with_unguarded_action() -> RequirementGraph:
-    """Graph: action 'send' writes 'sent_pkt' (unguarded). Triggers emit path 2b."""
+    """Graph: action 'send' writes 'sent_pkt' (unguarded). Triggers emit path 2a."""
     g = RequirementGraph()
     g.add_action(
         ActionNode(
-            id="send",
+            id="/send",
             name="send",
             qualified_name="send",
             file=FILEPATH,
             line=10,
+            protocol="",
         )
     )
     g.add_state_var(
         StateVarNode(
-            id="sent_pkt",
+            id="/sent_pkt",
             name="sent_pkt",
             qualified_name="sent_pkt",
             file=FILEPATH,
             line=5,
             is_relation=True,
+            protocol="",
         )
     )
-    g.add_edge(f"{FILEPATH}:12:write:sent_pkt", EdgeType.WRITES, "sent_pkt")
+    add_write(g, "/send", "/sent_pkt", FILEPATH, 12)
     return g
 
 

@@ -1,0 +1,210 @@
+{
+  "about": [
+    "Where a record keeps a file: the cases the hooks' placing helper (lib/workflow_state/workspace_file.py) and the engine's mirror (ivy_lsp/mcp/tools/workspace_file.py) are both held to.",
+    "Each repository keeps a copy of this file under tests/fixtures/, its suite reads its own, and the plugin's tests/test_workspace_file_parity.py holds the two copies byte-equal.",
+    "A case builds 'tree' (a path ending in '/' is a directory, any other a file) and 'links' (link -> target) under a fresh temporary directory, then places 'given' from 'root'. '{tmp}' stands for that directory; a root of null or '' is no Workspace root.",
+    "'stored' is the form written, 'candidate' the candidate that named something (1 as given, 2 from the last protocol-testing/ segment, 3 protocol-testing/ plus the path; null when none did), 'note' what the writer tells the asker (null when the stored form is the given one)."
+  ],
+  "cases": [
+    {
+      "name": "a Workspace-root-relative path is kept as given",
+      "tree": ["ws/protocol-testing/bgp/bgp_stack/a.ivy"],
+      "links": {},
+      "root": "ws",
+      "given": "protocol-testing/bgp/bgp_stack/a.ivy",
+      "stored": "protocol-testing/bgp/bgp_stack/a.ivy",
+      "candidate": 1,
+      "note": null
+    },
+    {
+      "name": "a PANTHER-root-relative path is placed from its protocol-testing segment",
+      "tree": ["ws/protocol-testing/bgp/bgp_stack/a.ivy"],
+      "links": {},
+      "root": "ws",
+      "given": "panther/plugins/services/testers/panther_ivy/protocol-testing/bgp/bgp_stack/a.ivy",
+      "stored": "protocol-testing/bgp/bgp_stack/a.ivy",
+      "candidate": 2,
+      "note": "placed from 'panther/plugins/services/testers/panther_ivy/protocol-testing/bgp/bgp_stack/a.ivy' as 'protocol-testing/bgp/bgp_stack/a.ivy'"
+    },
+    {
+      "name": "a protocol-relative path is placed under protocol-testing",
+      "tree": ["ws/protocol-testing/bgp/bgp_stack/a.ivy"],
+      "links": {},
+      "root": "ws",
+      "given": "bgp/bgp_stack/a.ivy",
+      "stored": "protocol-testing/bgp/bgp_stack/a.ivy",
+      "candidate": 3,
+      "note": "placed from 'bgp/bgp_stack/a.ivy' as 'protocol-testing/bgp/bgp_stack/a.ivy'"
+    },
+    {
+      "name": "an absolute path under the root is stored relative to it",
+      "tree": ["ws/protocol-testing/bgp/bgp_stack/a.ivy"],
+      "links": {},
+      "root": "ws",
+      "given": "{tmp}/ws/protocol-testing/bgp/bgp_stack/a.ivy",
+      "stored": "protocol-testing/bgp/bgp_stack/a.ivy",
+      "candidate": 1,
+      "note": "placed from '{tmp}/ws/protocol-testing/bgp/bgp_stack/a.ivy' as 'protocol-testing/bgp/bgp_stack/a.ivy'"
+    },
+    {
+      "name": "an absolute path outside the root stays absolute",
+      "tree": ["ws/protocol-testing/", "outputs/run-1/"],
+      "links": {},
+      "root": "ws",
+      "given": "{tmp}/outputs/run-1",
+      "stored": "{tmp}/outputs/run-1",
+      "candidate": 1,
+      "note": null
+    },
+    {
+      "name": "a sibling whose name begins with the root's name lies outside it",
+      "tree": ["ws/protocol-testing/", "ws2/protocol-testing/bgp/a.ivy"],
+      "links": {},
+      "root": "ws",
+      "given": "{tmp}/ws2/protocol-testing/bgp/a.ivy",
+      "stored": "{tmp}/ws2/protocol-testing/bgp/a.ivy",
+      "candidate": 1,
+      "note": null
+    },
+    {
+      "name": "a file under the root but outside protocol-testing is root-relative",
+      "tree": ["ws/protocol-testing/", "ws/ivy/include/1.7/network_implementation.ivy"],
+      "links": {},
+      "root": "ws",
+      "given": "ivy/include/1.7/network_implementation.ivy",
+      "stored": "ivy/include/1.7/network_implementation.ivy",
+      "candidate": 1,
+      "note": null
+    },
+    {
+      "name": "a plugin source under the root's submodules is root-relative",
+      "tree": ["ws/protocol-testing/", "ws/submodules/panther-ivy-plugin/plugins/panther-ivy-plugin/hooks/scripts/record/askuserquestion.py"],
+      "links": {},
+      "root": "ws",
+      "given": "submodules/panther-ivy-plugin/plugins/panther-ivy-plugin/hooks/scripts/record/askuserquestion.py",
+      "stored": "submodules/panther-ivy-plugin/plugins/panther-ivy-plugin/hooks/scripts/record/askuserquestion.py",
+      "candidate": 1,
+      "note": null
+    },
+    {
+      "name": "a directory under the root is placed like a file",
+      "tree": ["ws/protocol-testing/bgp/"],
+      "links": {},
+      "root": "ws",
+      "given": "protocol-testing/bgp",
+      "stored": "protocol-testing/bgp",
+      "candidate": 1,
+      "note": null
+    },
+    {
+      "name": "a path naming nothing is written as given",
+      "tree": ["ws/protocol-testing/bgp/"],
+      "links": {},
+      "root": "ws",
+      "given": "bgp/bgp_stack/gone.ivy",
+      "stored": "bgp/bgp_stack/gone.ivy",
+      "candidate": null,
+      "note": "not placed: no file at 'bgp/bgp_stack/gone.ivy', as given or from protocol-testing/"
+    },
+    {
+      "name": "a symlinked spelling under the root is stored by the file it resolves to",
+      "tree": ["ws/protocol-testing/bgp/bgp_stack/a.ivy"],
+      "links": {"ws/alias": "ws/protocol-testing"},
+      "root": "ws",
+      "given": "alias/bgp/bgp_stack/a.ivy",
+      "stored": "protocol-testing/bgp/bgp_stack/a.ivy",
+      "candidate": 1,
+      "note": "placed from 'alias/bgp/bgp_stack/a.ivy' as 'protocol-testing/bgp/bgp_stack/a.ivy'"
+    },
+    {
+      "name": "a link under the root to a tree outside it keeps its spelling under the root",
+      "tree": ["ws/", "store/protocol-testing/bgp/a.ivy"],
+      "links": {"ws/protocol-testing": "store/protocol-testing"},
+      "root": "ws",
+      "given": "bgp/a.ivy",
+      "stored": "protocol-testing/bgp/a.ivy",
+      "candidate": 3,
+      "note": "placed from 'bgp/a.ivy' as 'protocol-testing/bgp/a.ivy'"
+    },
+    {
+      "name": "a dot-dot spelling is stored normalised",
+      "tree": ["ws/protocol-testing/bgp/bgp_stack/a.ivy"],
+      "links": {},
+      "root": "ws",
+      "given": "protocol-testing/bgp/../bgp/bgp_stack/a.ivy",
+      "stored": "protocol-testing/bgp/bgp_stack/a.ivy",
+      "candidate": 1,
+      "note": "placed from 'protocol-testing/bgp/../bgp/bgp_stack/a.ivy' as 'protocol-testing/bgp/bgp_stack/a.ivy'"
+    },
+    {
+      "name": "another checkout's absolute path naming nothing here is placed from its segment",
+      "tree": ["ws/protocol-testing/bgp/bgp_stack/a.ivy"],
+      "links": {},
+      "root": "ws",
+      "given": "{tmp}/elsewhere/panther_ivy/protocol-testing/bgp/bgp_stack/a.ivy",
+      "stored": "protocol-testing/bgp/bgp_stack/a.ivy",
+      "candidate": 2,
+      "note": "placed from '{tmp}/elsewhere/panther_ivy/protocol-testing/bgp/bgp_stack/a.ivy' as 'protocol-testing/bgp/bgp_stack/a.ivy'"
+    },
+    {
+      "name": "the last protocol-testing segment is the one taken",
+      "tree": ["ws/protocol-testing/bgp/bgp_stack/a.ivy"],
+      "links": {},
+      "root": "ws",
+      "given": "protocol-testing/old/protocol-testing/bgp/bgp_stack/a.ivy",
+      "stored": "protocol-testing/bgp/bgp_stack/a.ivy",
+      "candidate": 2,
+      "note": "placed from 'protocol-testing/old/protocol-testing/bgp/bgp_stack/a.ivy' as 'protocol-testing/bgp/bgp_stack/a.ivy'"
+    },
+    {
+      "name": "protocol-testing inside a longer name is no segment",
+      "tree": ["ws/protocol-testing/bgp/bgp_stack/a.ivy"],
+      "links": {},
+      "root": "ws",
+      "given": "my-protocol-testing/bgp/bgp_stack/a.ivy",
+      "stored": "my-protocol-testing/bgp/bgp_stack/a.ivy",
+      "candidate": null,
+      "note": "not placed: no file at 'my-protocol-testing/bgp/bgp_stack/a.ivy', as given or from protocol-testing/"
+    },
+    {
+      "name": "under a protocol directory as the root a path relative to it is kept",
+      "tree": ["ws/protocol-testing/bgp/bgp_stack/a.ivy"],
+      "links": {},
+      "root": "ws/protocol-testing/bgp",
+      "given": "bgp_stack/a.ivy",
+      "stored": "bgp_stack/a.ivy",
+      "candidate": 1,
+      "note": null
+    },
+    {
+      "name": "under a protocol directory as the root a protocol-testing path names nothing",
+      "tree": ["ws/protocol-testing/bgp/bgp_stack/a.ivy"],
+      "links": {},
+      "root": "ws/protocol-testing/bgp",
+      "given": "protocol-testing/bgp/bgp_stack/a.ivy",
+      "stored": "protocol-testing/bgp/bgp_stack/a.ivy",
+      "candidate": null,
+      "note": "not placed: no file at 'protocol-testing/bgp/bgp_stack/a.ivy', as given or from protocol-testing/"
+    },
+    {
+      "name": "no Workspace root places nothing",
+      "tree": ["ws/protocol-testing/bgp/bgp_stack/a.ivy"],
+      "links": {},
+      "root": null,
+      "given": "bgp/bgp_stack/a.ivy",
+      "stored": "bgp/bgp_stack/a.ivy",
+      "candidate": null,
+      "note": "not placed: no Workspace root"
+    },
+    {
+      "name": "an empty root is no root, never the current directory",
+      "tree": ["ws/protocol-testing/bgp/bgp_stack/a.ivy"],
+      "links": {},
+      "root": "",
+      "given": "bgp/bgp_stack/a.ivy",
+      "stored": "bgp/bgp_stack/a.ivy",
+      "candidate": null,
+      "note": "not placed: no Workspace root"
+    }
+  ]
+}

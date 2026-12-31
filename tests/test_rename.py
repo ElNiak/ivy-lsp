@@ -1,14 +1,8 @@
 """Tests for textDocument/rename feature."""
 
-import sys
 from pathlib import Path
 
-import pytest
 from lsprotocol.types import Position
-
-IVY_ROOT = Path(__file__).resolve().parent.parent
-if str(IVY_ROOT) not in sys.path:
-    sys.path.insert(0, str(IVY_ROOT))
 
 
 class TestRenameImport:
@@ -36,9 +30,7 @@ class TestComputeRename:
         lines = source.split("\n")
         filepath = str(tmp_path / "a.ivy")
         # Cursor on "cid" at line 1
-        edit = compute_rename(
-            indexer, filepath, Position(line=1, character=5), lines, "conn_id"
-        )
+        edit = compute_rename(indexer, Position(line=1, character=5), lines, "conn_id")
         assert edit is not None
         # Should have changes for the file
         changes = edit.changes
@@ -66,10 +58,7 @@ class TestComputeRename:
 
         source = "#lang ivy1.7\ntype cid\n"
         lines = source.split("\n")
-        filepath = str(tmp_path / "types.ivy")
-        edit = compute_rename(
-            indexer, filepath, Position(line=1, character=5), lines, "conn_id"
-        )
+        edit = compute_rename(indexer, Position(line=1, character=5), lines, "conn_id")
         assert edit is not None
         assert edit.changes is not None
         # Both files should have edits
@@ -80,9 +69,7 @@ class TestComputeRename:
         from ivy_lsp.lsp.rename import compute_rename
 
         lines = ["#lang ivy1.7", "", "type cid"]
-        edit = compute_rename(
-            None, "", Position(line=1, character=0), lines, "new_name"
-        )
+        edit = compute_rename(None, Position(line=1, character=0), lines, "new_name")
         assert edit is None
 
     def test_rename_no_matches_returns_none(self, tmp_path):
@@ -98,7 +85,7 @@ class TestComputeRename:
         ]
         lines = ["#lang ivy1.7", "type cid"]
         edit = compute_rename(
-            mock_indexer, "", Position(line=1, character=5), lines, "conn_id"
+            mock_indexer, Position(line=1, character=5), lines, "conn_id"
         )
         assert edit is None
 
@@ -118,9 +105,7 @@ class TestComputeRename:
 
         lines = source.split("\n")
         filepath = str(tmp_path / "a.ivy")
-        edit = compute_rename(
-            indexer, filepath, Position(line=1, character=5), lines, "conn_id"
-        )
+        edit = compute_rename(indexer, Position(line=1, character=5), lines, "conn_id")
         file_uri = Path(filepath).as_uri()
         for text_edit in edit.changes[file_uri]:
             assert text_edit.new_text == "conn_id"
@@ -144,7 +129,6 @@ class TestRenameErrorHandling:
         lines = ["#lang ivy1.7", "type cid"]
         edit = compute_rename(
             mock_indexer,
-            str(tmp_path / "readable.ivy"),
             Position(line=1, character=5),
             lines,
             "conn_id",
@@ -169,12 +153,56 @@ class TestRenameErrorHandling:
         lines = ["#lang ivy1.7", "type cid"]
         edit = compute_rename(
             mock_indexer,
-            str(tmp_path / "good.ivy"),
             Position(line=1, character=5),
             lines,
             "conn_id",
         )
         assert edit is not None
+
+
+class TestRenameHandler:
+    async def test_the_registered_handler_answers_a_request(self, tmp_path):
+        """The handler hands compute_rename what it needs, in its order."""
+        from types import SimpleNamespace
+
+        from lsprotocol import types as lsp
+
+        from ivy_lsp.core.indexer.include_resolver import IncludeResolver
+        from ivy_lsp.core.indexer.workspace_indexer import WorkspaceIndexer
+        from ivy_lsp.core.parsing.parser_session import IvyParserWrapper
+        from ivy_lsp.lsp.rename import register
+
+        source = "#lang ivy1.7\ntype cid\nrelation r(X:cid)\n"
+        path = tmp_path / "a.ivy"
+        path.write_text(source)
+        indexer = WorkspaceIndexer(
+            str(tmp_path), IvyParserWrapper(), IncludeResolver(str(tmp_path))
+        )
+        indexer.index_workspace()
+        handlers = {}
+        server = SimpleNamespace(
+            indexer=indexer,
+            workspace=SimpleNamespace(
+                get_text_document=lambda uri: SimpleNamespace(source=source)
+            ),
+            feature=lambda name, *_options: (
+                lambda handler: handlers.setdefault(name, handler)
+            ),
+        )
+        register(server)
+
+        edit = await handlers[lsp.TEXT_DOCUMENT_RENAME](
+            lsp.RenameParams(
+                text_document=lsp.TextDocumentIdentifier(uri=path.as_uri()),
+                position=Position(line=1, character=5),
+                new_name="conn_id",
+            )
+        )
+        edits = edit.changes[path.as_uri()]
+        assert [(e.range.start.line, e.new_text) for e in edits] == [
+            (1, "conn_id"),
+            (2, "conn_id"),
+        ]
 
 
 class TestRenameNotBlocking:

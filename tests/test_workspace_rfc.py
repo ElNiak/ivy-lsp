@@ -1,18 +1,12 @@
 """Tests for RFC manifest loading and coverage wiring in the workspace indexer.
 
 Creates a temporary workspace with a YAML requirement manifest and Ivy source
-files containing bracket tags, then verifies that the WorkspaceIndexer correctly
+files containing RFC tags, then verifies that the WorkspaceIndexer correctly
 loads manifests and wires COVERS edges via the RequirementGraph.
 """
 
-import sys
+import os
 from pathlib import Path
-
-import pytest
-
-IVY_ROOT = Path(__file__).resolve().parent.parent
-if str(IVY_ROOT) not in sys.path:
-    sys.path.insert(0, str(IVY_ROOT))
 
 from ivy_lsp.core.analysis.requirement_graph import EdgeType, RequirementGraph
 from ivy_lsp.core.semantic.nodes import RfcRequirement
@@ -112,7 +106,7 @@ class TestRequirementGraphRfcCoverage:
             kind="require",
             formula_text="c ~= c",
             line=8,
-            col=0,
+            start_col=0,
             file="/test/file.ivy",
             monitor_action="quic_frame.send",
             mixin_kind="before",
@@ -151,9 +145,9 @@ class TestRequirementGraphRfcCoverage:
         req = RequirementNode(
             id="/test/file.ivy:1",
             kind="require",
-            formula_text="true",
+            formula_text="c ~= c",
             line=1,
-            col=0,
+            start_col=0,
             file="/test/file.ivy",
             monitor_action="act",
             mixin_kind="before",
@@ -174,9 +168,9 @@ class TestRequirementGraphRfcCoverage:
         req = RequirementNode(
             id="/test/file.ivy:8",
             kind="require",
-            formula_text="true",
+            formula_text="c ~= c",
             line=8,
-            col=0,
+            start_col=0,
             file="/test/file.ivy",
             monitor_action="act",
             mixin_kind="before",
@@ -219,9 +213,9 @@ class TestRequirementGraphRfcCoverage:
         req = RequirementNode(
             id="/test/file.ivy:8",
             kind="require",
-            formula_text="true",
+            formula_text="c ~= c",
             line=8,
-            col=0,
+            start_col=0,
             file="/test/file.ivy",
             monitor_action="act",
             mixin_kind="before",
@@ -266,9 +260,9 @@ class TestRequirementGraphRfcCoverage:
         req = RequirementNode(
             id="/test/file.ivy:8",
             kind="require",
-            formula_text="true",
+            formula_text="c ~= c",
             line=8,
-            col=0,
+            start_col=0,
             file="/test/file.ivy",
             monitor_action="act",
             mixin_kind="before",
@@ -303,9 +297,9 @@ class TestRequirementGraphRfcCoverage:
         req = RequirementNode(
             id="/test/file.ivy:8",
             kind="require",
-            formula_text="true",
+            formula_text="c ~= c",
             line=8,
-            col=0,
+            start_col=0,
             file="/test/file.ivy",
             monitor_action="act",
             mixin_kind="before",
@@ -383,11 +377,11 @@ class TestWorkspaceRfcIntegration:
         graph = indexer.requirement_graph
         covers_edges = [(s, t) for s, et, t in graph.edges if et == EdgeType.COVERS]
 
-        # The Ivy source has bracket tags [rfc9000:4.1, rfc9000:8.1]
+        # The Ivy source has RFC tags [rfc9000:4.1, rfc9000:8.1]
         covered_targets = {t for _, t in covers_edges}
         assert "rfc9000:4.1" in covered_targets
         assert "rfc9000:8.1" in covered_targets
-        # rfc9000:17.2 has no bracket tag referencing it
+        # rfc9000:17.2 has no RFC tag referencing it
         assert "rfc9000:17.2" not in covered_targets
 
     def test_coverage_stats(self, tmp_path):
@@ -463,3 +457,110 @@ class TestWorkspaceRfcIntegration:
         req_81 = rfc_reqs["rfc9000:8.1"]
         assert req_81.level == "SHOULD"
         assert req_81.layer == "connection"
+
+
+# ---------------------------------------------------------------------------
+# A local requirement label links no COVERS edge, in any protocol
+# ---------------------------------------------------------------------------
+
+QUIC_MANIFEST_YAML = """\
+rfc: "RFC9000"
+requirements:
+  rfc9000:4.1:
+    text: "An endpoint MUST NOT send data on a stream..."
+    section: "4.1"
+    level: MUST
+  rfc9000:4.6:
+    text: "An endpoint MUST NOT open more streams..."
+    section: "4.6"
+    level: MUST
+"""
+
+BGP_MANIFEST_YAML = """\
+rfc: "RFC4271"
+requirements:
+  rfc4271:4.2:
+    text: "Hold Time MUST be either zero or at least three seconds."
+    section: "4.2"
+    level: MUST
+"""
+
+
+def _tagged_source(obj: str, tag: str) -> str:
+    return (
+        "#lang ivy1.7\n\ntype cid\n\n"
+        f"object {obj} = {{\n    action send(c:cid)\n\n    before send {{\n"
+        f"        require c ~= c;  # [{tag}]\n    }}\n}}\n"
+    )
+
+
+_TAGGED_FILES = (
+    ("quic", "quic_frame.ivy", "4"),
+    ("quic", "quic_stream.ivy", "rfc9000:4.1"),
+    ("bgp", "bgp_open.ivy", "4"),
+)
+
+
+def _two_protocol_workspace(root: Path) -> Path:
+    """Build quic and bgp, each with a manifest, and the files of _TAGGED_FILES."""
+    pt = root / "protocol-testing"
+    for proto in ("quic", "bgp"):
+        (pt / proto).mkdir(parents=True)
+    (pt / "quic" / "rfc9000_requirements.yaml").write_text(QUIC_MANIFEST_YAML)
+    (pt / "bgp" / "rfc4271_requirements.yaml").write_text(BGP_MANIFEST_YAML)
+    for proto, name, tag in _TAGGED_FILES:
+        (pt / proto / name).write_text(_tagged_source(name[: -len(".ivy")], tag))
+    return root
+
+
+def _covers_by_file(graph) -> dict:
+    by_file: dict = {}
+    for src, et, tgt in graph.edges:
+        if et == EdgeType.COVERS:
+            path = graph.requirements[src].file
+            by_file.setdefault(os.path.basename(path), set()).add(tgt)
+    return by_file
+
+
+class TestLocalLabelThroughTheBuilders:
+    """A ``# [4]`` links no ``...:4.*`` entry, of its own protocol or another's.
+
+    Both routes that load manifests and wire COVERS edges, over a root holding
+    two protocol directories with their own manifests: only the RFC tag
+    ``[rfc9000:4.1]`` links.
+    """
+
+    _EXPECTED = {"quic_stream.ivy": {"rfc9000:4.1"}}
+
+    def test_the_workspace_indexer(self, tmp_path):
+        from ivy_lsp.core.indexer.include_resolver import IncludeResolver
+        from ivy_lsp.core.indexer.workspace_indexer import WorkspaceIndexer
+        from ivy_lsp.core.parsing.parser_session import IvyParserWrapper
+
+        ws = _two_protocol_workspace(tmp_path)
+        indexer = WorkspaceIndexer(
+            str(ws), IvyParserWrapper(), IncludeResolver(str(ws))
+        )
+        indexer.index_workspace()
+
+        assert _covers_by_file(indexer.requirement_graph) == self._EXPECTED
+
+    def test_the_mcp_graph_build(self, tmp_path, monkeypatch):
+        from ivy_lsp.mcp import model_builder
+
+        monkeypatch.setattr(model_builder, "tier1_available", lambda: False)
+        ws = _two_protocol_workspace(tmp_path)
+        rels = [
+            os.path.join("protocol-testing", proto, name)
+            for proto, name, _tag in _TAGGED_FILES
+        ]
+        graph = model_builder.build_requirement_graph(
+            root=str(ws),
+            ivy_files=rels,
+            resolver=None,
+            include_paths=[],
+            exclude_dirs=frozenset(),
+        )
+
+        assert graph is not None
+        assert _covers_by_file(graph) == self._EXPECTED

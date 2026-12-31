@@ -3,8 +3,8 @@
 These tests exercise the full pipeline:
   1. Build an offline index with IndexBuilder.build_protocol()
   2. Load it back via WorkspaceContext.load()
-  3. Verify that the loaded artifacts (symbols, include graphs, scopes,
-     staleness) match expectations.
+  3. Verify that the loaded artifacts (symbols, include graphs, the test
+     scopes the requirement graph stores, staleness) match expectations.
 
 Unlike the unit-level test_index_builder.py and test_workspace_context.py
 which test each layer in isolation, these tests confirm that the serialized
@@ -22,56 +22,6 @@ import pytest
 from ivy_lsp.core.workspace.context import WorkspaceContext
 from ivy_lsp.core.workspace.detection import WorkspaceConfig
 from ivy_lsp.lsp.index_builder import IndexBuilder
-
-# ---------------------------------------------------------------------------
-# Fixture: force Tier 3 (regex) when ivy module unavailable
-# ---------------------------------------------------------------------------
-
-
-def _check_ivy_lexer_available():
-    """Check if the PLY lexer actually works (requires ivy module at runtime)."""
-    try:
-        from ivy_lsp.core.parsing.token_stream import tokenize_ivy
-
-        tokenize_ivy("type t\n", "<test>")
-        return True
-    except (ImportError, ModuleNotFoundError, Exception):
-        return False
-
-
-_IVY_LEXER_AVAILABLE = _check_ivy_lexer_available()
-
-
-@pytest.fixture(autouse=True)
-def _force_regex_tier_if_no_lexer(monkeypatch):
-    """When the ivy module is unavailable, force Tier 3 (regex) extraction.
-
-    Without this, Tier 2 (PLY lexer) reports success but returns empty
-    results, causing the builder to produce indexes with no symbols.
-    """
-    if _IVY_LEXER_AVAILABLE:
-        yield
-        return
-
-    from ivy_lsp.core.parsing import tiered_extractor as _te_mod
-
-    original_init = _te_mod.TieredExtractor.__init__
-
-    def patched_init(self, *args, **kwargs):
-        original_init(self, *args, **kwargs)
-        self._parser_available = False
-        self._lexer_available = False
-
-    _te_mod.TieredExtractor.__init__ = patched_init
-
-    import ivy_lsp.core.analysis.light_mode_extractor as _lme_mod
-
-    original_lexer_flag = _lme_mod._LEXER_AVAILABLE
-    _lme_mod._LEXER_AVAILABLE = False
-    yield
-    _te_mod.TieredExtractor.__init__ = original_init
-    _lme_mod._LEXER_AVAILABLE = original_lexer_flag
-
 
 # ---------------------------------------------------------------------------
 # Sample .ivy content
@@ -169,7 +119,6 @@ def _make_workspace_config(ws_root):
 @pytest.fixture
 def clean_env(monkeypatch):
     """Ensure no IVY_LSP_* env vars leak into workspace detection."""
-    monkeypatch.delenv("IVY_LSP_WORKSPACE", raising=False)
     monkeypatch.delenv("IVY_LSP_WORKSPACE_HINT", raising=False)
     monkeypatch.delenv("IVY_WORKSPACE_ROOT", raising=False)
 
@@ -247,38 +196,47 @@ class TestFullRoundtrip:
         ctx, ws_root, _ = build_index(QUIC_WORKSPACE_FILES)
         idx = ctx.protocol_indexes["quic"]
 
-        includes = idx.includes.get_includes("main.ivy")
+        includes = set(idx.includes.to_edges().get("main.ivy", []))
         assert (
             "types.ivy" in includes
         ), f"Expected main.ivy -> types.ivy edge, got: {includes}"
 
     def test_roundtrip_test_scope_exists(self, build_index):
-        """At least one test scope is created for the file with exports."""
+        """At least one test scope is stored for the file with exports."""
         ctx, ws_root, _ = build_index(QUIC_WORKSPACE_FILES)
-        idx = ctx.protocol_indexes["quic"]
+        graph = ctx.protocol_indexes["quic"].requirement_graph
+        assert graph is not None
 
         # main.ivy has "export action send_packet" -> should produce a scope
+        test_files = graph.list_test_files()
         assert (
-            len(idx.scopes) >= 1
-        ), f"Expected at least 1 test scope, got {len(idx.scopes)}"
+            len(test_files) >= 1
+        ), f"Expected at least 1 test scope, got {len(test_files)}"
 
-        # The scope should be keyed by "main" (basename without .ivy)
+        # The scope is keyed by the test's path relative to the protocol directory
         assert (
-            "main" in idx.scopes
-        ), f"Expected scope key 'main', got keys: {list(idx.scopes.keys())}"
+            "main.ivy" in test_files
+        ), f"Expected scope key 'main.ivy', got keys: {test_files}"
 
     def test_roundtrip_scope_include_closure(self, build_index):
         """The test scope's include_closure contains the included file."""
         ctx, ws_root, _ = build_index(QUIC_WORKSPACE_FILES)
-        scope = ctx.get_test_scope("main")
+        idx = ctx.protocol_indexes["quic"]
+        assert idx.requirement_graph is not None
+        idx.requirement_graph.remap_paths(os.path.dirname(idx.index_dir))
+        quic_dir = os.path.realpath(
+            os.path.join(str(ws_root), "protocol-testing", "quic")
+        )
+        scope = idx.requirement_graph.get_test_scope(os.path.join(quic_dir, "main.ivy"))
         assert scope is not None
 
-        # The include closure for main.ivy should contain types.ivy
+        # The include closure for main.ivy should contain types.ivy, remapped
+        # to the canonical path the tools compare a scope's files with
         assert (
-            "types.ivy" in scope.include_closure
+            os.path.join(quic_dir, "types.ivy") in scope.include_closure
         ), f"Expected types.ivy in closure, got: {scope.include_closure}"
         # And also the test file itself
-        assert "main.ivy" in scope.include_closure
+        assert os.path.join(quic_dir, "main.ivy") in scope.include_closure
 
     def test_roundtrip_staleness_fresh(self, build_index):
         """Immediately after building, the index should be fresh."""
@@ -313,8 +271,12 @@ class TestStalenessDetection:
         builder = IndexBuilder(ws_root, config)
         builder.build_protocol(proto_dir)
 
-        # Touch one file with a significantly different mtime
+        # Edit one file, then move its mtime clear of the tolerance. Content is
+        # what decides staleness -- an mtime-only touch of unchanged bytes is
+        # fresh, which is what stopped `apt` being permanently stale_major.
         target = os.path.join(proto_dir, "types.ivy")
+        with open(target, "w") as f:
+            f.write(IVY_TYPES + "\ntype added_by_test\n")
         future_time = time.time() + 200
         os.utime(target, (future_time, future_time))
 
@@ -323,7 +285,8 @@ class TestStalenessDetection:
 
         assert idx.staleness.status == "stale_minor", (
             f"Expected stale_minor, got {idx.staleness.status} "
-            f"(changed={idx.staleness.changed_files}, total={idx.staleness.total_files})"
+            f"(changed={idx.staleness.changed_files}, "
+            f"total={idx.staleness.total_files})"
         )
         assert idx.staleness.changed_files == 1
 
@@ -340,10 +303,13 @@ class TestStalenessDetection:
         builder = IndexBuilder(ws_root, config)
         builder.build_protocol(proto_dir)
 
-        # Touch all 5 files
+        # Edit all 5 files, then move their mtimes clear of the tolerance.
+        # See the note in test_touch_one_file_stale_minor: content decides.
         future_time = time.time() + 200
         for i in range(5):
             target = os.path.join(proto_dir, f"file_{i}.ivy")
+            with open(target, "w") as f:
+                f.write(f"#lang ivy1.7\n\ntype t_{i}\ntype added_by_test_{i}\n")
             os.utime(target, (future_time, future_time))
 
         ctx = WorkspaceContext.load(ws_root)
@@ -373,17 +339,21 @@ class TestTwoProtocols:
         """Scopes from each protocol are separate."""
         ctx, ws_root, _ = build_index(DUAL_PROTOCOL_WORKSPACE_FILES)
 
-        quic_idx = ctx.protocol_indexes["quic"]
-        minip_idx = ctx.protocol_indexes["minip"]
+        quic_graph = ctx.protocol_indexes["quic"].requirement_graph
+        minip_graph = ctx.protocol_indexes["minip"].requirement_graph
+        assert quic_graph is not None
+        assert minip_graph is not None
 
-        # Both have the scope key "main" (both have main.ivy with exports)
-        # but the scopes should belong to their respective protocol indexes
-        assert "main" in quic_idx.scopes
-        assert "main" in minip_idx.scopes
+        # Both have a scope for "main.ivy" (both have main.ivy with exports)
+        # but each is stored in its own protocol's requirement graph
+        quic_scope = quic_graph.get_test_scope("main.ivy")
+        minip_scope = minip_graph.get_test_scope("main.ivy")
+        assert quic_scope is not None
+        assert minip_scope is not None
 
         # The include closures should be different
-        quic_closure = quic_idx.scopes["main"].include_closure
-        minip_closure = minip_idx.scopes["main"].include_closure
+        quic_closure = {os.path.basename(f) for f in quic_scope.include_closure}
+        minip_closure = {os.path.basename(f) for f in minip_scope.include_closure}
 
         assert "types.ivy" in quic_closure
         assert "types.ivy" not in minip_closure

@@ -26,19 +26,17 @@ class TestPrecomputedFileData:
                     "detail": None,
                     "file_path": "f.ivy",
                     "synthetic": False,
+                    "decl_keyword": "function",
                 }
             ],
-            includes=["bar"],
             tier_used=1,
         )
         assert pfd.tier_used == 1
         assert len(pfd.symbols) == 1
-        assert pfd.includes == ["bar"]
 
     def test_empty(self):
-        pfd = PrecomputedFileData(symbols=[], includes=[], tier_used=3)
+        pfd = PrecomputedFileData(symbols=[], tier_used=3)
         assert pfd.symbols == []
-        assert pfd.includes == []
 
 
 @pytest.mark.unit
@@ -53,6 +51,7 @@ class TestBuildSemanticModelPrecomputed:
         (tmp_path / "main.ivy").write_text(
             "#lang ivy1.7\n\ninclude types\n\n"
             "type packet\naction send(p: packet)\naction recv(p: packet)\n"
+            "action go(p: packet) = {\n    call send(p)\n}\n"
         )
         return str(tmp_path)
 
@@ -72,7 +71,6 @@ class TestBuildSemanticModelPrecomputed:
             result = extractor.extract(source, abs_path)
             precomputed[abs_path] = PrecomputedFileData(
                 symbols=[s.to_dict() for s in result.symbols],
-                includes=list(result.includes),
                 tier_used=result.tier_used,
             )
         return precomputed
@@ -144,7 +142,7 @@ class TestBuildSemanticModelPrecomputed:
         assert model_full is not None
         assert model_pre is not None
 
-        # Collect all edges from both models (including RfcAnnotation COVERS edges)
+        # Collect all edges from both models
         def _collect_edges(model):
             edges = set()
             for node_type in (SymbolNode, TypeNode, RfcAnnotation):
@@ -155,6 +153,7 @@ class TestBuildSemanticModelPrecomputed:
 
         full_edges = _collect_edges(model_full)
         pre_edges = _collect_edges(model_pre)
+        assert full_edges, "the fixture's call gives no edge: the comparison is vacuous"
         assert full_edges == pre_edges
 
     def test_precomputed_none_preserves_current_behavior(self, tmp_path):
@@ -193,9 +192,7 @@ class TestBuildSemanticModelPrecomputed:
             if not fname.endswith(".ivy"):
                 continue
             abs_path = os.path.join(root, fname)
-            precomputed[abs_path] = PrecomputedFileData(
-                symbols=[], includes=[], tier_used=0
-            )
+            precomputed[abs_path] = PrecomputedFileData(symbols=[], tier_used=0)
 
         model = build_semantic_model(
             root=root,

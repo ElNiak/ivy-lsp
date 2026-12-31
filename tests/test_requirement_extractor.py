@@ -1,172 +1,111 @@
 """Tests for ivy_lsp.core.analysis.requirement_extractor module.
 
-Tests the full AST-based requirement extraction and the helper functions
-that do not depend on the ivy package.
+Tests the full AST-based requirement extraction and the pattern of a
+monitor's name, which does not depend on the ivy package.
 """
 
-import re
-
-import pytest
-
-# ---------------------------------------------------------------------------
-# Conditional import: ivy may not be available (requires Z3)
-# ---------------------------------------------------------------------------
-
-try:
-    import ivy  # noqa: F401
-
-    HAS_IVY = True
-except ImportError:
-    HAS_IVY = False
-
-requires_ivy = pytest.mark.skipif(not HAS_IVY, reason="ivy not installed (requires Z3)")
-
+import ivy  # noqa: F401
 
 # ===========================================================================
-# Helper function tests (no ivy dependency)
+# The name pattern of a monitor's action (no ivy dependency)
 # ===========================================================================
-
-
-class TestExtractBracketTags:
-    """Test _extract_bracket_tags with various comment patterns."""
-
-    def test_numeric_tag(self):
-        from ivy_lsp.core.analysis.requirement_extractor import _extract_bracket_tags
-
-        lines = ["    require x > 0; # [4]"]
-        assert _extract_bracket_tags(lines, 0) == ["4"]
-
-    def test_rfc_tag(self):
-        from ivy_lsp.core.analysis.requirement_extractor import _extract_bracket_tags
-
-        lines = ["    require x > 0; # [rfc:4.1]"]
-        assert _extract_bracket_tags(lines, 0) == ["rfc:4.1"]
-
-    def test_no_tag(self):
-        from ivy_lsp.core.analysis.requirement_extractor import _extract_bracket_tags
-
-        lines = ["    require x > 0;"]
-        assert _extract_bracket_tags(lines, 0) == []
-
-    def test_line_out_of_range_negative(self):
-        from ivy_lsp.core.analysis.requirement_extractor import _extract_bracket_tags
-
-        lines = ["    require x > 0; # [4]"]
-        assert _extract_bracket_tags(lines, -1) == []
-
-    def test_line_out_of_range_beyond(self):
-        from ivy_lsp.core.analysis.requirement_extractor import _extract_bracket_tags
-
-        lines = ["    require x > 0; # [4]"]
-        assert _extract_bracket_tags(lines, 5) == []
-
-    def test_empty_lines(self):
-        from ivy_lsp.core.analysis.requirement_extractor import _extract_bracket_tags
-
-        assert _extract_bracket_tags([], 0) == []
-
-    def test_tag_with_trailing_whitespace(self):
-        from ivy_lsp.core.analysis.requirement_extractor import _extract_bracket_tags
-
-        lines = ["    require x > 0; # [7]   "]
-        assert _extract_bracket_tags(lines, 0) == ["7"]
-
-    def test_multiple_lines_correct_index(self):
-        from ivy_lsp.core.analysis.requirement_extractor import _extract_bracket_tags
-
-        lines = [
-            "    require a;",
-            "    require b; # [10]",
-            "    require c; # [rfc:9.2]",
-        ]
-        assert _extract_bracket_tags(lines, 0) == []
-        assert _extract_bracket_tags(lines, 1) == ["10"]
-        assert _extract_bracket_tags(lines, 2) == ["rfc:9.2"]
-
-    def test_multi_tag(self):
-        from ivy_lsp.core.analysis.requirement_extractor import _extract_bracket_tags
-
-        lines = ["    require x > 0; # [rfc9000:4.1, rfc9000:8.1]"]
-        assert _extract_bracket_tags(lines, 0) == ["rfc9000:4.1", "rfc9000:8.1"]
 
 
 class TestMixinNameRegex:
-    """Test the _MIXIN_NAME_RE regex pattern."""
+    """MIXER_NAME_RE: the name ``make_mixin_name`` of Ivy gives a monitor's action."""
 
     def test_before_match(self):
-        from ivy_lsp.core.analysis.requirement_extractor import _MIXIN_NAME_RE
+        from ivy_lsp.core.patterns import MIXER_NAME_RE
 
-        m = _MIXIN_NAME_RE.match("foo[before1]")
+        m = MIXER_NAME_RE.match("foo[before1]")
         assert m is not None
         assert m.group(1) == "foo"
         assert m.group(2) == "before"
         assert m.group(3) == "1"
 
     def test_after_match(self):
-        from ivy_lsp.core.analysis.requirement_extractor import _MIXIN_NAME_RE
+        from ivy_lsp.core.patterns import MIXER_NAME_RE
 
-        m = _MIXIN_NAME_RE.match("bar[after2]")
+        m = MIXER_NAME_RE.match("bar[after2]")
         assert m is not None
         assert m.group(1) == "bar"
         assert m.group(2) == "after"
         assert m.group(3) == "2"
 
     def test_plain_name_no_match(self):
-        from ivy_lsp.core.analysis.requirement_extractor import _MIXIN_NAME_RE
+        from ivy_lsp.core.patterns import MIXER_NAME_RE
 
-        m = _MIXIN_NAME_RE.match("plain_name")
+        m = MIXER_NAME_RE.match("plain_name")
         assert m is None
 
     def test_dotted_name_before(self):
-        from ivy_lsp.core.analysis.requirement_extractor import _MIXIN_NAME_RE
+        from ivy_lsp.core.patterns import MIXER_NAME_RE
 
-        m = _MIXIN_NAME_RE.match("foo.step[before1]")
+        m = MIXER_NAME_RE.match("foo.step[before1]")
         assert m is not None
         assert m.group(1) == "foo.step"
         assert m.group(2) == "before"
         assert m.group(3) == "1"
 
     def test_multi_digit_index(self):
-        from ivy_lsp.core.analysis.requirement_extractor import _MIXIN_NAME_RE
+        from ivy_lsp.core.patterns import MIXER_NAME_RE
 
-        m = _MIXIN_NAME_RE.match("action[after12]")
+        m = MIXER_NAME_RE.match("action[after12]")
         assert m is not None
         assert m.group(1) == "action"
         assert m.group(2) == "after"
         assert m.group(3) == "12"
 
     def test_no_brackets(self):
-        from ivy_lsp.core.analysis.requirement_extractor import _MIXIN_NAME_RE
+        from ivy_lsp.core.patterns import MIXER_NAME_RE
 
-        m = _MIXIN_NAME_RE.match("action_before1")
+        m = MIXER_NAME_RE.match("action_before1")
         assert m is None
 
     def test_empty_string(self):
-        from ivy_lsp.core.analysis.requirement_extractor import _MIXIN_NAME_RE
+        from ivy_lsp.core.patterns import MIXER_NAME_RE
 
-        m = _MIXIN_NAME_RE.match("")
+        m = MIXER_NAME_RE.match("")
         assert m is None
 
     def test_around_mixin(self):
-        from ivy_lsp.core.analysis.requirement_extractor import _MIXIN_NAME_RE
+        from ivy_lsp.core.patterns import MIXER_NAME_RE
 
-        m = _MIXIN_NAME_RE.match("some_action[around1]")
+        m = MIXER_NAME_RE.match("some_action[around1]")
         assert m is not None
         assert m.group(2) == "around"
 
     def test_implement_mixin(self):
-        from ivy_lsp.core.analysis.requirement_extractor import _MIXIN_NAME_RE
+        from ivy_lsp.core.patterns import MIXER_NAME_RE
 
-        m = _MIXIN_NAME_RE.match("some_action[implement0]")
+        m = MIXER_NAME_RE.match("some_action[implement0]")
         assert m is not None
         assert m.group(2) == "implement"
 
-    def test_nested_bracket_does_not_match(self):
-        """Greedy .+ would incorrectly match past the first bracket."""
-        from ivy_lsp.core.analysis.requirement_extractor import _MIXIN_NAME_RE
+    def test_a_target_with_its_own_brackets_keeps_them(self):
+        """Only the trailing suffix is the parser's: the target is all before it."""
+        from ivy_lsp.core.patterns import MIXER_NAME_RE
 
-        m = _MIXIN_NAME_RE.match("foo[bar][before1]")
-        assert m is None, "Nested brackets should not be valid mixin names"
+        m = MIXER_NAME_RE.match("foo[bar][before1]")
+        assert m is not None
+        assert m.group(1) == "foo[bar]"
+        assert m.group(2) == "before"
+        assert m.group(3) == "1"
+
+    def test_an_instance_prefixed_target_as_the_corpus_spells_it(self):
+        """A monitor of an instance of a parameterised module, as in quic_packet.ivy."""
+        from ivy_lsp.core.patterns import MIXER_NAME_RE
+
+        m = MIXER_NAME_RE.match("vector[tls.extension].spec.set[after4554]")
+        assert m is not None
+        assert m.group(1) == "vector[tls.extension].spec.set"
+        assert m.group(2) == "after"
+        assert m.group(3) == "4554"
+
+    def test_a_suffix_alone_names_no_target(self):
+        from ivy_lsp.core.patterns import MIXER_NAME_RE
+
+        assert MIXER_NAME_RE.match("[before1]") is None
 
 
 # ===========================================================================
@@ -174,7 +113,63 @@ class TestMixinNameRegex:
 # ===========================================================================
 
 
-@requires_ivy
+def _requirement_tags(*statements, text=None):
+    """Return each requirement's tags, for *statements* on their own lines.
+
+    The extractor reads the tags from *text*; None gives it the parsed source.
+    """
+    from ivy_lsp.core.analysis.requirement_extractor import extract_requirements_full
+    from ivy_lsp.core.parsing.parser_session import IvyParserWrapper
+
+    body = "\n".join(statements)
+    source = f"#lang ivy1.7\n\nrelation p\n\naction a = {{\n{body}\n}}\n"
+    result = IvyParserWrapper().parse(source, "tags.ivy")
+    assert result.success, f"Parse failed: {result.errors}"
+
+    reqs, _ = extract_requirements_full(
+        result.ast, "tags.ivy", source if text is None else text
+    )
+    assert len(reqs) == len(statements)
+    return [r.bracket_tags for r in reqs]
+
+
+class TestExtractBracketTags:
+    """A requirement carries the RFC tags of the comment on its own line."""
+
+    def test_a_bare_number_is_not_kept(self):
+        assert _requirement_tags("    require p; # [4]") == [[]]
+
+    def test_rfc_tag(self):
+        tags = _requirement_tags("    require p; # [rfc9000:4.1]")
+        assert tags == [["rfc9000:4.1"]]
+
+    def test_a_document_id_needs_digits(self):
+        assert _requirement_tags("    require p; # [rfc:4.1]") == [[]]
+
+    def test_no_tag(self):
+        assert _requirement_tags("    require p;") == [[]]
+
+    def test_line_out_of_range_beyond(self):
+        """A text that ends before the statement's line gives it no tag."""
+        assert _requirement_tags("    require p; # [rfc9000:4.1]", text="") == [[]]
+
+    def test_tag_with_trailing_whitespace(self):
+        tags = _requirement_tags("    require p; # [rfc9000:7]   ")
+        assert tags == [["rfc9000:7"]]
+
+    def test_multiple_lines_correct_index(self):
+        tags = _requirement_tags(
+            "    require p;",
+            "    require ~p; # [rfc9000:10]",
+            "    require p | ~p; # [rfc9000:9.2]",
+        )
+        assert tags == [[], ["rfc9000:10"], ["rfc9000:9.2"]]
+
+    def test_multi_tag(self):
+        tags = _requirement_tags("    require p; # [rfc9000:4.1, rfc9000:8.1]")
+        assert tags == [["rfc9000:4.1", "rfc9000:8.1"]]
+
+
 class TestExtractRequirementsFullBeforeBlock:
     """Parse source with `before foo.step { require x ~= y; }` and extract."""
 
@@ -203,10 +198,9 @@ class TestExtractRequirementsFullBeforeBlock:
         assert req.kind == "require"
         assert req.file == "mixin_test.ivy"
         assert req.mixin_kind == "before"
-        assert "foo.step" in req.monitor_action or "foo" in req.monitor_action
+        assert req.monitor_action == "foo.step"
 
 
-@requires_ivy
 class TestExtractRequirementsFullAfterBlock:
     """Parse source with `after foo.step { ensure true; }` and extract."""
 
@@ -234,9 +228,9 @@ class TestExtractRequirementsFullAfterBlock:
         assert ens.kind == "ensure"
         assert ens.file == "mixin_test.ivy"
         assert ens.mixin_kind == "after"
+        assert ens.monitor_action == "foo.step"
 
 
-@requires_ivy
 class TestExtractRequirementsFullMultiple:
     """Parse source with multiple requirements in one before block."""
 
@@ -272,7 +266,6 @@ before foo.step {
         ), f"Expected at least 2 require nodes, got {len(require_reqs)}"
 
 
-@requires_ivy
 class TestExtractRequirementsFullDirectAction:
     """Parse source with direct action body: action send(x:t) = { require x > 0; }."""
 
@@ -311,7 +304,6 @@ action send(x:t) = {
         assert req.monitor_action == "send"
 
 
-@requires_ivy
 class TestExtractRequirementsFullAssignment:
     """Parse source with assignment: before foo { sent := true; } and check writes."""
 
@@ -346,22 +338,13 @@ before foo.step {
             len(writes) >= 1
         ), f"Expected at least one write for assignment, got {len(writes)}"
 
-        # Each write is a (var_name, filepath, line) triple
-        var_names = [w[0] for w in writes]
-        assert any(
-            "sent" in v for v in var_names
-        ), f"Expected 'sent' in write variable names, got {var_names}"
-
-        # Verify tuple structure
-        for var_name, filepath, line in writes:
-            assert isinstance(var_name, str)
-            assert filepath == "assign_test.ivy"
-            assert isinstance(line, int)
+        assert [(w.var, w.file, w.action) for w in writes] == [
+            ("sent", "assign_test.ivy", "foo.step")
+        ]
 
 
-@requires_ivy
 class TestExtractBracketTagFromParsedSource:
-    """Test bracket tag extraction from a source line via full extraction."""
+    """Test RFC tag extraction from a source line via full extraction."""
 
     def test_bracket_tag_extracted(self):
         from ivy_lsp.core.analysis.requirement_extractor import (
@@ -379,7 +362,8 @@ object foo = {
 }
 
 before foo.step {
-    require x ~= x; # [42]
+    require x ~= x; # [rfc9000:4.1]
+    require x = x; # [42]
 }
 """
         wrapper = IvyParserWrapper()
@@ -391,14 +375,17 @@ before foo.step {
         require_reqs = [r for r in reqs if r.kind == "require"]
         assert len(require_reqs) >= 1
 
-        # At least one requirement should have the bracket tag
+        # At least one requirement should have the RFC tag; the local
+        # requirement label [42] is kept by none.
         all_tags = []
         for r in require_reqs:
             all_tags.extend(r.bracket_tags)
-        assert "42" in all_tags, f"Expected bracket tag '42' in tags, got {all_tags}"
+        assert (
+            "rfc9000:4.1" in all_tags
+        ), f"Expected RFC tag 'rfc9000:4.1' in tags, got {all_tags}"
+        assert "42" not in all_tags, f"Local label '42' kept in tags: {all_tags}"
 
 
-@requires_ivy
 class TestExtractRequirementsFullNone:
     """Edge cases for extract_requirements_full."""
 
@@ -438,3 +425,110 @@ class TestExtractRequirementsFullNone:
         )
         assert reqs == []
         assert writes == []
+
+
+# ===========================================================================
+# The parser's counter in labels and monitors' action names
+# ===========================================================================
+
+# Ivy's parser names every unlabelled assertion ``asrtN`` and every monitor's
+# action ``<target>[<kind>N]`` from one process-global counter, and qualifies a
+# label with the path of the object it sits in. A stored requirement carries
+# neither number. ``vector[t]`` instantiates ``collections``' vector at its use,
+# which is how ``quic_packet.ivy``'s ``vector[tls.extension]`` gets its monitors
+# (``vector[t].spec.get[before3]``). Their requirements are ``collections``' own.
+
+_VECTOR_SOURCE = """\
+#lang ivy1.7
+
+include collections
+
+type t
+
+action handle(v:vector[t]) = {
+    var i : vector[t].domain := v.begin;
+}
+"""
+
+_LABELS_SOURCE = """\
+#lang ivy1.7
+
+type t
+
+object frame = {
+    action handle(x:t) = {
+        require false;
+    }
+    action check(x:t) = {
+        require [my_check] x = x;
+        require [check2] x = x;
+    }
+}
+
+action top(x:t) = {
+    require false;
+    require [top_check] x = x;
+}
+"""
+
+
+def _extract(source, name):
+    """Parse *source* with Ivy's parser and extract its requirements."""
+    from ivy_lsp.core.analysis.requirement_extractor import extract_requirements_full
+    from ivy_lsp.core.parsing.parser_session import IvyParserWrapper
+
+    result = IvyParserWrapper().parse(source, name)
+    assert result.success, f"Parse failed: {result.errors}"
+    reqs, _writes = extract_requirements_full(result.ast, name, source)
+    return reqs
+
+
+def test_a_library_module_gives_the_file_that_uses_it_no_requirement():
+    """``vector[t]`` puts a copy of the module's statements on this file's line."""
+    from ivy_lsp.core.parsing.parser_session import IvyParserWrapper
+
+    parsed = IvyParserWrapper().parse(_VECTOR_SOURCE, "vector_use.ivy")
+    names = [name for decl in parsed.ast.decls for name, *_ in decl.defines()]
+    copies = [name for name in names if name.startswith("vector[t].spec.get[before")]
+    assert copies, "the parse no longer expands vector[t]'s monitors into the file"
+    assert _extract(_VECTOR_SOURCE, "vector_use.ivy") == []
+
+
+class TestParserMintedLabels:
+    """The extractor strips the parser's counter label, and only that label."""
+
+    def _texts(self, monitor_action):
+        return [
+            r.formula_text
+            for r in _extract(_LABELS_SOURCE, "labels.ivy")
+            if r.monitor_action == monitor_action
+        ]
+
+    def test_an_object_qualified_counter_label_is_stripped(self):
+        assert self._texts("frame.handle") == ["false"]
+
+    def test_a_bare_counter_label_is_still_stripped(self):
+        assert self._texts("top")[0] == "false"
+
+    def test_a_label_the_user_wrote_is_kept(self):
+        checks = self._texts("frame.check")
+        assert len(checks) == 2
+        assert checks[0].startswith("[frame.my_check] ")
+        assert checks[1].startswith("[frame.check2] ")
+        assert self._texts("top")[1].startswith("[top_check] ")
+
+
+class TestDeadGuardOnAnObjectNestedRequire:
+    """``require false`` in an object's action is a dead guard like a top-level one."""
+
+    def test_a_nested_require_false_draws_the_dead_guard_hint(self):
+        from ivy_lsp.core.analysis.requirement_graph import RequirementGraph
+        from ivy_lsp.core.coverage_hints import compute_coverage_hints
+
+        graph = RequirementGraph()
+        for req in _extract(_LABELS_SOURCE, "labels.ivy"):
+            graph.add_requirement(req)
+        hints = compute_coverage_hints(graph, "labels.ivy")
+        lines = sorted(h.line for h in hints if h.code == "ivy.require.deadGuard")
+        # Line 15 is the top-level `require false`, the positive control.
+        assert lines == [6, 15]

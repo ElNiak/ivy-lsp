@@ -31,3 +31,37 @@ def parse_to_symbols(source: str, filename: str = "test.ivy"):
 def position(line: int, character: int) -> lsp.Position:
     """Create an LSP Position (0-based)."""
     return lsp.Position(line=line, character=character)
+
+
+def model_with_an_orphaned_tag(path: str, line: int = 1):
+    """Return a semantic model in which one line of *path* holds an orphaned RFC tag.
+
+    The model holds one requirement and, on *line* of *path*, a tag that names
+    none, so its diagnostics for *path* include ``ivy.rfc.orphanedTag``.
+
+    Args:
+        path: The absolute path of the file the tag is in.
+        line: The tag's line.
+
+    Returns:
+        The ``SemanticModel``.
+    """
+    from ivy_lsp.core.semantic.model import SemanticModel
+    from ivy_lsp.core.semantic.nodes import RfcAnnotation, RfcRequirement
+
+    model = SemanticModel()
+    model.add_node(
+        RfcAnnotation(
+            id=f"{path}:{line}:0", file=path, line=line, tags=["rfc9000:99.99"]
+        )
+    )
+    model.add_node(
+        RfcRequirement(
+            id="rfc9000:4.1",
+            rfc="RFC9000",
+            section="4.1",
+            text="senders MUST NOT...",
+            level="MUST",
+        )
+    )
+    return model

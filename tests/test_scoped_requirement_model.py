@@ -3,17 +3,14 @@
 import pytest
 
 from ivy_lsp.core.analysis.requirement_graph import (
-    ActionNode,
     EdgeType,
     RequirementGraph,
     RequirementNode,
     StateVarNode,
+    StateWrite,
 )
-from ivy_lsp.core.analysis.test_scope import (
-    ExportImportInfo,
-    ScopedRequirementModel,
-    TestScope,
-)
+from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel, TestScope
+from tests.helpers.save_targets import scope as _scope
 
 
 def _make_req(
@@ -24,7 +21,7 @@ def _make_req(
         kind=kind,
         formula_text=formula,
         line=line,
-        col=0,
+        start_col=0,
         file=file,
         monitor_action=action,
         mixin_kind=mixin_kind,
@@ -64,6 +61,7 @@ def scoped_model():
         exported_actions=frozenset({"quic.send"}),
         imported_actions=frozenset(),
         tester_role="client",
+        kind="entry_point",
     )
     scope_b = TestScope(
         test_file="/test/test_b.ivy",
@@ -73,6 +71,7 @@ def scoped_model():
         exported_actions=frozenset({"quic.recv"}),
         imported_actions=frozenset(),
         tester_role="server",
+        kind="entry_point",
     )
     model.register_test_scope(scope_a)
     model.register_test_scope(scope_b)
@@ -190,6 +189,7 @@ class TestScopedNctCounts:
             exported_actions=frozenset({"quic.send"}),
             imported_actions=frozenset({"tls.handshake"}),
             tester_role="client",
+            kind="entry_point",
         )
         model.register_test_scope(scope)
 
@@ -212,6 +212,7 @@ class TestScopedNctCounts:
             exported_actions=frozenset({"quic.send"}),
             imported_actions=frozenset(),
             tester_role="client",
+            kind="entry_point",
         )
         model.register_test_scope(scope)
 
@@ -219,7 +220,7 @@ class TestScopedNctCounts:
         assert entries == []
 
     def test_multiple_kinds_same_action(self):
-        """An exported action with both require+before and ensure+before gets separate NCT tags.
+        """Exported action with require+before and ensure+before: one NCT tag each.
 
         Per-requirement NCT tags: require+before=ASSUMPTION, ensure+before=GUARANTEE.
         """
@@ -237,6 +238,7 @@ class TestScopedNctCounts:
             exported_actions=frozenset({"quic.send"}),
             imported_actions=frozenset(),
             tester_role="client",
+            kind="entry_point",
         )
         model.register_test_scope(scope)
 
@@ -264,6 +266,7 @@ class TestScopedNctCounts:
             exported_actions=frozenset({"quic.send"}),
             imported_actions=frozenset(),
             tester_role="client",
+            kind="entry_point",
         )
         model.register_test_scope(scope)
 
@@ -291,6 +294,7 @@ class TestScopedNctCounts:
             exported_actions=frozenset({"quic.send"}),
             imported_actions=frozenset(),
             tester_role="client",
+            kind="entry_point",
         )
         model.register_test_scope(scope)
 
@@ -314,7 +318,7 @@ class TestScopedNctCounts:
         assert entries == []
 
     def test_imported_action_outside_include_closure_excluded(self):
-        """Imported action requirements in files outside include_closure are excluded."""
+        """Imported action requirements in files outside include_closure are dropped."""
         model = ScopedRequirementModel()
         req = _make_req("/outside.ivy", 10, "require", "x > 0", "tls.handshake")
         model.add_requirement(req)
@@ -326,6 +330,7 @@ class TestScopedNctCounts:
             exported_actions=frozenset({"quic.send"}),
             imported_actions=frozenset({"tls.handshake"}),
             tester_role="client",
+            kind="entry_point",
         )
         model.register_test_scope(scope)
 
@@ -358,6 +363,7 @@ class TestScopedNctCounts:
             exported_actions=frozenset({"quic.send"}),
             imported_actions=frozenset(),
             tester_role="client",
+            kind="entry_point",
         )
         model.register_test_scope(scope)
 
@@ -377,6 +383,7 @@ class TestScopeCacheThreadSafety:
             exported_actions=frozenset(["act"]),
             imported_actions=frozenset(),
             tester_role="client",
+            kind="entry_point",
         )
         model.register_test_scope(scope)
 
@@ -402,6 +409,7 @@ class TestScopeCacheThreadSafety:
             exported_actions=frozenset(["act1"]),
             imported_actions=frozenset(),
             tester_role="client",
+            kind="entry_point",
         )
         model.register_test_scope(scope)
 
@@ -444,3 +452,194 @@ class TestScopeCacheThreadSafety:
             t.join(timeout=5)
 
         assert not errors, f"Thread safety errors: {errors}"
+
+
+_ENTRY_A = "/p/quic_tests/a_test.ivy"
+_ENTRY_B = "/p/quic_tests/b_test.ivy"
+_HARNESS = "/p/stack/verify.ivy"
+_SHARED = "/p/stack/shared.ivy"
+
+
+@pytest.fixture
+def kinded_model():
+    """Two test entry points and one verification harness.
+
+    Entry point B includes the harness; all three include the shared file.
+    """
+    model = ScopedRequirementModel()
+    model.register_test_scope(_scope(_ENTRY_B, {_SHARED, _HARNESS}, "entry_point"))
+    model.register_test_scope(_scope(_HARNESS, {_SHARED}, "harness"))
+    model.register_test_scope(_scope(_ENTRY_A, {_SHARED}, "entry_point"))
+    return model
+
+
+class TestTestEntryPoints:
+    def test_entry_point_is_a_test_entry_point(self, kinded_model):
+        assert kinded_model.is_test_entry_point(_ENTRY_A)
+
+    def test_harness_is_not_a_test_entry_point(self, kinded_model):
+        assert not kinded_model.is_test_entry_point(_HARNESS)
+
+    def test_file_without_a_scope_is_not_a_test_entry_point(self, kinded_model):
+        assert not kinded_model.is_test_entry_point(_SHARED)
+
+    def test_list_holds_only_entry_points_sorted_by_path(self, kinded_model):
+        assert kinded_model.list_test_entry_points() == [_ENTRY_A, _ENTRY_B]
+
+
+class TestEnclosingScopeOfKind:
+    def test_first_by_path_without_an_active_scope(self, kinded_model):
+        scope = kinded_model.enclosing_scope_of_kind(_SHARED, "entry_point")
+        assert scope.test_file == _ENTRY_A
+
+    def test_active_scope_of_that_kind_is_preferred(self, kinded_model):
+        kinded_model.set_active_test(_ENTRY_B)
+        scope = kinded_model.enclosing_scope_of_kind(_SHARED, "entry_point")
+        assert scope.test_file == _ENTRY_B
+
+    def test_active_scope_of_another_kind_is_passed_over(self, kinded_model):
+        kinded_model.set_active_test(_HARNESS)
+        scope = kinded_model.enclosing_scope_of_kind(_SHARED, "entry_point")
+        assert scope.test_file == _ENTRY_A
+
+    def test_active_scope_not_holding_the_file_is_passed_over(self, kinded_model):
+        kinded_model.set_active_test(_ENTRY_A)
+        scope = kinded_model.enclosing_scope_of_kind(_HARNESS, "entry_point")
+        assert scope.test_file == _ENTRY_B
+
+    def test_harness_kind(self, kinded_model):
+        scope = kinded_model.enclosing_scope_of_kind(_SHARED, "harness")
+        assert scope.test_file == _HARNESS
+
+    def test_file_own_scope_is_excluded(self, kinded_model):
+        assert kinded_model.enclosing_scope_of_kind(_HARNESS, "harness") is None
+        assert kinded_model.enclosing_scope_of_kind(_ENTRY_A, "entry_point") is None
+
+    def test_file_in_no_scope(self, kinded_model):
+        assert kinded_model.enclosing_scope_of_kind("/p/x.ivy", "entry_point") is None
+
+    def test_active_entry_point_does_not_enclose_itself(self, kinded_model):
+        kinded_model.set_active_test(_ENTRY_A)
+        assert kinded_model.enclosing_scope_of_kind(_ENTRY_A, "entry_point") is None
+
+    def test_active_harness_does_not_enclose_itself(self, kinded_model):
+        kinded_model.set_active_test(_HARNESS)
+        assert kinded_model.enclosing_scope_of_kind(_HARNESS, "harness") is None
+
+
+_LONE_HARNESS = "/p/stack/lone_verify.ivy"
+_LONE_HARNESS_LIB = "/p/stack/lone_lib.ivy"
+
+
+@pytest.fixture
+def target_model(kinded_model):
+    """The kinded model, plus a harness no entry point includes, and its library."""
+    kinded_model.register_test_scope(
+        _scope(_LONE_HARNESS, {_LONE_HARNESS_LIB}, "harness")
+    )
+    return kinded_model
+
+
+class TestTesterTarget:
+    """Only a test entry point is compiled as a tester."""
+
+    def test_an_entry_point_is_its_own_target(self, target_model):
+        assert target_model.tester_target(_ENTRY_B) == _ENTRY_B
+
+    def test_a_module_targets_the_first_enclosing_entry_point_by_path(
+        self, target_model
+    ):
+        assert target_model.tester_target(_SHARED) == _ENTRY_A
+
+    def test_the_active_entry_point_is_preferred(self, target_model):
+        target_model.set_active_test(_ENTRY_B)
+        assert target_model.tester_target(_SHARED) == _ENTRY_B
+
+    def test_an_active_harness_is_passed_over(self, target_model):
+        target_model.set_active_test(_HARNESS)
+        assert target_model.tester_target(_SHARED) == _ENTRY_A
+
+    def test_a_harness_an_entry_point_includes_targets_that_entry_point(
+        self, target_model
+    ):
+        assert target_model.tester_target(_HARNESS) == _ENTRY_B
+
+    def test_a_harness_no_entry_point_includes_has_no_target(self, target_model):
+        assert target_model.tester_target(_LONE_HARNESS) is None
+
+    def test_a_module_under_a_harness_only_has_no_target(self, target_model):
+        assert target_model.tester_target(_LONE_HARNESS_LIB) is None
+
+    def test_a_file_in_no_scope_has_no_target(self, target_model):
+        assert target_model.tester_target("/p/x.ivy") is None
+
+
+class TestCheckTarget:
+    """A file with a scope, else an enclosing entry point, else a harness."""
+
+    def test_an_entry_point_is_its_own_target(self, target_model):
+        assert target_model.check_target(_ENTRY_B) == _ENTRY_B
+
+    def test_a_harness_is_its_own_target_even_inside_an_entry_point(self, target_model):
+        assert target_model.check_target(_HARNESS) == _HARNESS
+
+    def test_a_lone_harness_is_its_own_target(self, target_model):
+        assert target_model.check_target(_LONE_HARNESS) == _LONE_HARNESS
+
+    def test_a_module_targets_an_enclosing_entry_point_first(self, target_model):
+        assert target_model.check_target(_SHARED) == _ENTRY_A
+
+    def test_an_entry_point_comes_before_the_active_harness(self, target_model):
+        target_model.set_active_test(_HARNESS)
+        assert target_model.check_target(_SHARED) == _ENTRY_A
+
+    def test_the_active_entry_point_is_preferred(self, target_model):
+        target_model.set_active_test(_ENTRY_B)
+        assert target_model.check_target(_SHARED) == _ENTRY_B
+
+    def test_a_module_under_a_harness_only_targets_that_harness(self, target_model):
+        assert target_model.check_target(_LONE_HARNESS_LIB) == _LONE_HARNESS
+
+    def test_a_file_in_no_scope_has_no_target(self, target_model):
+        assert target_model.check_target("/p/x.ivy") is None
+
+
+class TestRemapPathsKeepsKind:
+    @pytest.mark.parametrize("kind", ["entry_point", "harness"])
+    def test_kind_survives_a_remap(self, tmp_path, kind):
+        model = ScopedRequirementModel()
+        relative = "quic_tests/a_test.ivy"
+        model.register_test_scope(_scope(relative, set(), kind))
+
+        model.remap_paths(str(tmp_path))
+
+        (remapped,) = model.list_test_files()
+        assert remapped != relative
+        assert model.get_test_scope(remapped).kind == kind
+
+
+class TestAGraphMovesFromOnePlaceToAnother:
+    @pytest.mark.parametrize("place", ["checkout", "check:out"])
+    def test_what_names_a_file_follows_and_nothing_else_does(self, tmp_path, place):
+        """The ids, edges and write sites; a requirement of an RFC names no file."""
+        built, read = (tmp_path.resolve() / name / place for name in ("from", "to"))
+        file = str(built / "p/a.ivy")
+        model = ScopedRequirementModel()
+        model.add_state_var(StateVarNode("/n", "n", "n", file, 0, protocol=""))
+        init = StateWrite(var="n", file=file, line=8, action="")
+        model.add_file_requirements(file, [_make_req(file, 4)], [init])
+        model.add_edge(f"{file}:4", EdgeType.COVERS, "rfc9000:4.1")
+
+        def files_open_with(folder: str) -> None:
+            moved = f"{folder}a.ivy"
+            assert model.requirements[f"{moved}:4"].id == f"{moved}:4"
+            assert set(model.edges) == {
+                (f"{moved}:4", EdgeType.COVERS, "rfc9000:4.1"),
+                (f"{moved}:8:write:n", EdgeType.WRITES, "/n"),
+            }
+            assert model.write_sites == {(f"{moved}:8:write:n", "/n"): [(moved, 8)]}
+
+        model.make_relative(str(built / "p"))
+        files_open_with("")
+        model.remap_paths(str(read / "p"))
+        files_open_with(f"{read}/p/")

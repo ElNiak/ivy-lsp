@@ -1,14 +1,20 @@
 """End-to-end propagation integration tests.
 
-These tests use the minip_worktree fixture to create isolated Git worktree
-copies of MiniP, then apply propagation edits and verify the results.
+These tests use the minip_worktree fixture to create isolated copies of the
+real MiniP corpus, then apply propagation edits and verify the results.
 """
 
 import os
 
 import pytest
 
+from ivy_lsp.infra.utils.ivy_output import find_ivy_files
 from ivy_lsp.mcp.tools.propagation import change_impact_impl
+
+
+def _impact_of_a_new_field(protocol_dir):
+    files = [os.path.join(protocol_dir, name) for name in find_ivy_files(protocol_dir)]
+    return change_impact_impl("ping_packet", "add_field", protocol_dir, files)
 
 
 @pytest.mark.integration
@@ -19,7 +25,7 @@ class TestPropagationE2E:
         protocol_dir = minip_worktree
 
         # Step 1: analyze
-        impact = change_impact_impl("ping_packet", "add_field", protocol_dir)
+        impact = _impact_of_a_new_field(protocol_dir)
         assert len(impact["auto_propagate"]) == 3
 
         # Step 2: store originals (transaction log)
@@ -120,7 +126,7 @@ class TestRevert:
 
     def test_revert_after_corruption(self, minip_worktree):
         protocol_dir = minip_worktree
-        impact = change_impact_impl("ping_packet", "add_field", protocol_dir)
+        impact = _impact_of_a_new_field(protocol_dir)
 
         # Store originals
         tx_log = []
@@ -160,7 +166,7 @@ class TestMidPropagationRejection:
     def test_revert_and_abort(self, minip_worktree):
         """Approve file 1, reject file 2 -> revert file 1."""
         protocol_dir = minip_worktree
-        impact = change_impact_impl("ping_packet", "add_field", protocol_dir)
+        impact = _impact_of_a_new_field(protocol_dir)
 
         # Store originals
         tx_log = []
@@ -195,7 +201,7 @@ class TestMidPropagationRejection:
     def test_skip_and_continue(self, minip_worktree):
         """Approve file 1, skip file 2, approve file 3 -> files 1 and 3 edited."""
         protocol_dir = minip_worktree
-        impact = change_impact_impl("ping_packet", "add_field", protocol_dir)
+        impact = _impact_of_a_new_field(protocol_dir)
 
         tx_log = []
         for entry in impact["auto_propagate"]:

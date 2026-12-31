@@ -1,7 +1,5 @@
 """Tests for the shared Ivy PLY lexer tokenization module."""
 
-import pytest
-
 from ivy_lsp.core.parsing.token_stream import TokenStream, tokenize_ivy
 
 

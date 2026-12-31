@@ -22,6 +22,7 @@ from typing import (
 from ivy_lsp.core.parsing.parser_session import ParseResult
 
 if TYPE_CHECKING:
+    from ivy_lsp.core.compilation.ir import CompiledModuleIR
     from ivy_lsp.core.semantic.snapshots import ModuleSnapshot, SignatureSnapshot
 
 
@@ -32,7 +33,14 @@ if TYPE_CHECKING:
 
 @dataclass
 class TypeAnnotation:
-    """Type information extracted from an AST declaration."""
+    """Type information extracted from an AST declaration.
+
+    An action's annotation has ``sort_name`` ``"action"``, which marks it as an
+    action; ``params`` holds each formal parameter as ``name:sort``, and
+    ``return_sort``, despite its name, every formal return the same way, joined
+    by ``", "`` (``ok:bool``, ``a:t, b:u``): the text the converter keeps from a
+    row's ``returns (…)``. Neither carries the ``fml:`` prefix of Ivy's parse.
+    """
 
     name: str
     qualified_name: str
@@ -64,6 +72,24 @@ class CompileResult:
     errors: List[CompileError] = field(default_factory=list)
     module_snapshot: Optional["ModuleSnapshot"] = None
     signature_snapshot: Optional["SignatureSnapshot"] = None
+    # Record-only: a value from ``ir.COMPILE_MARKERS`` when the compile manager
+    # withdrew the result itself (``superseded``, ``cancelled``), else None.
+    marker: Optional[str] = None
+    # A failed compile's cause, from ``ir.COMPILE_CAUSES`` (``compile_error``
+    # only when the compile ran and reported errors), else None.
+    cause: Optional[str] = None
+    # The compiled module's record this result was made from, when the
+    # compile manager delivered one; None otherwise.
+    ir: Optional["CompiledModuleIR"] = None
+    # Record-only, from ``ir.closure_changed``: the compile's include closure
+    # changed between its submission and its delivery, or its own file on
+    # disk no longer holds the text it compiled, when it held it at
+    # submission.  No enrichment is taken from such a result.
+    closure_changed: bool = False
+    # Record-only, from ``ir.submission_order``: the compile manager's order
+    # of the submission this result was delivered for, comparable only
+    # between results for one file; None when no manager delivered it.
+    submission_order: Optional[int] = None
 
 
 # ---------------------------------------------------------------------------
@@ -105,9 +131,13 @@ class ICompilerAdapter(Protocol):
         filename: str,
         callback: Optional[Callable[[CompileResult], None]] = None,
     ) -> None:
-        """Submit compilation to the background thread pool.
+        """Submit a compile; call *callback* with its one result.
 
-        Implementations that do not support background compilation
-        may fall back to synchronous compilation in the calling thread.
+        The submission runs on the calling thread. The result may be
+        delivered there (a served cache hit, an adapter that compiles
+        nothing) or on another thread (a compile that ran in the
+        background). Implementations that do not support background
+        compilation may fall back to synchronous compilation in the calling
+        thread.
         """
         ...

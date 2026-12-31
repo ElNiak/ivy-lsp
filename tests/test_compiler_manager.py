@@ -2,10 +2,31 @@
 
 import threading
 import time
+from unittest.mock import patch
 
-import pytest
-
+from ivy_lsp.core.compilation import compiler_manager as cm
 from ivy_lsp.core.compilation.ir import CompiledModuleIR
+from tests.helpers.compile_queue import CompileHarness, as_stored
+
+
+def _cache_compiles(mgr, tmp_path, names, source="type t\n"):
+    """Write each of *names* under *tmp_path* and cache a compile of it.
+
+    The subprocess is faked; each compile finishes at once. Returns the
+    files' paths, in the order of *names*.
+    """
+    harness = CompileHarness()
+    paths = []
+    with patch.object(cm, "multiprocessing") as mp:
+        mp.get_context.return_value.Pipe = harness.pipe
+        mp.get_context.return_value.Process = harness.process
+        for name in names:
+            path = tmp_path / name
+            path.write_text(source)
+            harness.plan(str(path), finish_after=0.0)
+            mgr.compile_sync(source, str(path))
+            paths.append(str(path))
+    return paths
 
 
 class TestCompilerManager:
@@ -49,8 +70,8 @@ class TestCompilerManager:
         try:
             ir1 = mgr.compile_sync("type bool", "test.ivy")
             ir2 = mgr.compile_sync("type bool", "test.ivy")
-            # Same object (cached)
-            assert ir1 is ir2
+            # The cached entry (each delivery carries its own order)
+            assert as_stored(ir1) == as_stored(ir2)
         finally:
             mgr.shutdown()
 
@@ -62,20 +83,24 @@ class TestCompilerManager:
         try:
             ir1 = mgr.compile_sync("type bool", "test.ivy")
             ir2 = mgr.compile_sync("type cid", "test.ivy")
-            assert ir1 is not ir2
+            # Not the cached entry: a hit would be a copy of it, equal but
+            # for its order.
+            assert as_stored(ir1) != as_stored(ir2)
         finally:
             mgr.shutdown()
 
-    def test_invalidate_clears_cache(self):
+    def test_invalidate_clears_cache(self, tmp_path):
         """invalidate() removes cached entry for a file."""
         from ivy_lsp.core.compilation.compiler_manager import CompilerManager
 
+        path = tmp_path / "test.ivy"
+        path.write_text("type bool")
         mgr = CompilerManager(staging_dir=None, timeout=30.0)
         try:
-            mgr.compile_sync("type bool", "test.ivy")
-            assert mgr.get_cached("test.ivy") is not None
-            mgr.invalidate("test.ivy")
-            assert mgr.get_cached("test.ivy") is None
+            mgr.compile_sync("type bool", str(path))
+            assert mgr.get_cached(str(path)) is not None
+            mgr.invalidate(str(path))
+            assert mgr.get_cached(str(path)) is None
         finally:
             mgr.shutdown()
 
@@ -120,9 +145,13 @@ class TestCompilerManager:
 
         class FakeProcess:
             def __init__(self, *args, **kwargs):
-                pass
+                # None until start(), matching multiprocessing.Process.pid
+                # (CompilerManager.shutdown() uses this to skip kill/join
+                # on a process that was registered but never started).
+                self.pid = None
 
             def start(self):
+                self.pid = 2**30  # any non-None value -- "started" for this fake
                 with lock:
                     active_count[0] += 1
                     if active_count[0] > max_active[0]:
@@ -291,47 +320,75 @@ class TestCompilerManager:
         finally:
             mgr.shutdown()
 
-    def test_invalidate_dependents_clears_target_and_includers(self):
+    def test_invalidate_dependents_clears_target_and_includers(self, tmp_path):
         """invalidate_dependents removes target + all direct includers."""
         from ivy_lsp.core.compilation.compiler_manager import CompilerManager
 
         mgr = CompilerManager(timeout=30)
-        for f in ["/a.ivy", "/b.ivy", "/c.ivy"]:
-            mgr._put_cache(f, "hash", CompiledModuleIR.empty(f))
+        a, b, c = _cache_compiles(mgr, tmp_path, ["a.ivy", "b.ivy", "c.ivy"])
+        assert all(mgr.get_cached(f) is not None for f in (a, b, c))
 
         class FakeGraph:
             def get_included_by(self, filepath):
-                if filepath == "/a.ivy":
-                    return ["/b.ivy"]
+                if filepath == a:
+                    return [b]
                 return []
 
-        mgr.invalidate_dependents("/a.ivy", FakeGraph())
-        assert mgr.get_cached("/a.ivy") is None
-        assert mgr.get_cached("/b.ivy") is None
-        assert mgr.get_cached("/c.ivy") is not None
+        mgr.invalidate_dependents(a, FakeGraph())
+        assert mgr.get_cached(a) is None
+        assert mgr.get_cached(b) is None
+        assert mgr.get_cached(c) is not None
         mgr.shutdown()
 
-    def test_invalidate_dependents_without_get_included_by(self):
+    def test_invalidate_dependents_without_get_included_by(self, tmp_path):
         """Handles include_graph that lacks get_included_by."""
         from ivy_lsp.core.compilation.compiler_manager import CompilerManager
 
         mgr = CompilerManager(timeout=30)
-        mgr._put_cache("/a.ivy", "hash", CompiledModuleIR.empty("/a.ivy"))
-        mgr.invalidate_dependents("/a.ivy", object())
-        assert mgr.get_cached("/a.ivy") is None
+        (a,) = _cache_compiles(mgr, tmp_path, ["a.ivy"])
+        assert mgr.get_cached(a) is not None
+        mgr.invalidate_dependents(a, object())
+        assert mgr.get_cached(a) is None
         mgr.shutdown()
 
-    def test_shutdown_clears_active_and_cache(self):
+    def test_shutdown_clears_active_and_cache(self, tmp_path):
         """shutdown() clears both _active and _cache."""
         from ivy_lsp.core.compilation.compiler_manager import CompilerManager
 
         mgr = CompilerManager(timeout=30)
-        mgr._put_cache("/a.ivy", "hash", CompiledModuleIR.empty("/a.ivy"))
+        _cache_compiles(mgr, tmp_path, ["a.ivy"])
+        assert mgr.get_stats()["cachedFiles"] == 1
         mgr.shutdown()
         assert mgr.get_stats()["cachedFiles"] == 0
         assert mgr.get_stats()["activeProcesses"] == 0
 
-    def test_get_stats_returns_correct_counts(self):
+    def test_cached_count_stops_at_the_file_where_it_is_cancelled(self, tmp_path):
+        """The file where the stop is read is not looked up, nor are the rest."""
+        from ivy_lsp.core.compilation.compiler_manager import CompilerManager
+
+        mgr = CompilerManager(timeout=30)
+        paths = _cache_compiles(mgr, tmp_path, ["a.ivy", "b.ivy", "c.ivy"])
+        handed = []
+
+        def files():
+            for path in paths:
+                handed.append(path)
+                yield path
+
+        try:
+            with patch.object(
+                cm, "include_closure_digest", wraps=cm.include_closure_digest
+            ) as looked_up:
+                assert mgr.cached_count(files(), lambda: len(handed) == 2) == 1
+            assert handed == paths[:2]
+            # A look-up walks one include closure: only the first file's was.
+            walked = [call.kwargs["filename"] for call in looked_up.call_args_list]
+            assert walked == paths[:1]
+            assert mgr.cached_count(paths, lambda: False) == 3
+        finally:
+            mgr.shutdown()
+
+    def test_get_stats_returns_correct_counts(self, tmp_path):
         """get_stats reflects cache population."""
         from ivy_lsp.core.compilation.compiler_manager import CompilerManager
 
@@ -341,6 +398,17 @@ class TestCompilerManager:
             "activeProcesses": 0,
             "maxConcurrent": 4,
         }
-        mgr._put_cache("/a.ivy", "hash", CompiledModuleIR.empty("/a.ivy"))
+        _cache_compiles(mgr, tmp_path, ["a.ivy"])
         assert mgr.get_stats()["cachedFiles"] == 1
         mgr.shutdown()
+
+
+def test_a_shutdown_with_nothing_to_end_asks_for_no_configuration(monkeypatch):
+    """It can run in a finalizer, which can meet the lock of a load."""
+
+    def ask():
+        raise AssertionError("the configuration was asked for")
+
+    manager = cm.CompilerManager()
+    monkeypatch.setattr("ivy_lsp.infra.config.get_config", ask)
+    manager.shutdown()

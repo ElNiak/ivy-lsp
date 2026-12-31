@@ -8,7 +8,6 @@ from ivy_lsp.lsp.ui.monitoring import (
     handle_analysis_pipeline_detail,
     handle_clear_cache,
     handle_feature_status,
-    handle_include_graph,
     handle_indexer_stats,
     handle_operation_history,
     handle_reindex,
@@ -33,16 +32,6 @@ def mock_server():
         last_index_time="2026-01-01T00:00:00+00:00",
         last_index_duration=1.5,
     )
-    server.indexer.include_graph = MagicMock()
-    server.indexer.include_graph._includes = {
-        "a.ivy": {"b.ivy"},
-        "b.ivy": {"c.ivy"},
-    }
-    server.indexer.include_graph._included_by = {
-        "b.ivy": {"a.ivy"},
-        "c.ivy": {"b.ivy"},
-    }
-    server.indexer.get_symbols.return_value = [MagicMock(), MagicMock()]
     return server
 
 
@@ -64,6 +53,23 @@ class TestServerStatus:
         result = handle_server_status(mock_server)
         assert len(result["activeOperations"]) == 1
         assert result["activeOperations"][0]["type"] == "verify"
+
+    def test_tools_follow_readiness_read_at_each_request(
+        self, mock_server, monkeypatch
+    ):
+        from ivy_lsp.core import ivy_run
+
+        missing = {"ivy_to_cpp"}
+        monkeypatch.setattr(
+            ivy_run, "ivy_entry_importable", lambda module: module not in missing
+        )
+
+        first = handle_server_status(mock_server)["toolAvailability"]
+        missing.clear()
+        second = handle_server_status(mock_server)["toolAvailability"]
+
+        assert first == {"ivyCheck": True, "ivyc": False, "ivyShow": True}
+        assert second == {"ivyCheck": True, "ivyc": True, "ivyShow": True}
 
     def test_initializing_true_when_server_is_initializing(self, mock_server):
         mock_server.initializing = True
@@ -111,19 +117,6 @@ class TestOperationHistory:
         assert result["operations"] == []
 
 
-class TestIncludeGraph:
-    def test_returns_nodes_and_edges(self, mock_server):
-        result = handle_include_graph(mock_server)
-        assert len(result["nodes"]) > 0
-        assert len(result["edges"]) > 0
-
-    def test_no_indexer_returns_empty(self, mock_server):
-        mock_server.indexer = None
-        result = handle_include_graph(mock_server)
-        assert result["nodes"] == []
-        assert result["edges"] == []
-
-
 class TestReindex:
     def test_triggers_reindex(self, mock_server):
         result = handle_reindex(mock_server)
@@ -137,11 +130,11 @@ class TestReindex:
 
 
 class TestClearCache:
-    def test_clears_and_reindexes(self, mock_server):
-        # handle_clear_cache resolves staging via resolver._staging_dir
-        mock_server.indexer.resolver._staging_dir = None
+    def test_reindexes_then_forgets_every_compile_result(self, mock_server):
         result = handle_clear_cache(mock_server)
         assert result["success"] is True
+        mock_server.indexer.reindex.assert_called_once()
+        mock_server.compiler_manager.invalidate_all.assert_called_once()
 
     def test_no_indexer_returns_error(self, mock_server):
         mock_server.indexer = None
@@ -254,6 +247,142 @@ class TestFeatureStatus:
             assert f["status"] in ("ready", "degraded", "unavailable", "loading")
             assert "reason" in f
 
+    def _make_server_with_real_model(self, annotations, requirements):
+        """Like _make_server(), but with a real, populated SemanticModel.
+
+        Needed so the compute_coverage() call path in handle_feature_status
+        actually executes -- the MagicMock-based _make_server never reaches
+        it: its get_nodes_by_type() calls return an unrelated MagicMock,
+        and iterating that raises inside the try/except, silently skipping
+        the "coverage" payload entirely -- exactly the gap Fix round 3
+        closes.
+        """
+        from ivy_lsp.core.semantic.model import SemanticModel
+
+        server = MagicMock()
+        server.state_tracker = ServerStateTracker()
+        server.full_mode = True
+        server.parser = MagicMock()
+        server.indexer = MagicMock()
+        server.indexer.requirement_graph = MagicMock()
+
+        model = SemanticModel()
+        for req in requirements:
+            model.add_node(req)
+        for ann in annotations:
+            model.add_node(ann)
+        server.semantic_model = model
+
+        pipeline = MagicMock()
+        pipeline.get_pipeline_state.return_value = {
+            "tier1FileCount": 1,
+            "tier2FileCount": 0,
+            "tier3FileCount": 0,
+            "tier3Running": False,
+            "semanticNodeCount": model.node_count(),
+            "semanticEdgeCount": 0,
+            "semanticModelReady": True,
+        }
+        server.analysis_pipeline = pipeline
+        return server
+
+    def test_rfc_coverage_surfaces_drop_explanation_when_tag_is_coarse(self):
+        """Fix round 3: a coarse tag's coverage drop must not vanish.
+
+        This is the one live surface that renders compute_coverage()'s
+        output.
+        """
+        from ivy_lsp.core.semantic.nodes import RfcAnnotation, RfcRequirement
+
+        requirements = [
+            RfcRequirement(
+                id="rfc9000:6.1", rfc="RFC9000", section="6.1", text="t", level="MUST"
+            ),
+            RfcRequirement(
+                id="rfc9000:6.2", rfc="RFC9000", section="6.2", text="t", level="MUST"
+            ),
+            RfcRequirement(
+                id="rfc9000:8.1",
+                rfc="RFC9000",
+                section="8.1",
+                text="t",
+                level="SHOULD",
+            ),
+        ]
+        annotations = [
+            RfcAnnotation(id="a:0:0", file="a.ivy", line=0, tags=["rfc9000:6"]),
+            RfcAnnotation(id="a:1:0", file="a.ivy", line=1, tags=["rfc9000:8.1"]),
+        ]
+        server = self._make_server_with_real_model(annotations, requirements)
+
+        result = handle_feature_status(server)
+        rfc_feature = next(f for f in result["features"] if f["id"] == "rfcCoverage")
+        coverage = rfc_feature["coverage"]
+
+        assert coverage["total"] == 3
+        assert coverage["covered"] == 1  # only rfc9000:8.1, exact
+        assert coverage["uncovered"] == 2
+
+        # The drop from a coarse tag must be explained here, not silently
+        # dropped -- this is the exact gap Fix round 3 closes.
+        assert "summaryLine" in coverage
+        assert "2" in coverage["summaryLine"]
+        assert "warnings" in coverage
+        assert any(w.startswith("Coarse tag [rfc9000:6]") for w in coverage["warnings"])
+
+    def test_rfc_coverage_omits_summary_line_when_fully_exact(self):
+        """summaryLine/warnings are additive.
+
+        They are absent when there is nothing to explain, so a client
+        reading only total/covered/uncovered/byLevel is unaffected.
+        """
+        from ivy_lsp.core.semantic.nodes import RfcAnnotation, RfcRequirement
+
+        requirements = [
+            RfcRequirement(
+                id="rfc9000:4.1", rfc="RFC9000", section="4.1", text="t", level="MUST"
+            ),
+        ]
+        annotations = [
+            RfcAnnotation(id="a:0:0", file="a.ivy", line=0, tags=["rfc9000:4.1"]),
+        ]
+        server = self._make_server_with_real_model(annotations, requirements)
+
+        result = handle_feature_status(server)
+        rfc_feature = next(f for f in result["features"] if f["id"] == "rfcCoverage")
+        coverage = rfc_feature["coverage"]
+
+        assert coverage["covered"] == 1
+        assert "summaryLine" not in coverage
+        assert "warnings" not in coverage
+
+    def test_rfc_coverage_gives_one_warning_per_coarse_tag_naming_its_sites(self):
+        """The panel shows the grouped warnings ivy_coverage gives."""
+        from ivy_lsp.core.semantic.nodes import RfcAnnotation, RfcRequirement
+
+        requirements = [
+            RfcRequirement(
+                id=rid, rfc="RFC9000", section=rid.split(":")[1], text="t", level="MUST"
+            )
+            for rid in ("rfc9000:6.1", "rfc9000:6.2", "rfc9000:8.1")
+        ]
+        annotations = [
+            RfcAnnotation(id="a:0:0", file="a.ivy", line=0, tags=["rfc9000:6"]),
+            RfcAnnotation(id="a:1:0", file="a.ivy", line=1, tags=["rfc9000:8.1"]),
+            RfcAnnotation(id="a:2:0", file="a.ivy", line=2, tags=["rfc9000:6"]),
+        ]
+        server = self._make_server_with_real_model(annotations, requirements)
+
+        result = handle_feature_status(server)
+        rfc_feature = next(f for f in result["features"] if f["id"] == "rfcCoverage")
+
+        assert rfc_feature["coverage"]["warnings"] == [
+            "Coarse tag [rfc9000:6] (2 sites) is not an exact requirement ID; it "
+            "only resolves via prefix expansion to 2 requirement(s), none credited "
+            "as covered: ['rfc9000:6.1', 'rfc9000:6.2']. Use an exact tag per "
+            "requirement."
+        ]
+
 
 class TestAnalysisPipelineDetail:
     """Tests for the ivy/analysisPipelineDetail endpoint handler."""
@@ -301,3 +430,29 @@ class TestAnalysisPipelineDetail:
 
         result = handle_analysis_pipeline_detail(server)
         assert result["tier3"]["pending"] == 0
+
+
+class TestRegister:
+    @staticmethod
+    def _registered_methods():
+        from ivy_lsp.lsp.ui.monitoring import register
+
+        server = MagicMock()
+        registered = {}
+
+        def fake_feature(method, _options=None):
+            def decorator(fn):
+                registered[method] = fn
+                return fn
+
+            return decorator
+
+        server.feature = fake_feature
+        register(server)
+        return registered
+
+    def test_compilation_status_not_registered(self):
+        assert "ivy/compilationStatus" not in self._registered_methods()
+
+    def test_include_graph_not_registered(self):
+        assert "ivy/includeGraph" not in self._registered_methods()

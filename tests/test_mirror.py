@@ -1,7 +1,5 @@
 """Tests for Mirror, MirrorId, and MirrorRegistry."""
 
-import os
-
 import pytest
 
 from ivy_lsp.core.analysis.mirror import Mirror, MirrorId, MirrorRegistry, MirrorRole
@@ -55,6 +53,12 @@ class TestMirrorRole:
 
     def test_from_string(self):
         assert MirrorRole("client") == MirrorRole.CLIENT
+
+    def test_peer_value(self):
+        assert MirrorRole.PEER.value == "peer"
+
+    def test_peer_from_string(self):
+        assert MirrorRole("peer") == MirrorRole.PEER
 
 
 class TestMirror:
@@ -230,10 +234,13 @@ class TestMirrorIntegration:
         """Verify mirror registry populated after _compute_test_scopes.
 
         Tests at the ScopeManagerMixin level to avoid needing a full parser.
-        We construct a WorkspaceIndexer with a None parser (fast-index only).
+        We construct a WorkspaceIndexer with the fallback parser, so only the
+        fast index runs: no deep-index thread starts to clear and refill the
+        registry while the test reads it.
         """
         from ivy_lsp.core.indexer.include_resolver import IncludeResolver
         from ivy_lsp.core.indexer.workspace_indexer import WorkspaceIndexer
+        from ivy_lsp.core.parsing.fallback_parser import FallbackOnlyParser
 
         # Create a minimal workspace with a test file that has exports
         test_file = tmp_path / "my_test.ivy"
@@ -247,10 +254,12 @@ class TestMirrorIntegration:
         resolver = IncludeResolver(str(tmp_path))
         indexer = WorkspaceIndexer(
             workspace_root=str(tmp_path),
-            parser=None,  # No deep parsing needed
+            parser=FallbackOnlyParser(),  # fast index only: no deep-index thread
             resolver=resolver,
         )
         indexer.index_workspace()
+        # No deep-index thread runs, so nothing rewrites the registry under the read
+        assert indexer.get_deep_index_progress()["running"] is False
 
         # The mirror registry should have been populated
         registry = indexer.mirror_registry

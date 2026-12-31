@@ -1,18 +1,28 @@
 """Tests for safe_tool sidecar delegation and error handling."""
 
 import asyncio
+import logging
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from mcp.types import CallToolResult, TextContent
 
 from ivy_lsp.mcp import client as sidecar_client
-from ivy_lsp.mcp.client import _list_tools_cache, call_sidecar_once
+from ivy_lsp.mcp.client import LostInFlight, call_sidecar_once
 from ivy_lsp.mcp.tools import (
     _cancel_safe_wait_for,
     _error_result,
     _try_sidecar_delegation,
 )
+
+
+@pytest.fixture(autouse=True)
+def _host_holds_no_workspace():
+    """The host on 19847 holds no workspace, as the caller does: a call is sent."""
+    sidecar_client.set_sidecar_host_selection(19847, {"group": None, "layers": []})
+    yield
+    sidecar_client.set_sidecar_host_selection(None, None)
+
 
 # ---------------------------------------------------------------------------
 # call_sidecar_once tests
@@ -29,8 +39,6 @@ async def test_call_sidecar_once_success():
     mock_session.call_tool.return_value = mock_result
     mock_session.list_tools.return_value = MagicMock(tools=[])
     mock_session.initialize.return_value = None
-
-    _list_tools_cache.clear()
 
     with patch("mcp.client.streamable_http.streamablehttp_client") as mock_transport:
         mock_ctx = AsyncMock()
@@ -51,8 +59,6 @@ async def test_call_sidecar_once_success():
 @pytest.mark.asyncio
 async def test_call_sidecar_once_connection_failure():
     """call_sidecar_once returns None when connection fails."""
-    _list_tools_cache.clear()
-
     with patch(
         "mcp.client.streamable_http.streamablehttp_client",
         side_effect=ConnectionError("refused"),
@@ -64,7 +70,7 @@ async def test_call_sidecar_once_connection_failure():
 
 @pytest.mark.asyncio
 async def test_call_sidecar_once_timeout():
-    """call_sidecar_once returns None on timeout (caught internally)."""
+    """A wait expiring after the send is lost-in-flight, never None (61 R2)."""
 
     async def hang(*args, **kwargs):
         await asyncio.sleep(999)
@@ -73,8 +79,6 @@ async def test_call_sidecar_once_timeout():
     mock_session.call_tool.side_effect = hang
     mock_session.list_tools.return_value = MagicMock(tools=[])
     mock_session.initialize.return_value = None
-
-    _list_tools_cache.clear()
 
     with patch("mcp.client.streamable_http.streamablehttp_client") as mock_transport:
         mock_ctx = AsyncMock()
@@ -88,36 +92,8 @@ async def test_call_sidecar_once_timeout():
 
             result = await call_sidecar_once(19847, "ivy_test", {}, 0.05)
 
-    assert result is None
-
-
-@pytest.mark.asyncio
-async def test_list_tools_cache_hit():
-    """Second call with same port skips list_tools()."""
-    mock_session = AsyncMock()
-    mock_session.call_tool.return_value = MagicMock(spec=CallToolResult)
-    mock_session.list_tools.return_value = MagicMock(tools=[])
-    mock_session.initialize.return_value = None
-
-    _list_tools_cache.clear()
-
-    with patch("mcp.client.streamable_http.streamablehttp_client") as mock_transport:
-        mock_ctx = AsyncMock()
-        mock_ctx.__aenter__.return_value = (AsyncMock(), AsyncMock(), None)
-        mock_transport.return_value = mock_ctx
-
-        with patch("mcp.ClientSession") as mock_session_cls:
-            mock_session_ctx = AsyncMock()
-            mock_session_ctx.__aenter__.return_value = mock_session
-            mock_session_cls.return_value = mock_session_ctx
-
-            # First call — list_tools should be called
-            await call_sidecar_once(19847, "ivy_test", {}, 5.0)
-            assert mock_session.list_tools.call_count == 1
-
-            # Second call — list_tools should be skipped (cached)
-            await call_sidecar_once(19847, "ivy_test", {}, 5.0)
-            assert mock_session.list_tools.call_count == 1  # Still 1
+    assert isinstance(result, LostInFlight)
+    assert result.tool == "ivy_test"
 
 
 @pytest.mark.asyncio
@@ -132,7 +108,7 @@ async def test_local_only_skips_sidecar_delegation():
             new_callable=AsyncMock,
         ) as mock_call:
             result = await _try_sidecar_delegation(
-                "ivy_workflow_state", {"action": "get"}
+                "ivy_workflow_state", {"action": "get"}, 10.0, call_id="test-call-11"
             )
 
         assert result is None
@@ -154,7 +130,9 @@ async def test_non_local_only_delegates_to_sidecar():
             new_callable=AsyncMock,
             return_value=mock_result,
         ) as mock_call:
-            result = await _try_sidecar_delegation("ivy_verify", {"test_file": "t.ivy"})
+            result = await _try_sidecar_delegation(
+                "ivy_verify", {"test_file": "t.ivy"}, 900.0, call_id="test-call-12"
+            )
 
         assert result is mock_result
         mock_call.assert_called_once()
@@ -162,18 +140,65 @@ async def test_non_local_only_delegates_to_sidecar():
         sidecar_client.set_sidecar_port(old_port)
 
 
-def test_list_tools_cache_cleared_on_port_change():
-    """set_sidecar_port with a different port clears _list_tools_cache."""
-    old_port = sidecar_client.get_sidecar_port()
+async def _route_line(caplog, route) -> str:
+    """The one ``[TOOL-ROUTE] … -> sidecar`` line of a delegated call."""
+    old_route = sidecar_client.get_sidecar_route()
+    caplog.set_level(logging.DEBUG, logger="ivy_lsp.mcp.tools")
     try:
-        _list_tools_cache.add(19847)
-        assert 19847 in _list_tools_cache
-
-        sidecar_client.set_sidecar_port(19848)
-        assert len(_list_tools_cache) == 0
+        sidecar_client.set_sidecar_route(route)
+        with patch(
+            "ivy_lsp.mcp.tools.call_sidecar_once",
+            new_callable=AsyncMock,
+            return_value=MagicMock(spec=CallToolResult),
+        ):
+            await _try_sidecar_delegation(
+                "ivy_verify", {"test_file": "t.ivy"}, 900.0, call_id="test-call-13"
+            )
     finally:
-        sidecar_client.set_sidecar_port(old_port)
-        _list_tools_cache.clear()
+        sidecar_client.set_sidecar_route(old_route)
+    (line,) = [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == "ivy_lsp.mcp.tools" and "-> sidecar" in r.getMessage()
+    ]
+    return line
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rule", [sidecar_client.ROUTE_OWN, sidecar_client.ROUTE_SLOT])
+async def test_the_route_line_says_whose_server_the_call_goes_to(caplog, rule):
+    """A reading must tell the session's own server from the workspace slot's."""
+    line = await _route_line(caplog, (19847, rule))
+
+    assert f"-> sidecar (port 19847, {rule}, delegation deadline" in line
+
+
+@pytest.mark.asyncio
+async def test_the_route_line_says_so_when_the_port_has_no_recorded_rule(caplog):
+    old_route = sidecar_client.get_sidecar_route()
+    caplog.set_level(logging.DEBUG, logger="ivy_lsp.mcp.tools")
+    try:
+        sidecar_client.set_sidecar_route(None)
+        with (
+            patch("ivy_lsp.mcp.tools.get_sidecar_port", return_value=19847),
+            patch(
+                "ivy_lsp.mcp.tools.call_sidecar_once",
+                new_callable=AsyncMock,
+                return_value=MagicMock(spec=CallToolResult),
+            ),
+        ):
+            await _try_sidecar_delegation(
+                "ivy_verify", {"test_file": "t.ivy"}, 900.0, call_id="test-call-14"
+            )
+    finally:
+        sidecar_client.set_sidecar_route(old_route)
+
+    (line,) = [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == "ivy_lsp.mcp.tools" and "-> sidecar" in r.getMessage()
+    ]
+    assert "-> sidecar (port 19847, rule not recorded, delegation deadline" in line
 
 
 # ---------------------------------------------------------------------------
@@ -255,6 +280,95 @@ async def test_cancel_safe_wait_for_no_cancel_leak():
 
 
 @pytest.mark.asyncio
+async def test_cancel_safe_wait_for_timeout_reaches_no_loop_exception_handler():
+    """The discarded task's CancelledError never escapes its done-callback.
+
+    Ticket 14's finding: ``_discard_result`` called ``t.result()`` on the
+    cancelled task, and asyncio logged ``Exception in callback`` at ERROR on
+    every timeout.
+    """
+    loop = asyncio.get_running_loop()
+    reported: list = []
+    previous = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, context: reported.append(context))
+    try:
+
+        async def slow():
+            await asyncio.sleep(999)
+
+        with pytest.raises(asyncio.TimeoutError):
+            await _cancel_safe_wait_for(slow(), timeout=0.05)
+        await asyncio.sleep(0.01)
+    finally:
+        loop.set_exception_handler(previous)
+
+    assert reported == []
+
+
+@pytest.mark.asyncio
+async def test_cancel_safe_wait_for_logs_the_discarded_outcome_at_debug(caplog):
+    """A late failure of the timed-out task is logged with context, not passed."""
+    caplog.set_level(logging.DEBUG, logger="ivy_lsp.mcp.client")
+
+    async def fails_when_cancelled():
+        try:
+            await asyncio.sleep(999)
+        except asyncio.CancelledError:
+            raise ValueError("late failure")
+
+    with pytest.raises(asyncio.TimeoutError):
+        await _cancel_safe_wait_for(fails_when_cancelled(), timeout=0.05)
+    await asyncio.sleep(0.01)
+
+    records = [r for r in caplog.records if r.name == "ivy_lsp.mcp.client"]
+    assert any(
+        "ValueError('late failure')" in r.getMessage() and "0.05" in r.getMessage()
+        for r in records
+    )
+    assert all(r.levelno == logging.DEBUG for r in records)
+
+
+@pytest.mark.parametrize("cancels", [1, 2])
+async def test_a_cancel_of_the_caller_ends_the_task_it_waits_for(cancels):
+    """A second cancel reaches the task too, and cuts its own ending short."""
+    running = asyncio.Event()
+    ends = []
+
+    async def work():
+        running.set()
+        try:
+            await asyncio.sleep(3600)
+        finally:
+            ends.append("stopping")
+            await asyncio.sleep(2 if cancels == 2 else 0)
+            ends.append("stopped")
+
+    call = asyncio.ensure_future(_cancel_safe_wait_for(work(), timeout=3600))
+    await running.wait()
+    for _ in range(cancels):
+        call.cancel()
+        await asyncio.sleep(0.05)
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(call, timeout=5.0)
+    assert ends == (["stopping", "stopped"] if cancels == 1 else ["stopping"])
+    assert [t for t in asyncio.all_tasks() if t.get_coro().__name__ == "work"] == []
+
+
+async def test_a_cancel_while_a_timed_out_task_ends_stays_a_cancel():
+    async def slow_to_stop():
+        try:
+            await asyncio.sleep(3600)
+        finally:
+            await asyncio.sleep(2)
+
+    call = asyncio.ensure_future(_cancel_safe_wait_for(slow_to_stop(), timeout=0.05))
+    await asyncio.sleep(0.2)
+    call.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(call, timeout=5.0)
+
+
+@pytest.mark.asyncio
 async def test_cancel_safe_wait_for_propagates_exception():
     """If the coroutine raises, the exception propagates through."""
 
@@ -263,57 +377,3 @@ async def test_cancel_safe_wait_for_propagates_exception():
 
     with pytest.raises(ValueError, match="test error"):
         await _cancel_safe_wait_for(broken(), timeout=5.0)
-
-
-# ---------------------------------------------------------------------------
-# Fix 2A: _cleanup_sidecar tests (cancel scope shielding)
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_cleanup_sidecar_catches_runtime_error():
-    """RuntimeError('cancel scope') in disconnect does not propagate."""
-    from ivy_lsp.mcp.tools import _cleanup_sidecar
-
-    mock_client = AsyncMock()
-    with patch(
-        "ivy_lsp.mcp.client.disconnect_sidecar",
-        new_callable=AsyncMock,
-        side_effect=RuntimeError("Attempted to exit a cancel scope that isn't current"),
-    ):
-        # Should not raise
-        await _cleanup_sidecar(mock_client)
-
-
-@pytest.mark.asyncio
-async def test_cleanup_sidecar_catches_cancelled_error():
-    """CancelledError in disconnect does not propagate."""
-    from ivy_lsp.mcp.tools import _cleanup_sidecar
-
-    mock_client = AsyncMock()
-    with patch(
-        "ivy_lsp.mcp.client.disconnect_sidecar",
-        new_callable=AsyncMock,
-        side_effect=asyncio.CancelledError(),
-    ):
-        await _cleanup_sidecar(mock_client)
-
-
-@pytest.mark.asyncio
-async def test_cleanup_sidecar_timeout():
-    """Cleanup returns within 3s+ even if disconnect hangs."""
-    from ivy_lsp.mcp.tools import _cleanup_sidecar
-
-    mock_client = AsyncMock()
-
-    async def hang(*_args, **_kwargs):
-        await asyncio.sleep(999)
-
-    with patch("ivy_lsp.mcp.client.disconnect_sidecar", new=hang):
-        import time as _time
-
-        start = _time.monotonic()
-        await _cleanup_sidecar(mock_client)
-        elapsed = _time.monotonic() - start
-        # Should complete within ~3s timeout + small margin
-        assert elapsed < 5.0

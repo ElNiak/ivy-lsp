@@ -2,27 +2,30 @@
 
 from __future__ import annotations
 
-import logging
 import os
 from typing import Any, Dict, List, Set
 
 from ivy_lsp.core.analysis.requirement_graph import EdgeType
 from ivy_lsp.core.protocols import IvyServerProtocol
+from ivy_lsp.infra.observability import get_logger
 from ivy_lsp.lsp.visualization import (
+    _belongs_to_file,
     _filter_by_protocol,
     _filter_by_scope,
     _get_requirement_graph,
     _resolve_scope,
 )
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 def handle_smart_suggestions(server: IvyServerProtocol, params: dict) -> dict:
     """Handle ivy/smartSuggestions request.
 
     Returns context-aware suggestions based on cursor position and
-    the semantic model's requirement graph.
+    the semantic model's requirement graph. A suggestion about an action or a
+    state variable carries its node's 0-based ``line``; a pattern hint, which
+    is about the file as a whole, carries none.
     """
     _not_ready: Dict[str, Any] = {"suggestions": [], "context": None}
     graph = _get_requirement_graph(server)
@@ -34,13 +37,14 @@ def handle_smart_suggestions(server: IvyServerProtocol, params: dict) -> dict:
         file_path = params.get("filePath", "")
         line = params.get("line", 0)
         action_name = params.get("actionName")
-        _context_hint = params.get("context", "")  # reserved for future use
 
         suggestions: List[Dict[str, Any]] = []
 
         if action_name:
             # --- Action-specific suggestions ---
-            reqs = snap.get_requirements_for_action(action_name)
+            # The name is looked up in the open document's protocol.
+            action_id = graph.node_id_for(file_path, action_name)
+            reqs = snap.get_requirements_for_action(action_id)
             seen_vars: Set[str] = set()
             for req in reqs:
                 for etype, target_id in snap.outgoing.get(req.id, []):
@@ -64,7 +68,9 @@ def handle_smart_suggestions(server: IvyServerProtocol, params: dict) -> dict:
                             "type": "state_var",
                             "name": var_node.name,
                             "qualifiedName": var_node.qualified_name,
+                            "protocol": var_node.protocol,
                             "file": var_node.file,
+                            "line": var_node.line,
                             "reason": (
                                 f"Used by related requirements but not yet "
                                 f"referenced in {action_name}"
@@ -73,7 +79,7 @@ def handle_smart_suggestions(server: IvyServerProtocol, params: dict) -> dict:
                         }
                     )
 
-            written_vars = snap.get_state_vars_written_by_action(action_name)
+            written_vars = snap.get_state_vars_written_by_action(action_id)
             for sv in written_vars:
                 guarded = any(
                     etype == EdgeType.READS and target == sv.id
@@ -85,7 +91,9 @@ def handle_smart_suggestions(server: IvyServerProtocol, params: dict) -> dict:
                         {
                             "type": "missing_guard",
                             "name": sv.name,
+                            "protocol": sv.protocol,
                             "file": sv.file,
+                            "line": sv.line,
                             "reason": (
                                 f"State var '{sv.name}' is written by "
                                 f"{action_name} but not guarded"
@@ -104,6 +112,14 @@ def handle_smart_suggestions(server: IvyServerProtocol, params: dict) -> dict:
             scoped_actions = _filter_by_protocol(
                 scoped_actions, params.get("protocolFilter")
             )
+            if file_path:
+                # A compile-found action is not a file's own: a file's
+                # suggestions never name one.
+                scoped_actions = {
+                    aid: a
+                    for aid, a in scoped_actions.items()
+                    if aid not in snap.compile_found_ids
+                }
             # Uncovered actions: actions with no CONSTRAINS edges
             for action_id, action_node in scoped_actions.items():
                 incoming = snap.incoming.get(action_id, [])
@@ -113,7 +129,9 @@ def handle_smart_suggestions(server: IvyServerProtocol, params: dict) -> dict:
                         {
                             "type": "uncovered_action",
                             "name": action_node.name,
+                            "protocol": action_node.protocol,
                             "file": action_node.file,
+                            "line": action_node.line,
                             "reason": (
                                 f"Action '{action_node.name}' has no monitor "
                                 f"requirements — consider adding before/after clauses"
@@ -134,7 +152,9 @@ def handle_smart_suggestions(server: IvyServerProtocol, params: dict) -> dict:
                         {
                             "type": "unguarded_state",
                             "name": sv_node.name,
+                            "protocol": sv_node.protocol,
                             "file": sv_node.file,
+                            "line": sv_node.line,
                             "reason": (
                                 f"State var '{sv_node.name}' is never read "
                                 f"by any requirement — may lack invariant checks"
@@ -143,50 +163,21 @@ def handle_smart_suggestions(server: IvyServerProtocol, params: dict) -> dict:
                         }
                     )
 
-            # C3: File-scoped filtering with fuzzy path matching
+            # C3: a suggestion is the file's only when its own file is that
+            # file, never by basename, path suffix or a shared name; a
+            # suggestion with no file is no file's.
             if file_path:
-                file_base = os.path.basename(file_path)
+                belongs = _belongs_to_file(file_path)
+                suggestions = [s for s in suggestions if belongs(s.get("file", ""))]
 
-                def _file_matches(f: str) -> bool:
-                    return (
-                        f == file_path
-                        or os.path.basename(f) == file_base
-                        or f.endswith("/" + file_path)
-                    )
-
-                file_actions = {
-                    aid for aid, a in snap.actions.items() if _file_matches(a.file)
-                }
-                file_vars = {
-                    vid for vid, v in snap.state_vars.items() if _file_matches(v.file)
-                }
-                file_action_names = {
-                    a.name for a in snap.actions.values() if a.id in file_actions
-                }
-                file_var_names = {
-                    v.name for v in snap.state_vars.values() if v.id in file_vars
-                }
-                if file_actions or file_vars:
-                    suggestions = [
-                        s
-                        for s in suggestions
-                        if _file_matches(s.get("file", ""))
-                        or s.get("name") in file_action_names
-                        or s.get("name") in file_var_names
-                    ]
-                else:
-                    # File has no actions/state vars — return only
-                    # file-matching suggestions, not the entire workspace
-                    suggestions = [
-                        s for s in suggestions if _file_matches(s.get("file", ""))
-                    ]
-
-            # C3: Sort by line proximity when both file_path and line given
-            if file_path and line:
+            # C3: Sort by line proximity when both file_path and line given.
+            # Lines are 0-based here, so line 0 is the file's first line: only
+            # an absent line, the cursor's or an item's, is no location.
+            if file_path and params.get("line") is not None:
 
                 def _proximity(s: dict) -> int:
-                    s_line = s.get("line", 0)
-                    return abs(s_line - line) if s_line else 9999
+                    s_line = s.get("line")
+                    return abs(s_line - line) if s_line is not None else 9999
 
                 suggestions.sort(key=_proximity)
 
@@ -200,8 +191,10 @@ def handle_smart_suggestions(server: IvyServerProtocol, params: dict) -> dict:
                             "type": "pattern_hint",
                             "message": (
                                 "This looks like a variant/message definition file. "
-                                "Consider using /nct-add-pattern to scaffold "
-                                "monitors and serdes."
+                                "Scaffold its monitors and serdes with "
+                                'ivy_patterns(mode="scaffold", protocol="<protocol>", '
+                                'pattern="monitors") and ivy_patterns(mode="scaffold", '
+                                'protocol="<protocol>", pattern="serdes").'
                             ),
                             "priority": "low",
                         }
@@ -212,7 +205,8 @@ def handle_smart_suggestions(server: IvyServerProtocol, params: dict) -> dict:
                             "type": "pattern_hint",
                             "message": (
                                 "This is a serialization file. Ensure enum states "
-                                'match variant tags 1:1 (use ivy_patterns(mode="validate") '
+                                "match variant tags 1:1 (use "
+                                'ivy_patterns(mode="validate") '
                                 "to validate)."
                             ),
                             "priority": "low",

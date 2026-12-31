@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import enum
-import logging
 import os
 import re
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -13,132 +12,12 @@ from lsprotocol import types as lsp
 from lsprotocol.types import SymbolKind
 
 from ivy_lsp.core.parsing.symbols import IvySymbol
+from ivy_lsp.core.parsing.token_stream import reserved_words
 from ivy_lsp.infra.utils import uri_to_path
-
-logger = logging.getLogger(__name__)
+from ivy_lsp.infra.utils.scope_ranking import label_row_ranker, rank_by_scope
+from ivy_lsp.lsp.navigation.hover import detail_with_keyword
 
 MAX_COMPLETIONS = 300
-
-# Load keywords from ivy lexer with frozen fallback.
-try:
-    from ivy.ivy_lexer import all_reserved
-
-    IVY_KEYWORDS: List[str] = sorted(all_reserved.keys())
-except ImportError:
-    IVY_KEYWORDS = [
-        "action",
-        "after",
-        "alias",
-        "around",
-        "assert",
-        "assume",
-        "attribute",
-        "axiom",
-        "before",
-        "call",
-        "class",
-        "common",
-        "concept",
-        "conjecture",
-        "constructor",
-        "debug",
-        "decreases",
-        "definition",
-        "delegate",
-        "derived",
-        "destructor",
-        "else",
-        "ensure",
-        "ensures",
-        "entry",
-        "eventually",
-        "execute",
-        "exists",
-        "explicit",
-        "export",
-        "extract",
-        "false",
-        "field",
-        "finite",
-        "for",
-        "forall",
-        "forget",
-        "fresh",
-        "from",
-        "function",
-        "ghost",
-        "global",
-        "globally",
-        "if",
-        "implement",
-        "implementation",
-        "import",
-        "in",
-        "include",
-        "individual",
-        "init",
-        "instance",
-        "instantiate",
-        "interpret",
-        "invariant",
-        "isa",
-        "isolate",
-        "let",
-        "local",
-        "macro",
-        "match",
-        "maximizing",
-        "method",
-        "minimizing",
-        "mixin",
-        "mixord",
-        "module",
-        "named",
-        "null",
-        "object",
-        "of",
-        "old",
-        "parameter",
-        "params",
-        "private",
-        "process",
-        "progress",
-        "proof",
-        "property",
-        "relation",
-        "rely",
-        "require",
-        "requires",
-        "returns",
-        "scenario",
-        "schema",
-        "set",
-        "some",
-        "specification",
-        "state",
-        "struct",
-        "subclass",
-        "tactic",
-        "temporal",
-        "template",
-        "theorem",
-        "this",
-        "thunk",
-        "trigger",
-        "true",
-        "trusted",
-        "type",
-        "unfold",
-        "unprovable",
-        "update",
-        "using",
-        "var",
-        "variant",
-        "while",
-        "with",
-    ]
-
-IVY_KEYWORDS_SET: Set[str] = set(IVY_KEYWORDS)
 
 
 class CompletionContext(enum.Enum):
@@ -208,28 +87,44 @@ def get_completions(
     position: lsp.Position,
     source_lines: List[str],
     requirement_graph: Any = None,
-    semantic_model: Any = None,
-) -> List[lsp.CompletionItem]:
-    """Compute completion items for the given position."""
+) -> lsp.CompletionList:
+    """Compute completion items for the given position.
+
+    A symbol item's detail is its row's alone (``detail_with_keyword``): the
+    semantic model adds nothing to it, since a lookup by bare name can reach
+    another declaration of the same name. Hover is where the model's facts show.
+
+    Args:
+        indexer: The workspace indexer whose rows the items are made from.
+        filepath: The file being edited.
+        position: The cursor position.
+        source_lines: The document's lines.
+        requirement_graph: The copy of the requirement graph to read semantic
+            completions from, or None.
+
+    Returns:
+        The completion items, marked incomplete when a list was cut at
+        ``MAX_COMPLETIONS``, so the client asks again as the user types.
+    """
     if position.line < 0 or position.line >= len(source_lines):
-        return []
+        return lsp.CompletionList(is_incomplete=False, items=[])
 
     line_text = source_lines[position.line]
     ctx, prefix, scope_name = detect_context(line_text, position.character)
 
     if ctx == CompletionContext.DOT_ACCESS:
-        items = _dot_access_completions(indexer, filepath, scope_name, prefix)
-        if semantic_model is not None:
-            _enrich_items_from_semantic_model(items, semantic_model)
-        return items
+        items, cut = _dot_access_completions(indexer, filepath, scope_name, prefix)
+        return lsp.CompletionList(is_incomplete=cut, items=items)
     elif ctx == CompletionContext.INCLUDE:
-        return _include_completions(indexer, filepath, prefix)
+        items, cut = _include_completions(indexer, filepath, prefix)
+        return lsp.CompletionList(is_incomplete=cut, items=items)
     elif ctx == CompletionContext.AFTER_KEYWORD:
-        return _after_keyword_completions(
+        items = _after_keyword_completions(
             indexer, filepath, prefix, scope_name, requirement_graph
         )
+        return lsp.CompletionList(is_incomplete=False, items=items)
     else:
-        items = _general_completions(indexer, filepath, prefix)
+        items, cut = _general_completions(indexer, filepath, prefix)
         # Merge semantic completions when available (C6)
         if requirement_graph is not None:
             block_type = _detect_block_type(source_lines, position.line)
@@ -256,49 +151,74 @@ def get_completions(
                         sort_text=d.get("sortText"),
                     )
                 )
-        if semantic_model is not None:
-            _enrich_items_from_semantic_model(items, semantic_model)
-        return items
+        return lsp.CompletionList(is_incomplete=cut, items=items)
+
+
+def _cut(items: List[lsp.CompletionItem]) -> Tuple[List[lsp.CompletionItem], bool]:
+    """Return *items* cut at ``MAX_COMPLETIONS``, and whether anything was cut."""
+    return items[:MAX_COMPLETIONS], len(items) > MAX_COMPLETIONS
+
+
+def _label_items(
+    indexer, filepath: str, rows_by_label: Dict[str, List[IvySymbol]]
+) -> List[lsp.CompletionItem]:
+    """Make one item per label, from the row ``rank_label_rows`` puts first.
+
+    A label with one row takes it; the labels keep the order of *rows_by_label*.
+    """
+    scope_files: set = set()
+    if hasattr(indexer, "get_scope_files_for_file"):
+        scope_files = indexer.get_scope_files_for_file(filepath)
+    rank = label_row_ranker(
+        filepath, scope_files, resolver=getattr(indexer, "resolver", None)
+    )
+    items: List[lsp.CompletionItem] = []
+    for label, rows in rows_by_label.items():
+        row = rows[0]
+        if len(rows) > 1:
+            row = rank(rows)[0]
+        items.append(
+            lsp.CompletionItem(
+                label=label,
+                kind=_symbol_kind_to_completion_kind(row.kind),
+                detail=detail_with_keyword(row),
+            )
+        )
+    return items
 
 
 def _dot_access_completions(
     indexer, filepath: str, scope_name: str, prefix: str
-) -> List[lsp.CompletionItem]:
-    """Complete children of a named scope (after '.')."""
+) -> Tuple[List[lsp.CompletionItem], bool]:
+    """Complete children of a named scope (after '.').
+
+    Returns:
+        One item per child label, and whether the list was cut.
+    """
     symbols = indexer.lookup_qualified_symbols(scope_name)
     if not symbols:
-        return []
+        return [], False
 
     # Rank parent symbols by layer when duplicates exist across layers
     if len(symbols) > 1 and hasattr(indexer, "get_scope_files_for_file"):
-        from ivy_lsp.infra.utils.scope_ranking import rank_by_scope
-
         scope_files = indexer.get_scope_files_for_file(filepath)
         resolver = getattr(indexer, "resolver", None)
         symbols = rank_by_scope(symbols, filepath, scope_files, resolver=resolver)
 
-    items: List[lsp.CompletionItem] = []
-    seen: Set[str] = set()
+    rows_by_label: Dict[str, List[IvySymbol]] = {}
     for parent in symbols:
         for child in parent.children:
+            if child.synthetic:
+                continue
             if prefix and not child.name.lower().startswith(prefix.lower()):
                 continue
-            if child.name in seen:
-                continue
-            seen.add(child.name)
-            items.append(
-                lsp.CompletionItem(
-                    label=child.name,
-                    kind=_symbol_kind_to_completion_kind(child.kind),
-                    detail=child.detail,
-                )
-            )
-    return items[:MAX_COMPLETIONS]
+            rows_by_label.setdefault(child.name, []).append(child)
+    return _cut(_label_items(indexer, filepath, rows_by_label))
 
 
 def _include_completions(
     indexer, filepath: str, prefix: str
-) -> List[lsp.CompletionItem]:
+) -> Tuple[List[lsp.CompletionItem], bool]:
     """Complete include filenames, scoped to the current file's mirror scope.
 
     When the file belongs to an endpoint mirror test scope, only files
@@ -339,24 +259,30 @@ def _include_completions(
                 sort_text=sort_text,
             )
         )
-    return items[:MAX_COMPLETIONS]
+    return _cut(items)
 
 
 def _general_completions(
     indexer, filepath: str, prefix: str
-) -> List[lsp.CompletionItem]:
-    """Return all symbols in scope + keywords, filtered by prefix."""
-    items: List[lsp.CompletionItem] = []
-    seen: Set[str] = set()
-    lower_prefix = prefix.lower()
+) -> Tuple[List[lsp.CompletionItem], bool]:
+    """Return one item per label in scope, then the keywords, filtered by prefix.
 
-    # Symbols in scope
-    scope_symbols = indexer.get_symbols_in_scope(filepath)
-    for sym in scope_symbols:
-        _add_symbol_completions(sym, lower_prefix, seen, items)
+    The scope's rows come in sorted file order; the labels keep the order in
+    which that walk first meets them, so the cut at ``MAX_COMPLETIONS`` is the
+    same in every process.
+
+    Returns:
+        The items, and whether the list was cut.
+    """
+    lower_prefix = prefix.lower()
+    rows_by_label: Dict[str, List[IvySymbol]] = {}
+    for sym in indexer.get_symbols_in_scope(filepath):
+        _gather_label_rows(sym, lower_prefix, rows_by_label)
+    items = _label_items(indexer, filepath, rows_by_label)
+    seen: Set[str] = set(rows_by_label)
 
     # Keywords
-    for kw in IVY_KEYWORDS:
+    for kw in sorted(reserved_words()):
         if kw in seen:
             continue
         if lower_prefix and not kw.startswith(lower_prefix):
@@ -369,32 +295,29 @@ def _general_completions(
             )
         )
 
-    return items[:MAX_COMPLETIONS]
+    return _cut(items)
 
 
-def _add_symbol_completions(
+def _gather_label_rows(
     sym: IvySymbol,
     lower_prefix: str,
-    seen: Set[str],
-    items: List[lsp.CompletionItem],
+    rows_by_label: Dict[str, List[IvySymbol]],
 ) -> None:
-    """Add a symbol and its children to the completion list."""
-    if sym.name not in seen:
-        if not lower_prefix or sym.name.lower().startswith(lower_prefix):
-            seen.add(sym.name)
-            items.append(
-                lsp.CompletionItem(
-                    label=sym.name,
-                    kind=_symbol_kind_to_completion_kind(sym.kind),
-                    detail=sym.detail,
-                )
-            )
+    """Gather a symbol and its children under their labels, in walk order.
+
+    A synthetic row (a name Ivy's parser invented) is no item; its children
+    are still walked.
+    """
+    if not sym.synthetic and (
+        not lower_prefix or sym.name.lower().startswith(lower_prefix)
+    ):
+        rows_by_label.setdefault(sym.name, []).append(sym)
     for child in sym.children:
-        _add_symbol_completions(child, lower_prefix, seen, items)
+        _gather_label_rows(child, lower_prefix, rows_by_label)
 
 
 def _detect_block_type(source_lines: List[str], line: int) -> str:
-    """Scan backwards from *line* to find if cursor is in a before/after/around block."""
+    """Scan back from *line* to find if cursor is in a before/after/around block."""
     for i in range(line, -1, -1):
         stripped = source_lines[i].strip()
         if re.match(r"^before\s+", stripped):
@@ -421,10 +344,12 @@ def _after_keyword_completions(
     items: List[lsp.CompletionItem] = []
 
     if keyword in ("before", "after", "around"):
-        # Suggest action names from the graph
+        # Suggest the open document's protocol's action names from the graph
         if requirement_graph is not None:
-            for action_id in requirement_graph.actions:
-                action = requirement_graph.actions[action_id]
+            protocol = requirement_graph.protocol_of(filepath)
+            for action in requirement_graph.snapshot().actions.values():
+                if action.protocol != protocol:
+                    continue
                 if not prefix or action.name.lower().startswith(prefix.lower()):
                     items.append(
                         lsp.CompletionItem(
@@ -461,7 +386,8 @@ def compute_semantic_completions(
     """Compute context-aware completion items from the requirement graph.
 
     Args:
-        graph: RequirementGraph instance (or None)
+        graph: RequirementGraph instance (or None), read through one copy of it
+            (``snapshot()``)
         filepath: Current file path
         line: Current line number
         block_type: "before", "after", or "body"
@@ -476,20 +402,27 @@ def compute_semantic_completions(
 
     completions: List[Dict[str, str]] = []
 
-    # Find which action's monitor block we're in
-    action_name = _find_enclosing_action(graph, filepath, line)
+    # Find which action's monitor block we're in; names resolve in the open
+    # document's protocol
+    snap = graph.snapshot()
+    action_name = _find_enclosing_action(snap, filepath, line)
+    protocol = graph.protocol_of(filepath)
 
     if action_name and block_type in ("before", "body"):
         # In before/body blocks: suggest state vars commonly used in require
-        reqs = graph.get_requirements_for_action(action_name)
+        reqs = snap.get_requirements_for_action(
+            graph.node_id_for(filepath, action_name)
+        )
         seen_vars: Set[str] = set()
         for req in reqs:
-            for etype, target_id in graph.get_outgoing_edges(req.id):
+            for etype, target_id in snap.get_outgoing_edges(req.id):
                 if etype == EdgeType.READS:
                     seen_vars.add(target_id)
 
-        # Suggest all state vars, prioritizing those already used
-        for var_id, var_node in graph.state_vars.items():
+        # Suggest all the protocol's state vars, prioritizing those already used
+        for var_id, var_node in snap.state_vars.items():
+            if var_node.protocol != protocol:
+                continue
             priority = "high" if var_id in seen_vars else "low"
             completions.append(
                 {
@@ -506,9 +439,11 @@ def compute_semantic_completions(
             )
 
     elif action_name and block_type == "after":
-        # In after blocks: suggest state vars commonly written
-        written = graph.get_all_state_vars_written()
+        # In after blocks: suggest the protocol's state vars commonly written
+        written = snap.get_all_state_vars_written()
         for sv in written:
+            if sv.protocol != protocol:
+                continue
             completions.append(
                 {
                     "label": sv.name,
@@ -526,7 +461,8 @@ def _find_enclosing_action(graph: Any, filepath: str, line: int) -> Optional[str
     """Find the action name for the monitor block at the given line.
 
     Searches requirements in the graph for one whose file matches and
-    whose line is within a proximity window (10 lines) of the cursor.
+    whose line is within a proximity window (10 lines) of the cursor. The
+    caller passes the copy of the graph it reads (``snapshot()``).
     """
     for req in graph.requirements.values():
         if req.file == filepath and abs(req.line - line) <= 10:
@@ -534,40 +470,12 @@ def _find_enclosing_action(graph: Any, filepath: str, line: int) -> Optional[str
     return None
 
 
-def _enrich_items_from_semantic_model(
-    items: List[lsp.CompletionItem],
-    semantic_model: Any,
-) -> None:
-    """Enrich CompletionItems with type details from the SemanticModel.
-
-    For each item, if a matching SymbolNode exists in the model, its
-    params and return_sort are added to the detail string.
-    """
-    if semantic_model is None or not items:
-        return
-    try:
-        from ivy_lsp.core.semantic.node_filters import first_node_of_type
-        from ivy_lsp.core.semantic.nodes import SymbolNode
-
-        for item in items:
-            candidates = semantic_model.get_nodes_by_name(item.label)
-            sn = first_node_of_type(candidates, SymbolNode)
-            if sn is None:
-                continue
-            parts = []
-            if sn.params:
-                parts.append(f"({', '.join(sn.params)})")
-            if sn.return_sort:
-                parts.append(f"-> {sn.return_sort}")
-            if parts:
-                extra = " ".join(parts)
-                item.detail = f"{item.detail}  {extra}" if item.detail else extra
-    except Exception:
-        logger.debug("Failed to enrich completions from semantic model", exc_info=True)
-
-
 def register(server) -> None:
-    """Register the textDocument/completion feature handler."""
+    """Register the textDocument/completion feature handler.
+
+    The handler reads the indexer's rows and its requirement graph; it does
+    not read the server's semantic model, so each item's detail is its row's.
+    """
 
     @server.feature(
         lsp.TEXT_DOCUMENT_COMPLETION,
@@ -575,7 +483,7 @@ def register(server) -> None:
     )
     async def completion(
         params: lsp.CompletionParams,
-    ) -> Optional[List[lsp.CompletionItem]]:
+    ) -> Optional[lsp.CompletionList]:
         uri = params.text_document.uri
         doc = server.workspace.get_text_document(uri)
         if server.indexer is None:
@@ -583,7 +491,6 @@ def register(server) -> None:
         lines = doc.source.split("\n") if doc.source else []
         filepath = uri_to_path(uri)
         graph = server.indexer.requirement_graph
-        model = server.semantic_model
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(
             None,
@@ -593,6 +500,5 @@ def register(server) -> None:
                 params.position,
                 lines,
                 requirement_graph=graph,
-                semantic_model=model,
             ),
         )

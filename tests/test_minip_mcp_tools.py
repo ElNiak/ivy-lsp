@@ -5,14 +5,6 @@ across the multi-directory minip workspace.
 """
 
 import os
-import sys
-from pathlib import Path
-
-import pytest
-
-IVY_ROOT = Path(__file__).resolve().parent.parent
-if str(IVY_ROOT) not in sys.path:
-    sys.path.insert(0, str(IVY_ROOT))
 
 from tests.conftest import MINIP_DIR, MINIP_STACK_DIR
 
@@ -27,7 +19,7 @@ class TestIncludeGraphMinip:
     def test_ping_shim_is_hub(self, minip_indexer):
         """ping_shim.ivy should include many files (it's the central hub)."""
         shim_path = str(MINIP_DIR / "minip_shims" / "ping_shim.ivy")
-        includes = minip_indexer.include_graph.get_includes(shim_path)
+        includes = set(minip_indexer.include_graph.to_edges().get(shim_path, []))
         # ping_shim includes ~8 intra-workspace modules (some stdlib unresolved)
         assert len(includes) >= 4, (
             f"Expected ping_shim to include 4+ files, got {len(includes)}: "
@@ -37,7 +29,7 @@ class TestIncludeGraphMinip:
     def test_ping_types_has_no_includes(self, minip_indexer):
         """ping_types.ivy has no include statements — leaf node."""
         types_path = str(MINIP_STACK_DIR / "ping_types.ivy")
-        includes = minip_indexer.include_graph.get_includes(types_path)
+        includes = set(minip_indexer.include_graph.to_edges().get(types_path, []))
         assert len(includes) == 0, (
             f"ping_types.ivy should have no includes, got: "
             f"{[os.path.basename(f) for f in includes]}"
@@ -64,7 +56,7 @@ class TestIncludeGraphMinip:
     def test_include_edges_span_directories(self, minip_indexer):
         """Include edges should connect files across different subdirectories."""
         shim_path = str(MINIP_DIR / "minip_shims" / "ping_shim.ivy")
-        includes = minip_indexer.include_graph.get_includes(shim_path)
+        includes = set(minip_indexer.include_graph.to_edges().get(shim_path, []))
         include_dirs = {os.path.basename(os.path.dirname(f)) for f in includes}
         # shim includes files from minip_stack at minimum
         assert (
@@ -131,7 +123,7 @@ class TestFileDiscoveryMinip:
     def test_file_count_matches_expected(self, minip_indexer):
         """Should find exactly 19 .ivy files (17 stack + 2 test specs).
 
-        The test/ subdirectory is excluded by _EXCLUDED_DIR_BASENAMES, so
+        The test/ subdirectory is excluded by RESOLVER_EXCLUDE_DIRS, so
         the actual count may be less if minip_tests is structured under test/.
         """
         all_files = minip_indexer.get_all_ivy_file_paths()

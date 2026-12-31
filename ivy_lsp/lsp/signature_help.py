@@ -7,15 +7,14 @@ Triggers on ``(`` and ``,`` characters.
 from __future__ import annotations
 
 import asyncio
-import logging
 import re
 from typing import List, Optional
 
 from lsprotocol import types as lsp
 
-from ivy_lsp.infra.utils import uri_to_path
+from ivy_lsp.infra.observability import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 def _parse_parameters(detail: Optional[str]) -> List[lsp.ParameterInformation]:
@@ -82,7 +81,6 @@ def _find_call_context(line_text: str, character: int) -> Optional[tuple[str, in
 
 def compute_signature_help(
     indexer,
-    filepath: str,
     source_lines: List[str],
     position: lsp.Position,
 ) -> Optional[lsp.SignatureHelp]:
@@ -91,6 +89,16 @@ def compute_signature_help(
     Looks backward from the cursor position to find the function name
     and active parameter, then looks up the symbol's detail string
     to extract parameter information.
+
+    Args:
+        indexer: The workspace indexer that looks the called name up, or None.
+        source_lines: The current document split into lines.
+        position: The cursor position (0-based line and character).
+
+    Returns:
+        The called name's signature with its active parameter, or None when the
+        cursor is outside the document or in no call, there is no indexer or the
+        name is not indexed.
     """
     if position.line < 0 or position.line >= len(source_lines):
         return None
@@ -150,14 +158,12 @@ def register(server) -> None:
             if not doc.source:
                 return None
             lines = doc.source.split("\n")
-            filepath = uri_to_path(uri)
             indexer = getattr(server, "indexer", None)
             loop = asyncio.get_running_loop()
             return await loop.run_in_executor(
                 None,
                 compute_signature_help,
                 indexer,
-                filepath,
                 lines,
                 params.position,
             )

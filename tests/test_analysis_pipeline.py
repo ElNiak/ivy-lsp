@@ -1,18 +1,30 @@
 """Tests for the three-tier analysis pipeline orchestrator."""
 
+import logging
+import threading
 import unittest.mock as mock
+from types import SimpleNamespace
+
+import pytest
 
 from ivy_lsp.core.adapters.null_adapter import (
     NullAstEnrichmentAdapter,
     NullCompilerAdapter,
-    NullParserAdapter,
 )
 from ivy_lsp.core.adapters.protocols import TypeAnnotation
+from ivy_lsp.core.analysis.requirement_graph import RequirementGraph
+from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel
 from ivy_lsp.core.parsing.parser_session import ParseResult
+from ivy_lsp.core.semantic import analysis_pipeline as ap
 from ivy_lsp.core.semantic.analysis_pipeline import AnalysisPipeline
 from ivy_lsp.core.semantic.edges import SemanticEdgeType
 from ivy_lsp.core.semantic.model import SemanticModel
 from ivy_lsp.core.semantic.nodes import RfcAnnotation, SymbolNode, TypeNode
+from ivy_lsp.lsp.commands_helpers import resolve_tester_target
+from tests.helpers import save_targets
+from tests.helpers.clocks import WallClock
+from tests.helpers.log_records import without_session_notice
+from tests.helpers.null_parser import NullParserAdapter
 
 # ---------------------------------------------------------------------------
 # Helper: stub adapters that return controllable data
@@ -147,8 +159,8 @@ class TestTier1:
 class TestTier2:
     """Tier 2 should parse AST and extract type/symbol info."""
 
-    def test_tier2_with_null_adapters_produces_only_annotations(self):
-        """Null adapters parse fails -> only RFC annotations end up in model."""
+    def test_tier2_with_null_adapters_keeps_the_lexer_tiers_rows(self):
+        """A parse that fails leaves the RFC annotations and the lexer tier's rows."""
         model = SemanticModel()
         pipeline = AnalysisPipeline(
             model=model,
@@ -161,8 +173,8 @@ class TestTier2:
         pipeline.run_tier2(source, "test.ivy")
 
         nodes = model.get_nodes_in_file("test.ivy")
-        assert len(nodes) == 1
-        assert isinstance(nodes[0], RfcAnnotation)
+        assert sorted(type(n).__name__ for n in nodes) == ["RfcAnnotation", "TypeNode"]
+        assert [n.qualified_name for n in model.get_nodes_by_type(TypeNode)] == ["cid"]
 
     def test_tier2_creates_type_nodes(self):
         """Stub adapter returning a type annotation should produce TypeNode."""
@@ -189,6 +201,9 @@ class TestTier2:
         assert type_nodes[0].name == "cid"
         assert type_nodes[0].qualified_name == "quic.cid"
         assert type_nodes[0].tier == "tier2"
+        # An annotation's line counts from 0, a node's from 1.
+        assert type_nodes[0].line == 6
+        assert type_nodes[0].id == "types.ivy:6:quic.cid:type"
 
     def test_tier2_creates_symbol_nodes_for_actions(self):
         """Stub adapter returning action type annotation -> SymbolNode."""
@@ -219,9 +234,26 @@ class TestTier2:
         assert sym_nodes[0].kind == "action"
         assert sym_nodes[0].params == ["src:cid", "dst:cid"]
         assert sym_nodes[0].tier == "tier2"
+        assert sym_nodes[0].line == 11
+        assert sym_nodes[0].id == "actions.ivy:11:quic.send:symbol"
 
-    def test_tier2_creates_has_param_edges(self):
-        """Actions with parameters should generate HAS_PARAM edges."""
+    def test_tier2_gives_no_line_to_a_declaration_whose_line_is_unknown(self):
+        """An unknown line stays 0, which no reader takes for the file's first line."""
+        model = SemanticModel()
+        ta = TypeAnnotation(name="cid", qualified_name="cid", sort_name="cid")
+        pipeline = AnalysisPipeline(
+            model=model,
+            parser_adapter=StubParserAdapter(success=True),
+            enrichment_adapter=StubEnrichmentAdapter([ta]),
+            compiler_adapter=NullCompilerAdapter(),
+        )
+
+        pipeline.run_tier2("#lang ivy1.7\ntype cid\n", "types.ivy")
+
+        assert [n.line for n in model.get_nodes_by_type(TypeNode)] == [0]
+
+    def test_tier2_makes_no_edge_for_an_actions_parameters(self):
+        """The semantic model's only edges are calls: a parameter's sort gives none."""
         model = SemanticModel()
         ta = TypeAnnotation(
             name="send",
@@ -243,12 +275,8 @@ class TestTier2:
 
         sym_nodes = model.get_nodes_by_type(SymbolNode)
         assert len(sym_nodes) == 1
-        node_id = sym_nodes[0].id
-        outgoing = model.get_outgoing(node_id, SemanticEdgeType.HAS_PARAM)
-        assert len(outgoing) == 2
-        targets = {target for _, target in outgoing}
-        assert "cid" in targets
-        assert "pkt_num" in targets
+        assert sym_nodes[0].params == ["src:cid", "dst:pkt_num"]
+        assert model.edge_count() == 0
 
     def test_tier2_creates_enum_as_type_node(self):
         """Enum types should be TypeNode regardless of sort_name."""
@@ -350,14 +378,15 @@ class TestTier2:
 class StubCompilerAdapter:
     """Compiler adapter returning configurable CompileResult."""
 
-    def __init__(self, success: bool = True) -> None:
+    def __init__(self, success: bool = True, ir=None) -> None:
         self._success = success
+        self._ir = ir
         self._callback_called = False
 
     def compile(self, source: str, filename: str):
         from ivy_lsp.core.adapters.protocols import CompileResult
 
-        return CompileResult(success=self._success)
+        return CompileResult(success=self._success, ir=self._ir)
 
     def compile_background(self, source, filename, callback=None):
         result = self.compile(source, filename)
@@ -394,70 +423,6 @@ class TestTier3:
 
         pipeline.run_tier3_background("type cid\n", "test.ivy")
         assert compiler._callback_called
-
-    def test_tier3_track_state_false_does_not_set_running_flag(self):
-        """When track_state=False, _tier3_running should NOT be set."""
-        model = SemanticModel()
-        compiler = StubCompilerAdapter(success=True)
-        pipeline = AnalysisPipeline(
-            model=model,
-            parser_adapter=NullParserAdapter(),
-            enrichment_adapter=NullAstEnrichmentAdapter(),
-            compiler_adapter=compiler,
-        )
-
-        pipeline.run_tier3_background("type cid\n", "test.ivy", track_state=False)
-        assert pipeline._tier3.running is False
-        assert pipeline._tier3.current_file is None
-
-    def test_tier3_track_state_false_still_records_result(self):
-        """When track_state=False, _record_tier3_result() should still be called."""
-        model = SemanticModel()
-        compiler = StubCompilerAdapter(success=True)
-        pipeline = AnalysisPipeline(
-            model=model,
-            parser_adapter=NullParserAdapter(),
-            enrichment_adapter=NullAstEnrichmentAdapter(),
-            compiler_adapter=compiler,
-        )
-
-        pipeline.run_tier3_background("type cid\n", "test.ivy", track_state=False)
-        state = pipeline.get_pipeline_state()
-        assert state["tier3FileCount"] == 1
-        assert state["tier3Succeeded"] == 1
-
-    def test_tier3_track_state_true_sets_running_flag(self):
-        """When track_state=True (default), _tier3_running is managed normally."""
-        model = SemanticModel()
-        compiler = StubCompilerAdapter(success=True)
-        pipeline = AnalysisPipeline(
-            model=model,
-            parser_adapter=NullParserAdapter(),
-            enrichment_adapter=NullAstEnrichmentAdapter(),
-            compiler_adapter=compiler,
-        )
-
-        # After synchronous completion, running should be False again
-        pipeline.run_tier3_background("type cid\n", "test.ivy", track_state=True)
-        assert pipeline._tier3.running is False
-
-    def test_tier3_track_state_false_failure_does_not_touch_flags(self):
-        """When track_state=False and compilation fails, flags stay untouched."""
-        model = SemanticModel()
-        compiler = StubCompilerAdapter(success=False)
-        pipeline = AnalysisPipeline(
-            model=model,
-            parser_adapter=NullParserAdapter(),
-            enrichment_adapter=NullAstEnrichmentAdapter(),
-            compiler_adapter=compiler,
-        )
-
-        pipeline.run_tier3_background("bad\n", "test.ivy", track_state=False)
-        assert pipeline._tier3.running is False
-        assert pipeline._tier3.current_file is None
-        # But failure is still recorded
-        state = pipeline.get_pipeline_state()
-        assert state["tier3Failed"] == 1
 
     def test_tier3_callback_on_failure_does_not_update_model(self):
         model = SemanticModel()
@@ -529,6 +494,16 @@ class TestAnalyzeOrchestration:
         # tier3 is noop, tier1/tier2 were NOT run
         assert model.node_count() == 0
 
+    def test_an_unknown_trigger_is_refused_before_any_tier_runs(self):
+        model = SemanticModel()
+        pipeline = self._make_pipeline(model)
+
+        source = "require x; # [rfc9000:4.1]\n"
+        with pytest.raises(ValueError, match="pull"):
+            pipeline.analyze(source, "test.ivy", trigger="pull")
+
+        assert model.node_count() == 0
+
     def test_default_trigger_is_change(self):
         model = SemanticModel()
         pipeline = self._make_pipeline(model)
@@ -544,15 +519,15 @@ class TestAnalyzeOrchestration:
         model = SemanticModel()
         pipeline = self._make_pipeline(model)
 
-        pipeline.analyze("require x; # [a]\n", "file_a.ivy", trigger="change")
-        pipeline.analyze("require y; # [b]\n", "file_b.ivy", trigger="change")
+        pipeline.analyze("require x; # [rfc9000:1]\n", "file_a.ivy", trigger="change")
+        pipeline.analyze("require y; # [rfc9000:2]\n", "file_b.ivy", trigger="change")
 
         nodes_a = model.get_nodes_in_file("file_a.ivy")
         nodes_b = model.get_nodes_in_file("file_b.ivy")
         assert len(nodes_a) == 1
         assert len(nodes_b) == 1
-        assert nodes_a[0].tags == ["a"]
-        assert nodes_b[0].tags == ["b"]
+        assert nodes_a[0].tags == ["rfc9000:1"]
+        assert nodes_b[0].tags == ["rfc9000:2"]
 
 
 # ---------------------------------------------------------------------------
@@ -567,7 +542,6 @@ class TestPipelineState:
         from ivy_lsp.core.adapters.null_adapter import (
             NullAstEnrichmentAdapter,
             NullCompilerAdapter,
-            NullParserAdapter,
         )
 
         m = model or SemanticModel()
@@ -677,43 +651,18 @@ class TestPipelineState:
         state = pipeline.get_pipeline_state()
         assert state["tier3Pending"] == 0
 
-    def test_tier3_pending_zero_after_track_state_true(self):
-        """track_state=True (default) should not touch _tier3_pending."""
-        pipeline, _ = self._make_pipeline(compiler=StubCompilerAdapter(success=True))
-        pipeline.run_tier3_background("ok\n", "a.ivy", track_state=True)
-        state = pipeline.get_pipeline_state()
-        assert state["tier3Pending"] == 0
+    def test_an_on_save_compile_leaves_tier3_pending_at_zero(self):
+        """tier3Pending counts bulk submissions only: an on-save compile is none."""
+        from ivy_lsp.core.adapters.protocols import CompileResult
 
-    def test_tier3_pending_zero_after_track_state_false_completes(self):
-        """track_state=False increments then decrements on synchronous completion."""
-        pipeline, _ = self._make_pipeline(compiler=StubCompilerAdapter(success=True))
-        pipeline.run_tier3_background("ok\n", "a.ivy", track_state=False)
-        state = pipeline.get_pipeline_state()
-        assert state["tier3Pending"] == 0
-
-    def test_tier3_pending_zero_after_track_state_false_failure(self):
-        """track_state=False decrements even on failure."""
-        pipeline, _ = self._make_pipeline(compiler=StubCompilerAdapter(success=False))
-        pipeline.run_tier3_background("bad\n", "a.ivy", track_state=False)
-        state = pipeline.get_pipeline_state()
-        assert state["tier3Pending"] == 0
-
-    def test_tier3_pending_increments_before_callback(self):
-        """Pending should be 1 while callback has not yet fired."""
         model = SemanticModel()
-        captured_pending = []
+        in_flight = []
+        outcomes = [True, False]
 
         class DelayedCompiler:
             def compile_background(self, source, filename, callback):
-                # Before calling back, check the pending count
-                captured_pending.append(model)
-                state = pipeline.get_pipeline_state()
-                captured_pending.clear()
-                captured_pending.append(state["tier3Pending"])
-                # Now call back
-                from ivy_lsp.core.adapters.protocols import CompileResult
-
-                callback(CompileResult(success=True))
+                in_flight.append(pipeline.get_pipeline_state()["tier3Pending"])
+                callback(CompileResult(success=outcomes.pop(0)))
 
         pipeline = AnalysisPipeline(
             model=model,
@@ -722,10 +671,9 @@ class TestPipelineState:
             compiler_adapter=DelayedCompiler(),
         )
 
-        pipeline.run_tier3_background("ok\n", "a.ivy", track_state=False)
-        # During compile_background, before callback, pending was 1
-        assert captured_pending[0] == 1
-        # After completion, pending is back to 0
+        pipeline.run_tier3_background("ok\n", "a.ivy")
+        pipeline.run_tier3_background("bad\n", "b.ivy")
+        assert in_flight == [0, 0]
         assert pipeline.get_pipeline_state()["tier3Pending"] == 0
 
 
@@ -803,8 +751,8 @@ class TestTier2ParseResultReuse:
         pipeline.run_tier2("type cid\n", "test.ivy")
         assert tracking_parser.parse_called
 
-    def test_failed_parse_result_falls_back_to_internal_parse(self):
-        """When parse_result has success=False, the parser should be called."""
+    def test_a_handed_failed_parse_is_not_parsed_again(self):
+        """A failed parse handed in takes the failure branch without a second parse."""
         model = SemanticModel()
 
         class TrackingParser:
@@ -814,22 +762,115 @@ class TestTier2ParseResultReuse:
             def parse(self, source, filename):
                 self.parse_called = True
                 return ParseResult(
-                    ast=None, errors=[], success=False, filename=filename
+                    ast={"stub": True}, errors=[], success=True, filename=filename
                 )
 
         tracking_parser = TrackingParser()
+        ta = TypeAnnotation(
+            name="cid",
+            qualified_name="quic.cid",
+            sort_name="type",
+            line=1,
+            is_enum=False,
+        )
         pipeline = AnalysisPipeline(
             model=model,
             parser_adapter=tracking_parser,
-            enrichment_adapter=StubEnrichmentAdapter(),
+            enrichment_adapter=StubEnrichmentAdapter([ta]),
             compiler_adapter=NullCompilerAdapter(),
         )
 
         bad_result = ParseResult(
             ast=None, errors=[], success=False, filename="test.ivy"
         )
-        pipeline.run_tier2("type cid\n", "test.ivy", parse_result=bad_result)
-        assert tracking_parser.parse_called
+        source = "type cid\nrequire x; # [rfc9000:4.1]\n"
+        returned = pipeline.run_tier2(source, "test.ivy", parse_result=bad_result)
+
+        assert not tracking_parser.parse_called
+        assert returned is bad_result
+        # The enrichment adapter never reads a failed parse: only the lexer
+        # tier's ``cid`` is there, not its ``quic.cid``.
+        assert [n.qualified_name for n in model.get_nodes_by_type(TypeNode)] == ["cid"]
+        nodes = model.get_nodes_in_file("test.ivy")
+        assert sorted(type(n).__name__ for n in nodes) == ["RfcAnnotation", "TypeNode"]
+
+    @staticmethod
+    def _tier2_records(caplog) -> list[dict]:
+        """Return the data of each ``analysis_tier2 completed`` record."""
+        import json
+
+        found = []
+        for record in caplog.records:
+            text = record.getMessage()
+            head, _, data = text.partition(" | ")
+            if head == "[PER:tier2] analysis_tier2 completed":
+                found.append(json.loads(data))
+        return found
+
+    def test_tier2_record_says_the_parse_was_handed(self, caplog):
+        import logging
+
+        pipeline = AnalysisPipeline(
+            model=SemanticModel(),
+            parser_adapter=StubParserAdapter(success=True),
+            enrichment_adapter=StubEnrichmentAdapter(),
+            compiler_adapter=NullCompilerAdapter(),
+        )
+        handed = ParseResult(ast=None, errors=[], success=False, filename="t.ivy")
+
+        with caplog.at_level(logging.INFO):
+            pipeline.run_tier2("type cid\n", "t.ivy", parse_result=handed)
+
+        (data,) = self._tier2_records(caplog)
+        assert data["filepath"] == "t.ivy"
+        assert data["parse"] == "handed"
+
+    def test_tier2_record_says_the_parse_was_its_own(self, caplog):
+        import logging
+
+        pipeline = AnalysisPipeline(
+            model=SemanticModel(),
+            parser_adapter=StubParserAdapter(success=True),
+            enrichment_adapter=StubEnrichmentAdapter(),
+            compiler_adapter=NullCompilerAdapter(),
+        )
+
+        with caplog.at_level(logging.INFO):
+            pipeline.run_tier2("type cid\n", "t.ivy")
+
+        (data,) = self._tier2_records(caplog)
+        assert data["parse"] == "own"
+
+    def test_analyze_hands_a_given_parse_to_tier2(self):
+        """A parse given to analyze() reaches Tier 2, which then does not parse."""
+
+        class TrackingParser:
+            def __init__(self):
+                self.parse_called = False
+
+            def parse(self, source, filename):
+                self.parse_called = True
+                return ParseResult(
+                    ast={"stub": True}, errors=[], success=True, filename=filename
+                )
+
+        tracking_parser = TrackingParser()
+        pipeline = AnalysisPipeline(
+            model=SemanticModel(),
+            parser_adapter=tracking_parser,
+            enrichment_adapter=StubEnrichmentAdapter(),
+            compiler_adapter=NullCompilerAdapter(),
+        )
+        given = ParseResult(
+            ast={"given": True}, errors=[], success=True, filename="test.ivy"
+        )
+
+        returned = pipeline.analyze(
+            "type cid\n", "test.ivy", "change", parse_result=given
+        )
+
+        assert not tracking_parser.parse_called
+        assert returned is given
 
     def test_pre_parsed_result_returned_by_run_tier2(self):
         """run_tier2() should return the pre-parsed result when provided."""
@@ -853,152 +894,200 @@ class TestTier2ParseResultReuse:
 # ---------------------------------------------------------------------------
 
 
+class _RecordingCompiler:
+    """A compiler that records each (source, filename) it is asked to compile."""
+
+    def __init__(self):
+        self.calls = []
+
+    def compile(self, source, filename):
+        from ivy_lsp.core.adapters.protocols import CompileResult
+
+        self.calls.append((source, filename))
+        return CompileResult(success=True, errors=[])
+
+
+def _t3_pipeline(compiler, resolver=None):
+    kwargs = {} if resolver is None else {"test_file_resolver": resolver}
+    return AnalysisPipeline(
+        model=SemanticModel(),
+        parser_adapter=NullParserAdapter(),
+        enrichment_adapter=NullAstEnrichmentAdapter(),
+        compiler_adapter=compiler,
+        **kwargs,
+    )
+
+
 class TestT3TestFileRedirection:
-    """Verify T3 compilation redirects to the enclosing test file."""
+    """Verify T3 compiles what the resolver names, and only that."""
 
     def test_save_trigger_redirects_t3_to_test_file(self, tmp_path):
         """When resolver returns a test file, T3 should compile that instead."""
         # Create a fake test file on disk so the pipeline can read it
         test_file = tmp_path / "test_quic.ivy"
         test_file.write_text("include quic_time\ninclude quic_stack\n")
+        compiler = _RecordingCompiler()
 
-        # Track what source/filepath T3 receives
-        t3_calls = []
-
-        class RecordingCompiler:
-            def compile(self, source, filename):
-                t3_calls.append((source, filename))
-                from ivy_lsp.core.adapters.protocols import CompileResult
-
-                return CompileResult(success=True, errors=[])
-
-        def resolver(filepath):
+        def resolver(filepath, source):
             if filepath == "module.ivy":
                 return str(test_file)
             return None
 
-        model = SemanticModel()
-        pipeline = AnalysisPipeline(
-            model=model,
-            parser_adapter=NullParserAdapter(),
-            enrichment_adapter=NullAstEnrichmentAdapter(),
-            compiler_adapter=RecordingCompiler(),
-            test_file_resolver=resolver,
+        _t3_pipeline(compiler, resolver).analyze(
+            "action foo = {}", "module.ivy", trigger="save"
         )
 
-        pipeline.analyze("action foo = {}", "module.ivy", trigger="save")
+        assert compiler.calls == [
+            ("include quic_time\ninclude quic_stack\n", str(test_file))
+        ]
 
-        assert len(t3_calls) == 1
-        compiled_source, compiled_filepath = t3_calls[0]
-        assert compiled_filepath == str(test_file)
-        assert compiled_source == "include quic_time\ninclude quic_stack\n"
+    def test_the_resolver_is_handed_the_saved_text(self):
+        seen = []
+        _t3_pipeline(
+            _RecordingCompiler(), lambda fp, src: seen.append((fp, src))
+        ).analyze("type cid\n", "module.ivy", trigger="save")
 
-    def test_save_trigger_no_redirect_when_resolver_returns_none(self):
-        """When resolver returns None, T3 compiles the original file."""
-        t3_calls = []
+        assert seen == [("module.ivy", "type cid\n")]
 
-        class RecordingCompiler:
-            def compile(self, source, filename):
-                t3_calls.append((source, filename))
-                from ivy_lsp.core.adapters.protocols import CompileResult
+    def test_a_target_that_is_the_file_itself_compiles_the_saved_text(self):
+        """No file is read: the path does not exist, the saved text is compiled."""
+        compiler = _RecordingCompiler()
+        saved = "/nowhere/quic_tests/e_test.ivy"
 
-                return CompileResult(success=True, errors=[])
-
-        model = SemanticModel()
-        pipeline = AnalysisPipeline(
-            model=model,
-            parser_adapter=NullParserAdapter(),
-            enrichment_adapter=NullAstEnrichmentAdapter(),
-            compiler_adapter=RecordingCompiler(),
-            test_file_resolver=lambda fp: None,
+        _t3_pipeline(compiler, lambda fp, src: fp).analyze(
+            "export action bar = {}", saved, trigger="save"
         )
 
-        pipeline.analyze("export action bar = {}", "test_file.ivy", trigger="save")
+        assert compiler.calls == [("export action bar = {}", saved)]
 
-        assert len(t3_calls) == 1
-        compiled_source, compiled_filepath = t3_calls[0]
-        assert compiled_filepath == "test_file.ivy"
-        assert compiled_source == "export action bar = {}"
+    def test_save_trigger_skips_t3_when_resolver_returns_none(self, caplog):
+        """The resolver alone decides: export lines in the text do not compile."""
+        compiler = _RecordingCompiler()
+
+        with caplog.at_level(logging.DEBUG, logger=ap.__name__):
+            _t3_pipeline(compiler, lambda fp, src: None).analyze(
+                "export action bar = {}", "verify.ivy", trigger="save"
+            )
+
+        assert compiler.calls == []
+        assert any(
+            "no enclosing test entry point" in r.getMessage()
+            and "verify.ivy" in r.getMessage()
+            for r in caplog.records
+            if r.levelno == logging.DEBUG
+        )
 
     def test_save_trigger_no_redirect_without_resolver(self):
-        """Without a resolver, T3 compiles the original file as before."""
-        t3_calls = []
+        """Without a resolver, T3 compiles a file with an export line."""
+        compiler = _RecordingCompiler()
 
-        class RecordingCompiler:
-            def compile(self, source, filename):
-                t3_calls.append((source, filename))
-                from ivy_lsp.core.adapters.protocols import CompileResult
-
-                return CompileResult(success=True, errors=[])
-
-        model = SemanticModel()
-        pipeline = AnalysisPipeline(
-            model=model,
-            parser_adapter=NullParserAdapter(),
-            enrichment_adapter=NullAstEnrichmentAdapter(),
-            compiler_adapter=RecordingCompiler(),
+        _t3_pipeline(compiler).analyze(
+            "export action baz = {}", "module.ivy", trigger="save"
         )
 
-        pipeline.analyze("export action baz = {}", "module.ivy", trigger="save")
+        assert compiler.calls == [("export action baz = {}", "module.ivy")]
 
-        assert len(t3_calls) == 1
-        assert t3_calls[0] == ("export action baz = {}", "module.ivy")
+    def test_without_resolver_a_file_without_export_lines_is_skipped(self):
+        compiler = _RecordingCompiler()
+
+        _t3_pipeline(compiler).analyze("type cid\n", "module.ivy", trigger="save")
+
+        assert compiler.calls == []
 
     def test_change_trigger_does_not_invoke_resolver(self):
         """Change trigger (T1+T2 only) should not touch the resolver."""
         resolver_calls = []
 
-        def resolver(filepath):
+        def resolver(filepath, source):
             resolver_calls.append(filepath)
             return "/some/test.ivy"
 
-        model = SemanticModel()
-        pipeline = AnalysisPipeline(
-            model=model,
-            parser_adapter=NullParserAdapter(),
-            enrichment_adapter=NullAstEnrichmentAdapter(),
-            compiler_adapter=NullCompilerAdapter(),
-            test_file_resolver=resolver,
+        _t3_pipeline(NullCompilerAdapter(), resolver).analyze(
+            "action x = {}", "module.ivy", trigger="change"
         )
-
-        pipeline.analyze("action x = {}", "module.ivy", trigger="change")
 
         assert len(resolver_calls) == 0
 
-    def test_t3_redirect_falls_back_on_unreadable_test_file(self):
-        """If the test file can't be read, T3 falls back to original."""
-        t3_calls = []
+    def test_t3_skips_with_a_warning_on_an_unreadable_target(self, caplog):
+        """An unreadable test entry point compiles nothing, not the module."""
+        compiler = _RecordingCompiler()
 
-        class RecordingCompiler:
-            def compile(self, source, filename):
-                t3_calls.append((source, filename))
-                from ivy_lsp.core.adapters.protocols import CompileResult
+        with caplog.at_level(logging.WARNING, logger=ap.__name__):
+            _t3_pipeline(compiler, lambda fp, src: "/nonexistent/test.ivy").analyze(
+                "export action x = {}", "module.ivy", trigger="save"
+            )
 
-                return CompileResult(success=True, errors=[])
+        assert compiler.calls == []
+        assert [
+            r.levelno
+            for r in caplog.records
+            if "/nonexistent/test.ivy" in r.getMessage()
+        ] == [logging.WARNING]
 
-        model = SemanticModel()
-        pipeline = AnalysisPipeline(
-            model=model,
-            parser_adapter=NullParserAdapter(),
-            enrichment_adapter=NullAstEnrichmentAdapter(),
-            compiler_adapter=RecordingCompiler(),
-            test_file_resolver=lambda fp: "/nonexistent/test.ivy",
+    def test_t3_skips_with_a_warning_on_an_undecodable_target(self, tmp_path, caplog):
+        """A test entry point whose bytes are not text compiles nothing either."""
+        target = tmp_path / "test.ivy"
+        target.write_bytes(b"#lang ivy1.7\n\xff\xfe\n")
+        compiler = _RecordingCompiler()
+
+        with caplog.at_level(logging.WARNING, logger=ap.__name__):
+            _t3_pipeline(compiler, lambda fp, src: str(target)).analyze(
+                "export action x = {}", "module.ivy", trigger="save"
+            )
+
+        assert compiler.calls == []
+        levels = [r.levelno for r in caplog.records if str(target) in r.getMessage()]
+        assert levels == [logging.WARNING]
+
+
+_SELF_OR_NOTHING = [c for c in save_targets.CASES if c.tester in (None, c.filepath)]
+
+
+class TestT3FollowsTheTesterTarget:
+    """Through the language server's resolver: only a test entry point compiles."""
+
+    @staticmethod
+    def _resolver(index):
+        server = SimpleNamespace(indexer=index)
+        return lambda fp, src: resolve_tester_target(server, fp, src)
+
+    @pytest.mark.parametrize(
+        "case", _SELF_OR_NOTHING, ids=[c.name for c in _SELF_OR_NOTHING]
+    )
+    def test_the_file_itself_or_nothing(self, case):
+        compiler = _RecordingCompiler()
+
+        _t3_pipeline(compiler, self._resolver(save_targets.save_index())).analyze(
+            case.text, case.filepath, trigger="save"
         )
 
-        pipeline.analyze("export action x = {}", "module.ivy", trigger="save")
+        expected = [] if case.tester is None else [(case.text, case.filepath)]
+        assert compiler.calls == expected
 
-        assert len(t3_calls) == 1
-        assert t3_calls[0] == ("export action x = {}", "module.ivy")
+    def test_a_module_under_an_entry_point_compiles_the_entry_points_text(
+        self, tmp_path
+    ):
+        entry = tmp_path / "quic_tests" / "e_test.ivy"
+        entry.parent.mkdir()
+        entry.write_text("include frame\nexport action send\n")
+        module = str(tmp_path / "frame.ivy")
+        graph = ScopedRequirementModel()
+        graph.register_test_scope(
+            save_targets.scope(str(entry), {module}, "entry_point")
+        )
+        index = save_targets.SaveIndex(
+            graph,
+            rows=frozenset({str(entry), module}),
+            placed=frozenset({str(entry)}),
+        )
+        compiler = _RecordingCompiler()
 
+        _t3_pipeline(compiler, self._resolver(index)).analyze(
+            save_targets.PLAIN_TEXT, module, trigger="save"
+        )
 
-# ---------------------------------------------------------------------------
-# C1: Tier 3 double-decrement regression test
-# ---------------------------------------------------------------------------
+        assert compiler.calls == [("include frame\nexport action send\n", str(entry))]
 
-
-import threading
-
-import pytest
 
 # ---------------------------------------------------------------------------
 # C2: Bulk compilation graph enrichment thread safety
@@ -1024,6 +1113,7 @@ class TestBulkCompilationThreadSafety:
                         qualified_name=f"mod.action_{prefix}_{i}",
                         file=f"/test/{prefix}.ivy",
                         line=i,
+                        protocol="",
                     )
                     graph.add_action(node)
             except Exception as e:
@@ -1048,8 +1138,6 @@ class TestBulkCompilationThreadSafety:
         def add_nodes(prefix, count):
             try:
                 for i in range(count):
-                    from ivy_lsp.core.semantic.nodes import RfcAnnotation
-
                     node = RfcAnnotation(
                         id=f"{prefix}:{i}",
                         file=f"/test/{prefix}.ivy",
@@ -1073,17 +1161,19 @@ class TestBulkCompilationThreadSafety:
 
 
 # ---------------------------------------------------------------------------
-# C1: Tier 3 double-decrement regression test
+# Tier 3: a submission that raises on the calling thread is logged, and the
+# save keeps its Tier 2 result
 # ---------------------------------------------------------------------------
 
 
-class TestTier3DoubleDecrement:
-    """C1: Verify _tier3_pending is decremented exactly once on sync error."""
+class TestTier3SyncFallbackError:
+    """A result handler that raises on the sync fallback leaves no flag set."""
 
-    def test_sync_fallback_no_double_decrement(self):
-        """When _on_result raises internally, pending counter should not double-decrement.
+    def test_sync_fallback_error_clears_the_running_flag(self, caplog):
+        """When _on_result raises on the sync fallback, nothing propagates.
 
-        The pending counter must decrement exactly once, not twice.
+        The error is logged once at WARNING, with its traceback, and the
+        running flag is cleared.
         """
         model = SemanticModel()
 
@@ -1102,58 +1192,74 @@ class TestTier3DoubleDecrement:
             compiler_adapter=SyncOnlyCompiler(),
         )
 
-        # Patch update_file to raise inside _on_result
-        def raising_update(*args, **kwargs):
-            raise RuntimeError("Simulated update_file failure")
+        # _record_tier3_result is the injection point: it is the one call in
+        # _on_result's try block that always runs on the success path,
+        # independent of compiler_manager state -- unlike model.update_file(),
+        # which a compile's callback never calls: a compile writes nothing into
+        # the semantic model (see run_tier3_background's "Do NOT call
+        # model.update_file" comment).
+        def raising_record(*args, **kwargs):
+            raise RuntimeError("Simulated record_tier3_result failure")
 
-        model.update_file = raising_update
+        pipeline._record_tier3_result = raising_record
 
-        # Pre-set pending to 1 to detect double-decrement
-        # (if double-decrement happens, it goes from 2 -> 0 instead of 2 -> 1)
-        with pipeline._state_lock:
-            pipeline._tier3.pending = 1
+        with caplog.at_level(logging.WARNING, logger=ap.logger.name):
+            pipeline.run_tier3_background("source", "/test.ivy")
 
-        with pytest.raises(RuntimeError, match="Simulated"):
-            pipeline.run_tier3_background("source", "/test.ivy", track_state=False)
-
-        with pipeline._state_lock:
-            assert pipeline._tier3.pending == 1, (
-                f"Expected 1 pending (pre-set=1 + increment=2 - single decrement=1), "
-                f"got {pipeline._tier3.pending} (double-decrement bug)"
-            )
-
-    def test_sync_fallback_track_state_true_no_double_cleanup(self):
-        """When track_state=True and _on_result raises, running flag is cleaned up once.
-
-        The running flag should be cleaned up exactly once.
-        """
-        model = SemanticModel()
-
-        class SyncOnlyCompiler:
-            def compile(self, source, filepath):
-                from ivy_lsp.core.adapters.protocols import CompileResult
-
-                return CompileResult(success=True, errors=[])
-
-        pipeline = AnalysisPipeline(
-            model=model,
-            parser_adapter=NullParserAdapter(),
-            enrichment_adapter=NullAstEnrichmentAdapter(),
-            compiler_adapter=SyncOnlyCompiler(),
-        )
-
-        def raising_update(*args, **kwargs):
-            raise RuntimeError("Simulated update_file failure")
-
-        model.update_file = raising_update
-
-        with pytest.raises(RuntimeError, match="Simulated"):
-            pipeline.run_tier3_background("source", "/test.ivy", track_state=True)
-
+        warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
+        assert len(warnings) == 1
+        assert "/test.ivy" in warnings[0].getMessage()
+        assert warnings[0].exc_info is not None
         # After _on_result's finally, running should be False
         with pipeline._state_lock:
             assert pipeline._tier3.running is False
             assert pipeline._tier3.current_file is None
+
+
+class TestAFailedSubmissionKeepsTheSavesTier2Result:
+    """A save whose Tier 3 submission raises still returns its Tier 2 result.
+
+    The submission runs on the calling thread -- on a save, the save's
+    analysis thread -- so an error there would otherwise reach ``analyze``'s
+    caller and cost the save its Tier 2 parse.
+    """
+
+    FILE = "/w/quic_server_test_stream.ivy"
+    # A test (it exports), so a save compiles it.
+    SOURCE = "#lang ivy1.7\nexport action a\n"
+
+    def test_a_raising_compile_background_leaves_the_save_its_tier2_result(
+        self, caplog
+    ):
+        class SubmissionFails:
+            """A compiler whose submission raises before any result."""
+
+            def compile(self, source, filepath):
+                raise AssertionError("a save submits through compile_background")
+
+            def compile_background(self, source, filepath, callback=None):
+                raise RuntimeError("Simulated submission failure")
+
+        pipeline = AnalysisPipeline(
+            model=SemanticModel(),
+            parser_adapter=NullParserAdapter(),
+            enrichment_adapter=NullAstEnrichmentAdapter(),
+            compiler_adapter=SubmissionFails(),
+        )
+        handed = ParseResult(ast=None, errors=[], success=False, filename=self.FILE)
+
+        with caplog.at_level(logging.WARNING, logger=ap.logger.name):
+            got = pipeline.analyze(self.SOURCE, self.FILE, "save", parse_result=handed)
+
+        assert got is handed
+        state = pipeline.get_pipeline_state()
+        assert state["tier3Running"] is False
+        assert state["tier3CurrentFile"] is None
+        records = without_session_notice(caplog.records)
+        warnings = [r for r in records if r.levelno >= logging.WARNING]
+        assert len(warnings) == 1
+        assert self.FILE in warnings[0].getMessage()
+        assert warnings[0].exc_info is not None
 
 
 # ---------------------------------------------------------------------------
@@ -1198,6 +1304,9 @@ class _FakeCompilerManager:
     def get_cached(self, filepath):
         return self._cache.get(filepath)
 
+    def cached_count(self, filepaths, cancelled=None):
+        return sum(1 for f in filepaths if self.get_cached(f) is not None)
+
     def get_stats(self):
         return {
             "cachedFiles": len(self._cache),
@@ -1206,45 +1315,31 @@ class _FakeCompilerManager:
         }
 
 
-class _FakeRequirementGraph:
+class _FakeRequirementGraph(RequirementGraph):
     """Minimal requirement graph to verify enrichment calls."""
 
     def __init__(self):
-        self.actions = {}
+        super().__init__()
         self.enrich_calls = []
 
     def add_action(self, action):
         self.actions[action.id] = action
         self.enrich_calls.append(action.id)
 
-    def add_action_if_absent(self, action):
-        if action.id not in self.actions:
+    def record_compile_found(self, test_file, order, actions):
+        for action in actions.values():
             self.add_action(action)
+        return True
 
 
 class TestRequirementGraphEnrichmentInT3:
     """Verify that T3 _on_result enriches RequirementGraph when provided."""
 
-    def test_t3_enriches_requirement_graph_on_success(self):
-        """When requirement_graph is set, T3 should call enrich_requirement_graph."""
-        model = SemanticModel()
-        fake_mgr = _FakeCompilerManager()
-        fake_graph = _FakeRequirementGraph()
-
-        compiler = StubCompilerAdapter(success=True)
-        pipeline = AnalysisPipeline(
-            model=model,
-            parser_adapter=NullParserAdapter(),
-            enrichment_adapter=NullAstEnrichmentAdapter(),
-            compiler_adapter=compiler,
-            compiler_manager=fake_mgr,
-            requirement_graph=fake_graph,
-        )
-
-        # Pre-populate the cache so _on_result finds the IR
+    @staticmethod
+    def _send_ir():
         from ivy_lsp.core.compilation.ir import ActionIR, CompiledModuleIR
 
-        ir = CompiledModuleIR(
+        return CompiledModuleIR(
             source_file="test.ivy",
             success=True,
             actions={
@@ -1255,14 +1350,50 @@ class TestRequirementGraphEnrichmentInT3:
                 ),
             },
         )
-        fake_mgr._cache["test.ivy"] = ir
+
+    def test_t3_enriches_requirement_graph_on_success(self):
+        """T3 enriches the requirement graph from the IR its compile delivered."""
+        model = SemanticModel()
+        fake_mgr = _FakeCompilerManager()
+        fake_graph = _FakeRequirementGraph()
+
+        compiler = StubCompilerAdapter(success=True, ir=self._send_ir())
+        pipeline = AnalysisPipeline(
+            model=model,
+            parser_adapter=NullParserAdapter(),
+            enrichment_adapter=NullAstEnrichmentAdapter(),
+            compiler_adapter=compiler,
+            compiler_manager=fake_mgr,
+            graph_provider=lambda: fake_graph,
+        )
 
         pipeline.run_tier3_background("type cid\n", "test.ivy")
 
-        assert "quic.send" in fake_graph.actions
+        assert "/quic.send" in fake_graph.actions
+
+    def test_t3_does_not_enrich_from_a_cache_entry_it_did_not_deliver(self):
+        """A record held for the path is not this compile's: it is not used."""
+        model = SemanticModel()
+        fake_mgr = _FakeCompilerManager()
+        fake_graph = _FakeRequirementGraph()
+        fake_mgr._cache["test.ivy"] = self._send_ir()
+
+        pipeline = AnalysisPipeline(
+            model=model,
+            parser_adapter=NullParserAdapter(),
+            enrichment_adapter=NullAstEnrichmentAdapter(),
+            compiler_adapter=StubCompilerAdapter(success=True),
+            compiler_manager=fake_mgr,
+            graph_provider=lambda: fake_graph,
+        )
+
+        pipeline.run_tier3_background("type cid\n", "test.ivy")
+
+        assert fake_graph.actions == {}
+        assert pipeline.get_pipeline_state()["tier3FileCount"] == 1
 
     def test_t3_does_not_enrich_graph_when_not_provided(self):
-        """When requirement_graph is None, T3 should not attempt graph enrichment."""
+        """When no graph is provided, T3 should not attempt graph enrichment."""
         model = SemanticModel()
         fake_mgr = _FakeCompilerManager()
 
@@ -1273,13 +1404,237 @@ class TestRequirementGraphEnrichmentInT3:
             enrichment_adapter=NullAstEnrichmentAdapter(),
             compiler_adapter=compiler,
             compiler_manager=fake_mgr,
-            requirement_graph=None,
+            graph_provider=None,
         )
 
-        # Should not raise even though requirement_graph is None
+        # Should not raise even though no graph is provided
         pipeline.run_tier3_background("type cid\n", "test.ivy")
         state = pipeline.get_pipeline_state()
         assert state["tier3FileCount"] == 1
+
+
+def _file_rows_and_edges(model, filepath):
+    """Return a file's rows, and every edge that touches one, in a stable order."""
+    nodes = model.get_nodes_in_file(filepath)
+    rows = sorted(
+        (type(node).__name__, node.id, tuple(getattr(node, "tags", ()) or ()))
+        for node in nodes
+    )
+    edges = set()
+    for node in nodes:
+        for edge_type, target in model.get_outgoing(node.id):
+            edges.add((node.id, edge_type.name, target))
+        for edge_type, source in model.get_incoming(node.id):
+            edges.add((source, edge_type.name, node.id))
+    return rows, sorted(edges)
+
+
+def _compiled_record(filepath):
+    """Build a successful compile record that names sorts, symbols and actions."""
+    from ivy_lsp.core.compilation.ir import (
+        ActionIR,
+        CompiledModuleIR,
+        MixinIR,
+        SortIR,
+        SymbolIR,
+    )
+
+    return CompiledModuleIR(
+        sorts={"cid": SortIR(name="cid")},
+        symbols={
+            "seen": SymbolIR(
+                name="seen",
+                domain_sorts=("cid",),
+                range_sort="Boolean",
+                is_relation=True,
+            )
+        },
+        actions={
+            "send": ActionIR(name="send", formal_params=("src:cid",)),
+            "send[before1]": ActionIR(name="send[before1]"),
+        },
+        mixins={
+            "send": (MixinIR(mixer="send[before1]", mixee="send", kind="before"),),
+        },
+        hierarchy={"send": frozenset(["send[before1]"])},
+        success=True,
+        source_file=filepath,
+    )
+
+
+_TAGGED_SOURCE = "action send(src:cid)\nrequire seen(src); # [rfc9000:4.1]\n"
+
+
+def _analysed_pipeline(filepath, requirement_graph=None):
+    """Return a pipeline whose two analysis tiers have written *filepath*'s rows.
+
+    Tier 1 writes the annotation row and Tier 2 an action row. No tier writes
+    an edge (a model build wires the calls), so the action's call to itself is
+    added by hand: the file holds rows of both kinds and one edge before any
+    compile runs. A compile of the file delivers a successful record: the
+    on-save compile through the adapter, the bulk compile from the manager.
+    """
+    model = SemanticModel()
+    manager = _FakeCompilerManager()
+    record = _compiled_record(filepath)
+    manager._cache[filepath] = record
+    send = TypeAnnotation(
+        name="send",
+        qualified_name="send",
+        sort_name="action",
+        arity=1,
+        params=["src:cid"],
+        return_sort=None,
+        line=0,
+        is_enum=False,
+    )
+    pipeline = AnalysisPipeline(
+        model=model,
+        parser_adapter=StubParserAdapter(success=True),
+        enrichment_adapter=StubEnrichmentAdapter([send]),
+        compiler_adapter=StubCompilerAdapter(success=True, ir=record),
+        compiler_manager=manager,
+        graph_provider=lambda: requirement_graph,
+    )
+    pipeline.analyze(_TAGGED_SOURCE, filepath, trigger="change")
+    send_id = f"{filepath}:0:send:symbol"
+    model.add_edge(send_id, SemanticEdgeType.CALLS, send_id)
+    return pipeline, model
+
+
+class TestCompileWritesNothingIntoTheSemanticModel:
+    """A successful compile leaves a file's rows, their labels and its edges alone.
+
+    A compile's rows would describe the whole compiled module, not the file
+    they are filed under, so they could not follow that file's content; and an
+    update at the compile's rank removes every row of the file at or below it.
+    The model's version counts its updates, so an unchanged version means no
+    row was written, relabelled or removed.
+    """
+
+    def test_single_compile_leaves_rows_labels_and_edges(self):
+        graph = _FakeRequirementGraph()
+        pipeline, model = _analysed_pipeline("test.ivy", requirement_graph=graph)
+        before = _file_rows_and_edges(model, "test.ivy")
+        version = model.version
+        assert before[0] and before[1], "the tiers must have written rows and an edge"
+
+        pipeline.run_tier3_background(_TAGGED_SOURCE, "test.ivy")
+
+        assert pipeline.get_pipeline_state()["tier3FileCount"] == 1
+        assert _file_rows_and_edges(model, "test.ivy") == before
+        assert model.version == version
+        assert "/send" in graph.actions
+
+    def test_bulk_compile_leaves_rows_labels_and_edges(self, tmp_path):
+        test_file = tmp_path / "test.ivy"
+        test_file.write_text(_TAGGED_SOURCE)
+        filepath = str(test_file)
+        graph = _FakeRequirementGraph()
+        pipeline, model = _analysed_pipeline(filepath, requirement_graph=graph)
+        before = _file_rows_and_edges(model, filepath)
+        version = model.version
+        assert before[0] and before[1], "the tiers must have written rows and an edge"
+
+        pipeline.run_bulk_tier3([filepath])
+
+        assert pipeline.get_pipeline_state()["bulkCompileCompleted"] == 1
+        assert _file_rows_and_edges(model, filepath) == before
+        assert model.version == version
+        assert "/send" in graph.actions
+
+
+_FIRST_TEXT = (
+    "require a > 0; # [rfc9000:4.1]\n"
+    "require b > 0; # [rfc9000:4.2]\n"
+    "require c > 0;\n"
+)
+# The same three lines: the first loses its tag, the second gets another tag,
+# and the third is tagged for the first time.
+_SECOND_TEXT = (
+    "require a > 0;\n"
+    "require b > 0; # [rfc9000:5.1]\n"
+    "require c > 0; # [rfc9000:6.1]\n"
+)
+# The line the second text tagged for the first time gets another tag.
+_THIRD_TEXT = (
+    "require a > 0;\n"
+    "require b > 0; # [rfc9000:5.1]\n"
+    "require c > 0; # [rfc9000:7.1]\n"
+)
+
+
+def _annotation_rows(model, filepath):
+    """Return the (line, tags) pairs of a file's annotation rows."""
+    return sorted(
+        (node.line, tuple(node.tags))
+        for node in model.get_nodes_in_file(filepath)
+        if isinstance(node, RfcAnnotation)
+    )
+
+
+def _source_annotations(source, filepath):
+    """Return the (line, tags) pairs the annotation parser reads from *source*."""
+    from ivy_lsp.core.semantic.rfc_annotations import parse_file_rfc_annotations
+
+    return sorted(
+        (annotation.line, tuple(annotation.tags))
+        for annotation in parse_file_rfc_annotations(source, filepath)
+    )
+
+
+class TestAnnotationRowsFollowTheSourceAfterACompile:
+    """A test file's annotation rows are written by the analysis tiers alone.
+
+    Both tiers run after each edit, as on a save: Tier 2 hands a file's
+    annotation rows over again at its own rank, so Tier 1 alone cannot remove
+    a row Tier 2 last handed over.
+    """
+
+    def _pipeline(self):
+        model = SemanticModel()
+        manager = _FakeCompilerManager()
+        manager._cache["test.ivy"] = _compiled_record("test.ivy")
+        pipeline = AnalysisPipeline(
+            model=model,
+            parser_adapter=StubParserAdapter(success=True),
+            enrichment_adapter=StubEnrichmentAdapter(),
+            compiler_adapter=StubCompilerAdapter(success=True),
+            compiler_manager=manager,
+        )
+        return pipeline, model
+
+    def test_an_edit_after_one_compile_is_followed(self):
+        pipeline, model = self._pipeline()
+        pipeline.analyze(_FIRST_TEXT, "test.ivy", trigger="change")
+        assert _annotation_rows(model, "test.ivy") == [
+            (0, ("rfc9000:4.1",)),
+            (1, ("rfc9000:4.2",)),
+        ]
+        pipeline.run_tier3_background(_FIRST_TEXT, "test.ivy")
+
+        pipeline.analyze(_SECOND_TEXT, "test.ivy", trigger="change")
+
+        assert _source_annotations(_SECOND_TEXT, "test.ivy") == [
+            (1, ("rfc9000:5.1",)),
+            (2, ("rfc9000:6.1",)),
+        ]
+        assert _annotation_rows(model, "test.ivy") == _source_annotations(
+            _SECOND_TEXT, "test.ivy"
+        )
+
+    def test_an_edit_after_a_second_compile_is_followed(self):
+        pipeline, model = self._pipeline()
+        pipeline.analyze(_FIRST_TEXT, "test.ivy", trigger="change")
+        pipeline.run_tier3_background(_FIRST_TEXT, "test.ivy")
+        pipeline.analyze(_SECOND_TEXT, "test.ivy", trigger="change")
+        pipeline.run_tier3_background(_SECOND_TEXT, "test.ivy")
+
+        pipeline.analyze(_THIRD_TEXT, "test.ivy", trigger="change")
+
+        assert _annotation_rows(model, "test.ivy") == _source_annotations(
+            _THIRD_TEXT, "test.ivy"
+        )
 
 
 class TestBulkTier3:
@@ -1366,8 +1721,19 @@ class TestBulkTier3:
         fake_mgr = _FakeCompilerManager()
         notifications = []
 
-        def _on_notify(completed, total, filepath, success):
-            notifications.append((completed, total, filepath, success))
+        def _on_notify(
+            completed,
+            total,
+            filepath,
+            success,
+            *,
+            succeeded,
+            failed,
+            final_counts,
+            estimate=None,
+            cache_hits=None,
+        ):
+            notifications.append((completed, total, filepath, success, final_counts))
 
         pipeline = AnalysisPipeline(
             model=model,
@@ -1388,6 +1754,7 @@ class TestBulkTier3:
         last = notifications[-1]
         assert last[0] == 1  # completed
         assert last[1] == 1  # total
+        assert last[4] == {"attempted": 1, "succeeded": 1, "failed": 0}
 
 
 class TestGetPipelineStateCompilation:
@@ -1497,6 +1864,7 @@ class TestBulkTier3SubmittedCount:
         """When a file is unreadable, bulk compile must still finish remaining files."""
         model = SemanticModel()
         mock_compiler = mock.MagicMock()
+        mock_compiler.cached_count.return_value = 0
 
         pipeline = AnalysisPipeline(
             model=model,
@@ -1528,6 +1896,8 @@ class TestBulkTier3SubmittedCount:
 
         mock_ir = mock.MagicMock()
         mock_ir.success = True
+        mock_ir.marker = None
+        mock_ir.closure_changed = False
         callbacks[0](mock_ir)
 
         assert (
@@ -1535,9 +1905,10 @@ class TestBulkTier3SubmittedCount:
         ), "Should be done after all submitted files complete"
 
     def test_submitted_count_incremented_before_async_call(self):
-        """submitted_count must be >= completed_count when callback fires synchronously."""
+        """submitted_count >= completed_count when the callback fires synchronously."""
         model = SemanticModel()
         mock_compiler = mock.MagicMock()
+        mock_compiler.cached_count.return_value = 0
 
         pipeline = AnalysisPipeline(
             model=model,
@@ -1550,6 +1921,8 @@ class TestBulkTier3SubmittedCount:
         def fire_immediately(source, filepath, callback):
             mock_ir = mock.MagicMock()
             mock_ir.success = True
+            mock_ir.marker = None
+            mock_ir.closure_changed = False
             callback(mock_ir)
 
         mock_compiler.compile_async.side_effect = fire_immediately
@@ -1573,97 +1946,305 @@ class TestBulkTier3SubmittedCount:
 
 
 # ---------------------------------------------------------------------------
-# Stale-generation discard tests (M9 fix coverage)
+# An on-save result is stale only when its include closure changed
 # ---------------------------------------------------------------------------
 
 
-class TestStaleGenerationDiscard:
-    """M9: Per-file generation counter discards stale T3 results."""
+class TestOnSaveResultStaleOnlyWhenItsClosureChanged:
+    """Re-analysing a file never discards its on-save compile's result.
 
-    def test_tier3_discards_stale_result_after_tier1_rerun(self):
-        """If run_tier1 fires between T3 submit and callback, result is discarded."""
-        model = SemanticModel()
-        mock_compiler_adapter = mock.MagicMock()
+    The file's row keeps its newest submission's result, whatever order the
+    results arrive in. Each compile is held: the pipeline hands the compiler a
+    callback, and the test delivers the result through it.
+    """
 
+    FILE = "/w/quic_server_test_stream.ivy"
+    # A test (it exports), so a save compiles it.
+    SOURCE = "#lang ivy1.7\nexport action a\n"
+    TYPED = "#lang ivy1.7\nexport action a\nexport action b\n"
+    LOGGER = "ivy_lsp.core.semantic.analysis_pipeline"
+
+    @staticmethod
+    def _pipeline():
+        """Return a pipeline whose compiles wait, its graph, and the callbacks."""
+        callbacks = []
+        compiler = mock.MagicMock()
+        compiler.compile_background.side_effect = (
+            lambda source, filepath, callback: callbacks.append(callback)
+        )
+        graph = _FakeRequirementGraph()
         pipeline = AnalysisPipeline(
-            model=model,
+            model=SemanticModel(),
             parser_adapter=NullParserAdapter(),
             enrichment_adapter=NullAstEnrichmentAdapter(),
-            compiler_adapter=mock_compiler_adapter,
+            compiler_adapter=compiler,
+            graph_provider=lambda: graph,
+        )
+        return pipeline, graph, callbacks
+
+    @classmethod
+    def _result(cls, *, marker=None, changed=False, submission_order=None):
+        """Return a compile result as the adapter makes it from its record.
+
+        A success carries one action, ``a``; a marked result is withdrawn.
+        """
+        from ivy_lsp.core.adapters.protocols import CompileError, CompileResult
+        from ivy_lsp.core.compilation.ir import ActionIR, CompiledModuleIR
+
+        extra = {"submission_order": submission_order}
+        if changed:
+            extra["closure_changed"] = True
+        if marker is None:
+            ir = CompiledModuleIR(
+                success=True,
+                source_file=cls.FILE,
+                actions={"a": ActionIR(name="a")},
+                **extra,
+            )
+            return CompileResult(success=True, ir=ir, **extra)
+        message = f"Compilation {marker} by a newer submission"
+        ir = CompiledModuleIR(
+            source_file=cls.FILE, errors=(message,), marker=marker, **extra
+        )
+        return CompileResult(
+            success=False,
+            errors=[CompileError(message=message, file=cls.FILE)],
+            marker=marker,
+            ir=ir,
+            **extra,
         )
 
-        filepath = "stale_test.ivy"
-        source_v1 = "# version 1\nrequire x > 0; # [rfc9000:4.1]"
+    @staticmethod
+    def _closure_lines(caplog, filepath):
+        return [
+            r
+            for r in caplog.records
+            if r.levelno == logging.DEBUG
+            and filepath in r.getMessage()
+            and "changed while it compiled" in r.getMessage()
+        ]
 
-        # T1 sets generation to 1
-        pipeline.run_tier1(source_v1, filepath)
-        assert pipeline._file_generation[filepath] == 1
+    @pytest.mark.parametrize("typed", [False, True], ids=["unchanged", "unsaved"])
+    def test_a_change_with_no_save_keeps_the_result(self, typed):
+        pipeline, graph, callbacks = self._pipeline()
+        pipeline.analyze(self.SOURCE, self.FILE, "save")
+        (deliver,) = callbacks
+        pipeline.analyze(self.TYPED if typed else self.SOURCE, self.FILE, "change")
+        deliver(self._result())
 
-        # Submit T3 -- capture the callback passed to compile_background
-        captured_callback = []
+        (row,) = pipeline.get_tier3_file_results()
+        assert (row["file"], row["success"], row["marker"]) == (self.FILE, True, None)
+        assert set(graph.actions) == {"/a"}
 
-        def capture_compile_bg(source, fpath, callback):
-            captured_callback.append(callback)
+    def test_a_close_re_reading_the_disk_keeps_the_result(self):
+        pipeline, graph, callbacks = self._pipeline()
+        pipeline.analyze(self.SOURCE, self.FILE, "save")
+        (deliver,) = callbacks
+        pipeline.analyze(self.TYPED, self.FILE, "change")
+        # Closed unsaved: the disk text is analysed again, as a change is.
+        pipeline.analyze(self.SOURCE, self.FILE, "change")
+        deliver(self._result())
 
-        mock_compiler_adapter.compile_background.side_effect = capture_compile_bg
+        (row,) = pipeline.get_tier3_file_results()
+        assert (row["success"], row["marker"]) == (True, None)
+        assert set(graph.actions) == {"/a"}
 
-        pipeline.run_tier3_background(source_v1, filepath)
-        assert len(captured_callback) == 1
+    def test_a_second_save_shows_the_first_superseded_until_its_own_result(self):
+        pipeline, graph, callbacks = self._pipeline()
+        pipeline.analyze(self.SOURCE, self.FILE, "save")
+        pipeline.analyze(self.TYPED, self.FILE, "save")
+        first, second = callbacks
 
-        # Simulate file change: T1 runs again (gen becomes 2)
-        source_v2 = "# version 2\nrequire y > 0; # [rfc9000:5.2]"
-        pipeline.run_tier1(source_v2, filepath)
-        assert pipeline._file_generation[filepath] == 2
+        first(self._result(marker="superseded"))
+        (row,) = pipeline.get_tier3_file_results()
+        assert (row["success"], row["marker"]) == (False, "superseded")
+        assert graph.actions == {}
 
-        # T3 callback fires with stale gen=1 result
-        from ivy_lsp.core.adapters.protocols import CompileResult
+        second(self._result())
+        (row,) = pipeline.get_tier3_file_results()
+        assert (row["success"], row["marker"]) == (True, None)
+        assert set(graph.actions) == {"/a"}
 
-        stale_result = CompileResult(success=True, errors=[])
-        captured_callback[0](stale_result)
+    def test_the_first_saves_late_superseded_result_leaves_the_second_row(
+        self, monkeypatch, caplog
+    ):
+        # Both saves at one wall-clock time: only their orders tell them apart.
+        clock = WallClock(100.0)
+        monkeypatch.setattr(ap, "time", clock)
+        pipeline, _, callbacks = self._pipeline()
+        pipeline.analyze(self.SOURCE, self.FILE, "save")
+        pipeline.analyze(self.TYPED, self.FILE, "save")
+        first, second = callbacks
 
-        # Stale result should NOT be stored
-        assert filepath not in pipeline._tier3_results
+        clock.now = 300.0
+        second(self._result(submission_order=2))
+        with caplog.at_level(logging.DEBUG, logger=self.LOGGER):
+            first(self._result(marker="superseded", submission_order=1))
 
-    def test_bulk_tier3_discards_stale_result(self, tmp_path):
-        """Bulk T3 also respects generation counter."""
-        model = SemanticModel()
-        mock_compiler = mock.MagicMock()
+        (row,) = pipeline.get_tier3_file_results()
+        assert (row["success"], row["marker"], row["duration"]) == (True, None, 200.0)
+        assert any(
+            r.levelno == logging.DEBUG
+            and self.FILE in r.getMessage()
+            and "newer submission" in r.getMessage()
+            for r in caplog.records
+        )
 
-        pipeline = AnalysisPipeline(
-            model=model,
+    @pytest.mark.parametrize(
+        "row_order, result_order, replaces",
+        [(2, 1, False), (2, 3, True), (2, None, True), (None, 1, True)],
+        ids=["earlier", "later", "result-without-order", "row-without-order"],
+    )
+    def test_a_result_replaces_the_row_unless_submitted_before_it(
+        self, monkeypatch, row_order, result_order, replaces
+    ):
+        # The wall clock gives each result its duration; the orders decide.
+        clock = WallClock(100.0)
+        monkeypatch.setattr(ap, "time", clock)
+        pipeline, _, callbacks = self._pipeline()
+        pipeline.run_tier3_background(self.SOURCE, self.FILE)
+        clock.now = 200.0
+        pipeline.run_tier3_background(self.SOURCE, self.FILE)
+        arrives_last, arrives_first = callbacks
+
+        clock.now = 400.0
+        arrives_first(self._result(submission_order=row_order))
+        arrives_last(self._result(marker="superseded", submission_order=result_order))
+
+        (row,) = pipeline.get_tier3_file_results()
+        assert row["marker"] == ("superseded" if replaces else None)
+        assert row["duration"] == 400.0 - (100.0 if replaces else 200.0)
+
+    def test_a_result_whose_closure_changed_is_not_recorded(self, caplog):
+        pipeline, graph, callbacks = self._pipeline()
+        pipeline.run_tier3_background(self.SOURCE, self.FILE)
+        (deliver,) = callbacks
+        with caplog.at_level(logging.DEBUG, logger=self.LOGGER):
+            deliver(self._result(changed=True))
+
+        assert pipeline.get_tier3_file_results() == []
+        assert graph.actions == {}
+        assert self._closure_lines(caplog, self.FILE)
+        assert pipeline.get_pipeline_state()["tier3Running"] is False
+
+    def test_a_withdrawn_result_keeps_its_marker_whatever_its_closure_did(self, caplog):
+        pipeline, graph, callbacks = self._pipeline()
+        pipeline.run_tier3_background(self.SOURCE, self.FILE)
+        (deliver,) = callbacks
+        with caplog.at_level(logging.DEBUG, logger=self.LOGGER):
+            deliver(self._result(marker="superseded", changed=True))
+
+        (row,) = pipeline.get_tier3_file_results()
+        assert (row["success"], row["marker"]) == (False, "superseded")
+        assert graph.actions == {}
+        assert self._closure_lines(caplog, self.FILE) == []
+
+
+# ---------------------------------------------------------------------------
+# Which files count as analysed
+# ---------------------------------------------------------------------------
+
+
+class TestWhichFilesCountAsAnalysed:
+    """The pipeline says whether a file is still marked as analysed."""
+
+    @staticmethod
+    def _pipeline() -> AnalysisPipeline:
+        return AnalysisPipeline(
+            model=SemanticModel(),
             parser_adapter=NullParserAdapter(),
             enrichment_adapter=NullAstEnrichmentAdapter(),
             compiler_adapter=NullCompilerAdapter(),
-            compiler_manager=mock_compiler,
         )
 
-        test_file = tmp_path / "bulk_stale.ivy"
-        test_file.write_text("# original content")
+    def test_a_file_never_analysed_does_not_count(self):
+        assert not self._pipeline().is_file_analyzed("a.ivy")
 
-        # T1 sets gen=1
-        pipeline.run_tier1(test_file.read_text(), str(test_file))
+    def test_a_marked_file_counts(self):
+        pipeline = self._pipeline()
+        pipeline.mark_files_analyzed({"a.ivy"})
 
-        # Capture bulk callback
-        callbacks = []
+        assert pipeline.is_file_analyzed("a.ivy")
+        assert not pipeline.is_file_analyzed("b.ivy")
 
-        def capture(source, fpath, cb):
-            callbacks.append((fpath, cb))
+    def test_an_invalidated_file_no_longer_counts(self):
+        pipeline = self._pipeline()
+        pipeline.mark_files_analyzed({"a.ivy", "b.ivy"})
+        pipeline.invalidate_files({"a.ivy"})
 
-        mock_compiler.compile_async.side_effect = capture
+        assert not pipeline.is_file_analyzed("a.ivy")
+        assert pipeline.is_file_analyzed("b.ivy")
 
-        pipeline.run_bulk_tier3([str(test_file)])
-        assert len(callbacks) == 1
+    def test_a_reset_forgets_every_file(self):
+        pipeline = self._pipeline()
+        pipeline.mark_files_analyzed({"a.ivy"})
+        pipeline.reset_tracking()
 
-        # File changes -> gen becomes 2
-        pipeline.run_tier1("# changed content", str(test_file))
-        assert pipeline._file_generation[str(test_file)] == 2
+        assert not pipeline.is_file_analyzed("a.ivy")
 
-        # Bulk callback fires with stale gen=1
-        mock_ir = mock.MagicMock()
-        mock_ir.success = True
-        callbacks[0][1](mock_ir)
 
-        # Completion counted (for progress) but model NOT enriched
-        assert pipeline._bulk_compile.completed == 1
-        # Stale result not stored
-        assert str(test_file) not in pipeline._tier3_results
+class TestWhichFilesAreUnanalysed:
+    """The pipeline names the given files its record does not hold, per tier."""
+
+    @staticmethod
+    def _pipeline() -> AnalysisPipeline:
+        return AnalysisPipeline(
+            model=SemanticModel(),
+            parser_adapter=NullParserAdapter(),
+            enrichment_adapter=NullAstEnrichmentAdapter(),
+            compiler_adapter=NullCompilerAdapter(),
+        )
+
+    def test_a_tier1_analysis_counts_for_tier1_only(self, tmp_path):
+        a, b = str(tmp_path / "a.ivy"), str(tmp_path / "b.ivy")
+        pipeline = self._pipeline()
+        pipeline.run_tier1("#lang ivy1.7\n", a)
+
+        assert pipeline.unanalysed_files([a, b], 1) == [b]
+        assert pipeline.unanalysed_files([a, b], 2) == [a, b]
+
+    def test_a_marked_file_counts_for_both_tiers(self, tmp_path):
+        a, b = str(tmp_path / "a.ivy"), str(tmp_path / "b.ivy")
+        pipeline = self._pipeline()
+        pipeline.mark_files_analyzed({a})
+
+        assert pipeline.unanalysed_files([a, b], 1) == [b]
+        assert pipeline.unanalysed_files([a, b], 2) == [b]
+
+    def test_the_input_order_and_form_are_kept(self, tmp_path):
+        names = [str(tmp_path / n) for n in ("c.ivy", "a.ivy", "d.ivy", "b.ivy")]
+        pipeline = self._pipeline()
+        pipeline.mark_files_analyzed({names[1]})
+        rest = [names[0], names[2], names[3]]
+
+        assert pipeline.unanalysed_files(names, 1) == rest
+        assert pipeline.unanalysed_files(iter(names), 2) == rest
+
+    def test_a_symlinked_form_matches_its_real_path_both_ways(self, tmp_path):
+        real_dir = tmp_path / "real"
+        real_dir.mkdir()
+        (real_dir / "a.ivy").write_text("#lang ivy1.7\n")
+        (real_dir / "b.ivy").write_text("#lang ivy1.7\n")
+        link_dir = tmp_path / "link"
+        link_dir.symlink_to(real_dir, target_is_directory=True)
+        real_a, link_a = str(real_dir / "a.ivy"), str(link_dir / "a.ivy")
+        real_b, link_b = str(real_dir / "b.ivy"), str(link_dir / "b.ivy")
+        pipeline = self._pipeline()
+        # One recorded in its symlinked form, the other in its real form.
+        pipeline.run_tier1("#lang ivy1.7\n", link_a)
+        pipeline.run_tier1("#lang ivy1.7\n", real_b)
+
+        assert pipeline.unanalysed_files([real_a, link_b], 1) == []
+        assert pipeline.unanalysed_files([link_a, real_b], 1) == []
+        assert pipeline.unanalysed_files([real_a, link_b], 2) == [real_a, link_b]
+
+    def test_no_file_is_analysed_before_any_analysis(self, tmp_path):
+        a = str(tmp_path / "a.ivy")
+
+        assert self._pipeline().unanalysed_files([a], 1) == [a]
+        assert self._pipeline().unanalysed_files([], 1) == []
+
+    @pytest.mark.parametrize("tier", [0, 3, "1"])
+    def test_a_tier_other_than_one_or_two_is_refused(self, tier):
+        with pytest.raises(ValueError):
+            self._pipeline().unanalysed_files(["a.ivy"], tier)

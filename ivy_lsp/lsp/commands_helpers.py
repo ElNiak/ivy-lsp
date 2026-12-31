@@ -3,51 +3,107 @@
 from __future__ import annotations
 
 import asyncio
-import logging
 import os
-import shutil
-import sys
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Sequence, Union
+from typing import Any, AsyncIterator, Dict, List, Optional, Sequence, Union
 
 from lsprotocol import types as lsp
 
 from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel
-from ivy_lsp.infra.observability import LogCategory, LogEvent, StructuredLogAdapter
+from ivy_lsp.core.ivy_run import RunResult
+from ivy_lsp.core.patterns import EXPORT_RE
+from ivy_lsp.infra.observability import (
+    LogCategory,
+    LogEvent,
+    StructuredLogAdapter,
+    get_logger,
+)
 from ivy_lsp.infra.utils import uri_to_path
-from ivy_lsp.infra.utils.async_subprocess import run_ivy_subprocess
+from ivy_lsp.lsp.ui.status import IndexingState
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 slog = StructuredLogAdapter(logger, {})
 
 
-def _find_tool(name: str) -> Optional[str]:
-    """Check if an Ivy CLI tool is available on PATH."""
-    return shutil.which(name)
+def _refusal_unless_ready(server: Any, run: str) -> Optional[Dict[str, Any]]:
+    """Return the editor's refusal when *run* cannot start Ivy here.
 
+    Args:
+        server: The language server; ``server.ivy`` is its Ivy runner.
+        run: ``"check"``, ``"compile"`` or ``"show"``.
 
-def _resolve_via_staging(server: Any, filepath: str) -> str:
-    """Return the staging-directory path for *filepath* if available.
-
-    Ivy's ``import_module()`` resolves ``include`` directives relative
-    to the **process CWD** (via bare ``open(fname, 'r')``), *not* the
-    input file's directory.  Callers must therefore also pass
-    ``cwd=os.path.dirname(staged_path)`` to ``_run_tool()`` so the
-    subprocess CWD points into the staging directory where every
-    workspace ``.ivy`` file has a flat symlink.
-
-    Falls back to the original path when the server has no active
-    staging directory or the file's basename is not in the staging map.
+    Returns:
+        None when the run is ready; otherwise a failed result in the shape the
+        editor reads, whose message is the runner's readiness sentence.
     """
-    try:
-        resolver = server.indexer.resolver
-    except AttributeError:
-        return filepath
+    readiness = server.ivy.readiness()
+    if readiness["ready"][run]:
+        return None
+    return {
+        "success": False,
+        "message": readiness["refusal"],
+        "output": [],
+        "duration": 0.0,
+    }
 
-    staged = resolver.get_staged_path(filepath)
-    if staged is not None:
-        return staged
-    return filepath
+
+async def _follow_workspace_folders(server: Any, own: Optional[str] = None) -> bool:
+    """Bring the server to the disk if a workspace folder changed since the last look.
+
+    Run before a verify, a compile, a model display, a recompile of all tests or a
+    refresh of the open documents, as every MCP tool call does before its body, and
+    at a document event. The folders that Ivy runs in are linked anew, so that Ivy
+    finds a file added since. No later look finds a change again. So what it owes is
+    scheduled here (``follow_disk_refresh``), and nothing waits for it. The look is a
+    stat per folder, off the event loop; a failed one is logged, and the caller goes
+    on with the folders it has.
+
+    Args:
+        server: The language server.
+        own: The file that the caller indexes itself, by its absolute path.
+
+    Returns:
+        Whether the look found *own* added.
+    """
+    resolver = getattr(getattr(server, "indexer", None), "resolver", None)
+    refresh_if_moved = getattr(resolver, "refresh_if_moved", None)
+    if resolver is None or refresh_if_moved is None:
+        return False
+    from ivy_lsp.lsp.ui.monitoring import follow_disk_refresh
+
+    loop = asyncio.get_running_loop()
+
+    def look() -> bool:
+        # In one step: a caller that is cancelled meanwhile loses no file.
+        refresh = refresh_if_moved()
+        if refresh is None:
+            return False
+        follow_disk_refresh(server, refresh, own, loop)
+        return own in refresh.added
+
+    try:
+        return await asyncio.to_thread(look)
+    except Exception:
+        logger.warning("The look at the workspace's folders failed", exc_info=True)
+        return False
+
+
+def _last_walk(server: Any) -> Any:
+    """Return the record of the server's last walk of the workspace's files.
+
+    An Ivy run started now finds the files as that walk found them. A look at the
+    folders that finds one changed puts a new record in its place, so the same object
+    before and after a run says that no look found a change meanwhile.
+
+    Args:
+        server: The language server.
+
+    Returns:
+        The resolver's ``last_walk``; None before there is a resolver.
+    """
+    resolver = getattr(getattr(server, "indexer", None), "resolver", None)
+    return getattr(resolver, "last_walk", None)
 
 
 def _detect_isolate_at_position(
@@ -153,95 +209,117 @@ def _collect_all_isolates(
     return unique
 
 
-def _find_enclosing_test(
-    server: Any,
-    filepath: str,
-) -> Optional[str]:
-    """Find a test file whose include closure contains *filepath*.
+def _scoped_graph(indexer: Any) -> Optional[ScopedRequirementModel]:
+    """Return the indexer's requirement graph when it carries test scopes."""
+    graph = getattr(indexer, "requirement_graph", None)
+    return graph if isinstance(graph, ScopedRequirementModel) else None
 
-    Returns the active test if it includes the file, otherwise
-    picks the first available test scope.  Returns ``None`` if no
-    test scope covers the file or if *filepath* is itself a test.
+
+def _unready_index_state(server: Any) -> Optional[str]:
+    """Say how the workspace index is not ready to name test entry points.
+
+    A full index pass, at start-up or on Reindex, empties the requirement
+    graph and computes test scopes only at its end; until then, or after a
+    pass that failed before its end, a real entry point can have a row but no
+    scope.
+
+    Args:
+        server: The language server.
+
+    Returns:
+        ``"is still being built"`` while the server is initializing or an
+        index pass is running, ``"is not available"`` when there is no
+        indexer or the last index pass failed, and None when the index is
+        built.
     """
-    try:
-        graph = server.indexer.requirement_graph
-    except AttributeError:
-        return None
-
-    if not isinstance(graph, ScopedRequirementModel):
-        return None
-
-    # If the file IS a test file, no redirection needed
-    if graph.has_test_scope(filepath):
-        return None
-
-    # Prefer the active test scope if it covers this file
-    active = graph.get_active_scope()
-    if active and active.is_file_in_scope(filepath):
-        return active.test_file
-
-    # Find any test that includes this file
-    tests = graph.get_tests_for_file(filepath)
-    if tests:
-        return sorted(tests)[0]  # deterministic pick
-
+    tracker = getattr(server, "state_tracker", None)
+    state = tracker.indexing_state if tracker is not None else None
+    if getattr(server, "initializing", False) or state is IndexingState.INDEXING:
+        return "is still being built"
+    if getattr(server, "indexer", None) is None or state is IndexingState.ERROR:
+        return "is not available"
     return None
 
 
-def _get_compile_env() -> Optional[Dict[str, str]]:
-    """Build environment with system include/lib paths for C++ compilation.
+def resolve_tester_target(server: Any, filepath: str, source: str) -> Optional[str]:
+    """Return the file to compile as a tester for *filepath*, or None.
 
-    On macOS, Homebrew installs headers/libs outside the default compiler
-    search paths. This adds them via CPLUS_INCLUDE_PATH and LIBRARY_PATH
-    so that g++ (invoked by ivyc) can find Z3, OpenSSL, etc.
+    The graph answers first (:meth:`ScopedRequirementModel.tester_target`):
+    the file itself when it is a test entry point, else the enclosing test
+    entry point. Only when the index holds no export/import row for the file
+    yet is its own text read: the file is its own target when its path is
+    placed as a test and *source* has an export line.
+
+    Args:
+        server: The language server; ``server.indexer`` may be None.
+        filepath: The file saved or named by a command.
+        source: The file's text the caller holds; it is not read again.
+
+    Returns:
+        The path to compile as a tester, or None when nothing is compiled.
     """
-    if sys.platform != "darwin":
+    indexer = getattr(server, "indexer", None)
+    graph = _scoped_graph(indexer)
+    if graph is not None:
+        target = graph.tester_target(filepath)
+        if target is not None:
+            return target
+    if indexer is None or indexer.holds_export_row(filepath):
         return None
+    if indexer.is_file_placed_as_test(filepath) and EXPORT_RE.search(source):
+        return filepath
+    return None
 
-    env = dict(os.environ)
-    extra_includes: List[str] = []
-    extra_libs: List[str] = []
 
-    for prefix in ("/opt/homebrew", "/usr/local"):
-        inc = os.path.join(prefix, "include")
-        lib = os.path.join(prefix, "lib")
-        if os.path.isdir(inc):
-            extra_includes.append(inc)
-        if os.path.isdir(lib):
-            extra_libs.append(lib)
+def resolve_check_target(server: Any, filepath: str, source: str) -> Optional[str]:
+    """Return the file to verify (``ivy_check``) for *filepath*, or None.
 
-    if not extra_includes and not extra_libs:
+    The graph answers first (:meth:`ScopedRequirementModel.check_target`):
+    the file itself when it has a test scope, else the enclosing test entry
+    point, else the enclosing verification harness. Only when the index holds
+    no export/import row for the file yet (or there is no index) is its own
+    text read: the file is its own target when *source* has an export line.
+
+    Args:
+        server: The language server; ``server.indexer`` may be None.
+        filepath: The file saved or named by a command.
+        source: The file's text the caller holds; it is not read again.
+
+    Returns:
+        The path to check, or None when nothing is checked.
+    """
+    indexer = getattr(server, "indexer", None)
+    graph = _scoped_graph(indexer)
+    if graph is not None:
+        target = graph.check_target(filepath)
+        if target is not None:
+            return target
+    if indexer is not None and indexer.holds_export_row(filepath):
         return None
-
-    if extra_includes:
-        existing = env.get("CPLUS_INCLUDE_PATH", "")
-        env["CPLUS_INCLUDE_PATH"] = os.pathsep.join(
-            filter(None, [existing] + extra_includes)
-        )
-    if extra_libs:
-        existing = env.get("LIBRARY_PATH", "")
-        env["LIBRARY_PATH"] = os.pathsep.join(filter(None, [existing] + extra_libs))
-
-    return env
+    return filepath if EXPORT_RE.search(source) else None
 
 
-async def _run_tool(
-    cmd: List[str],
-    timeout: float,
-    server: Any,
-    token: Optional[Union[str, int]] = None,
-    cwd: Optional[str] = None,
-    env: Optional[Dict[str, str]] = None,
-) -> Dict[str, Any]:
-    """Run an Ivy CLI tool as async subprocess with progress reporting.
+@asynccontextmanager
+async def _work_done_progress(
+    server: Any, token: Optional[Union[str, int]], tool: str
+) -> AsyncIterator[None]:
+    """Report one Ivy run to the client as work-done progress.
 
-    Delegates to :func:`run_ivy_subprocess` for bounded-concurrency
-    execution and wraps the result with LSP work-done progress
-    notifications.
+    Progress begins with "Running <tool>..." and ends with "Done", also when
+    the run raises. Without a token, or when the client does not support
+    work-done progress, nothing is reported.
+
+    Args:
+        server: The language server.
+        token: The client's work-done progress token, or None.
+        tool: The Ivy tool's name, shown in the progress message.
+
+    Yields:
+        Nothing; the run happens inside the ``async with`` block.
     """
     if token is not None:
         # Skip progress if the client doesn't support work-done progress
-        client_supports = server._client_supports_work_done_progress
+        client_supports = server.client_supports_work_done_progress
         if not client_supports:
             token = None
         else:
@@ -251,7 +329,7 @@ async def _run_tool(
                     token,
                     lsp.WorkDoneProgressBegin(
                         title="Ivy",
-                        message=f"Running {cmd[0]}...",
+                        message=f"Running {tool}...",
                         cancellable=True,
                     ),
                 )
@@ -260,19 +338,7 @@ async def _run_tool(
                 token = None  # fall back to no progress
 
     try:
-        result = await run_ivy_subprocess(
-            cmd,
-            timeout=timeout,
-            cwd=cwd,
-            env=env,
-        )
-
-        return {
-            "success": result.success,
-            "message": result.message,
-            "output": result.output_lines,
-            "duration": result.duration,
-        }
+        yield
     finally:
         if token is not None:
             try:
@@ -287,6 +353,27 @@ async def _run_tool(
                 )
 
 
+def _editor_result(run: RunResult) -> Dict[str, Any]:
+    """Return an Ivy run in the shape the VS Code extension reads.
+
+    The extension reads ``success``, ``message``, ``output`` (one string per
+    line) and ``duration``. ``message`` is ``"OK"`` on success and the run's
+    error summary otherwise.
+
+    Args:
+        run: The Ivy run's result.
+
+    Returns:
+        ``success``, ``message``, ``output`` and ``duration``.
+    """
+    return {
+        "success": run["success"],
+        "message": "OK" if run["success"] else run["error_summary"],
+        "output": run["raw_output"].splitlines(),
+        "duration": run["duration_seconds"],
+    }
+
+
 def _redirect_to_enclosing_test(
     server: Any,
     uri: str,
@@ -294,30 +381,43 @@ def _redirect_to_enclosing_test(
     isolate: Optional[str],
     op_name: str,
 ) -> tuple:
-    """Redirect a module file to its enclosing test if applicable.
+    """Redirect verify/showModel on *filepath* to its check target.
 
-    When the user invokes verify/showModel on a non-test module,
-    we redirect to the enclosing test file and optionally infer the
-    isolate from the module basename.
+    The check target (:meth:`ScopedRequirementModel.check_target`) is the
+    file itself when it has a test scope, else the enclosing test entry
+    point, else the enclosing verification harness. A file that is its own
+    target, or that no scope encloses, is not redirected. On a redirect with
+    no isolate given, the isolate is inferred from the module's basename.
+
+    Only the graph is read: for a file the index holds no row for, the
+    no-row fallback could name only the file itself, which is no redirect.
+
+    Args:
+        server: The language server.
+        uri: The document's URI.
+        filepath: The document's path.
+        isolate: The isolate given or detected, or None.
+        op_name: The command's name, for the log line.
 
     Returns:
-        ``(filepath, isolate, redirected)`` — *filepath* is the test
-        file if redirection happened, original otherwise.
+        ``(filepath, isolate, redirected)`` — *filepath* is the check
+        target if redirection happened, original otherwise.
     """
-    enclosing_test = _find_enclosing_test(server, filepath)
-    if enclosing_test is None:
+    graph = _scoped_graph(getattr(server, "indexer", None))
+    target = None if graph is None else graph.check_target(filepath)
+    if target is None or target == filepath:
         return filepath, isolate, False
 
     slog.info(
         "Redirecting %s from module %s to test %s",
         op_name,
         filepath,
-        enclosing_test,
+        target,
         extra={
             "event": LogEvent(
                 LogCategory.ACTIVITY,
                 op_name,
-                {"module": filepath, "test": enclosing_test},
+                {"module": filepath, "test": target},
             )
         },
     )
@@ -327,15 +427,15 @@ def _redirect_to_enclosing_test(
         # Read actual source for isolate detection
         enc_source = ""
         try:
-            with open(enclosing_test, "r", encoding="utf-8", errors="replace") as f:
+            with open(target, "r", encoding="utf-8", errors="replace") as f:
                 enc_source = f.read()
         except OSError:
-            logger.debug("Could not read %s for isolate detection", enclosing_test)
-        all_isolates = _collect_all_isolates(server, enclosing_test, enc_source)
+            logger.debug("Could not read %s for isolate detection", target)
+        all_isolates = _collect_all_isolates(server, target, enc_source)
         if module_basename in all_isolates:
             isolate = module_basename
 
-    return enclosing_test, isolate, True
+    return target, isolate, True
 
 
 def _extract_param(params: Any, dict_key: str) -> Optional[str]:
@@ -426,71 +526,22 @@ def _track_error(srv: Any, op_id: Optional[str], exc: Exception) -> None:
     )
 
 
-def _refresh_open_diagnostics_sync(srv: Any) -> None:
-    """Re-publish diagnostics for all open documents (sequential).
-
-    Called from non-async contexts. For async callers prefer
-    :func:`_refresh_open_diagnostics_async` which processes
-    documents in parallel.
-    """
-    from ivy_lsp.lsp.diagnostics.compute import compute_diagnostics
-
-    try:
-        items = list(srv.workspace.text_documents.items())
-    except (AttributeError, TypeError):
-        return
-
-    for uri, doc in items:
-        if not uri.startswith("file://"):
-            continue
-        filepath = uri_to_path(uri)
-        try:
-            diags = compute_diagnostics(
-                srv.parser, doc.source or "", filepath, srv.indexer
-            )
-            srv.text_document_publish_diagnostics(
-                lsp.PublishDiagnosticsParams(
-                    uri=uri, version=doc.version, diagnostics=diags
-                )
-            )
-        except Exception:
-            logger.warning("Failed to refresh diagnostics for %s", uri, exc_info=True)
-
-
 async def _refresh_open_diagnostics_async(srv: Any) -> None:
     """Re-publish diagnostics for all open documents in parallel.
 
-    Uses ``asyncio.gather`` to compute diagnostics for each open
-    document concurrently via the thread-pool executor.
+    The workspace's folders are looked at first, so that a list finds no file whose
+    going a later look would miss. Each document's list is made on a worker thread.
+    The semantic model is read, never brought up to date, so a list holds what the
+    model finds, as an event's list does.
     """
-    from ivy_lsp.lsp.diagnostics.compute import compute_diagnostics
+    from ivy_lsp.lsp.diagnostics.publisher import make_list_again
 
+    await _follow_workspace_folders(srv)
     try:
-        items = list(srv.workspace.text_documents.items())
+        documents = list(srv.workspace.text_documents.values())
     except (AttributeError, TypeError):
         return
-
-    loop = asyncio.get_running_loop()
-
-    async def _process_one(uri: str, doc: Any) -> None:
-        if not uri.startswith("file://"):
-            return
-        filepath = uri_to_path(uri)
-        try:
-            diags = await loop.run_in_executor(
-                None,
-                compute_diagnostics,
-                srv.parser,
-                doc.source or "",
-                filepath,
-                srv.indexer,
-            )
-            srv.text_document_publish_diagnostics(
-                lsp.PublishDiagnosticsParams(
-                    uri=uri, version=doc.version, diagnostics=diags
-                )
-            )
-        except Exception:
-            logger.warning("Failed to refresh diagnostics for %s", uri, exc_info=True)
-
-    await asyncio.gather(*(_process_one(uri, doc) for uri, doc in items))
+    # The address is read from the document: the workspace's own key for it is
+    # unquoted, which names another file when the path holds a "#" or a "%".
+    files = [doc for doc in documents if doc.uri.startswith("file://")]
+    await asyncio.gather(*(make_list_again(srv, doc) for doc in files))

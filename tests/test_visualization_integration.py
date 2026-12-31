@@ -5,34 +5,29 @@ realistic RequirementGraph built from multiple files.
 """
 
 import json
-import sys
-from pathlib import Path
 
 import pytest  # noqa: F401
 
-IVY_ROOT = Path(__file__).resolve().parent.parent
-if str(IVY_ROOT) not in sys.path:
-    sys.path.insert(0, str(IVY_ROOT))
-
-from ivy_lsp.core.analysis.requirement_graph import (  # noqa: E402
+from ivy_lsp.core.analysis.requirement_graph import (
     ActionNode,
     EdgeType,
     RequirementNode,
     StateVarNode,
 )
-from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel  # noqa: E402
-from ivy_lsp.lsp.visualization import (  # noqa: E402
+from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel
+from ivy_lsp.lsp.visualization import (
     handle_action_requirements,
     handle_model_summary_table,
     register,
 )
-from ivy_lsp.lsp.viz_coverage import handle_coverage_gaps  # noqa: E402
-from ivy_lsp.lsp.viz_graphs import (  # noqa: E402
+from ivy_lsp.lsp.viz_coverage import handle_coverage_gaps
+from ivy_lsp.lsp.viz_graphs import (
     handle_action_dependency_graph,
     handle_layered_overview,
     handle_state_machine_view,
 )
-from ivy_lsp.lsp.viz_suggestions import handle_smart_suggestions  # noqa: E402
+from ivy_lsp.lsp.viz_suggestions import handle_smart_suggestions
+from tests.helpers.declaring_model import declaring_model
 
 # ---------------------------------------------------------------------------
 # Realistic multi-file graph builder
@@ -52,7 +47,7 @@ def _build_realistic_graph() -> ScopedRequirementModel:
         kind="require",
         formula_text="conn_state(C) = open",
         line=12,
-        col=0,
+        start_col=0,
         file="/model/quic_packet.ivy",
         monitor_action="send_pkt",
         mixin_kind="before",
@@ -63,7 +58,7 @@ def _build_realistic_graph() -> ScopedRequirementModel:
         kind="ensure",
         formula_text="pkt_num(C) = old_pkt_num + 1",
         line=15,
-        col=0,
+        start_col=0,
         file="/model/quic_packet.ivy",
         monitor_action="send_pkt",
         mixin_kind="after",
@@ -73,7 +68,7 @@ def _build_realistic_graph() -> ScopedRequirementModel:
         kind="ensure",
         formula_text="conn_state(C) = open",
         line=12,
-        col=0,
+        start_col=0,
         file="/model/quic_connection.ivy",
         monitor_action="open_connection",
         mixin_kind="after",
@@ -84,67 +79,73 @@ def _build_realistic_graph() -> ScopedRequirementModel:
     # -- File 1: quic_connection.ivy -----------------------------------------
     graph.add_action(
         ActionNode(
-            id="open_connection",
+            id="/open_connection",
             name="open_connection",
             qualified_name="quic.open_connection",
             file="/model/quic_connection.ivy",
             line=10,
+            protocol="",
         )
     )
     graph.add_action(
         ActionNode(
-            id="close_connection",
+            id="/close_connection",
             name="close_connection",
             qualified_name="quic.close_connection",
             file="/model/quic_connection.ivy",
             line=30,
+            protocol="",
         )
     )
     graph.add_state_var(
         StateVarNode(
-            id="conn_state",
+            id="/conn_state",
             name="conn_state",
             qualified_name="quic.conn_state",
             file="/model/quic_connection.ivy",
             line=3,
             is_relation=False,
+            protocol="",
         )
     )
 
     # -- File 2: quic_packet.ivy ---------------------------------------------
     graph.add_action(
         ActionNode(
-            id="send_pkt",
+            id="/send_pkt",
             name="send_pkt",
             qualified_name="quic.send_pkt",
             file="/model/quic_packet.ivy",
             line=10,
+            protocol="",
         )
     )
     graph.add_action(
         ActionNode(
-            id="recv_pkt",
+            id="/recv_pkt",
             name="recv_pkt",
             qualified_name="quic.recv_pkt",
             file="/model/quic_packet.ivy",
             line=30,
+            protocol="",
         )
     )
     graph.add_state_var(
         StateVarNode(
-            id="pkt_num",
+            id="/pkt_num",
             name="pkt_num",
             qualified_name="quic.pkt_num",
             file="/model/quic_packet.ivy",
             line=3,
             is_relation=False,
+            protocol="",
         )
     )
 
     # -- Edges ---------------------------------------------------------------
-    graph.add_edge(r1.id, EdgeType.READS, "conn_state")
-    graph.add_edge(r2.id, EdgeType.WRITES, "pkt_num")
-    graph.add_edge(r3.id, EdgeType.WRITES, "conn_state")
+    graph.add_edge(r1.id, EdgeType.READS, "/conn_state")
+    graph.add_edge("/send_pkt", EdgeType.WRITES, "/pkt_num")
+    graph.add_edge("/open_connection", EdgeType.WRITES, "/conn_state")
 
     return graph
 
@@ -155,6 +156,10 @@ class _FakeServer:
     def __init__(self, graph):
         self.indexer = type("I", (), {"requirement_graph": graph})() if graph else None
         self.initializing = False
+        self.workspace_root = ""
+        self.exclude_paths = ()
+        # Orphans are judged against the model: it declares the graph's actions.
+        self.semantic_model = declaring_model(graph) if graph else None
 
 
 # ---------------------------------------------------------------------------
@@ -196,8 +201,8 @@ class TestVisualizationIntegration:
         server = _FakeServer(graph)
         result = handle_action_dependency_graph(server, {"includeStateVars": True})
         node_ids = {n["id"] for n in result["nodes"]}
-        assert "send_pkt" in node_ids
-        assert "open_connection" in node_ids
+        assert "/send_pkt" in node_ids
+        assert "/open_connection" in node_ids
 
     def test_coverage_gaps_detect_state_vars(self):
         """State variable summary should reflect the graph."""
@@ -278,12 +283,9 @@ class TestVisualizationIntegration:
         graph = _build_realistic_graph()
         server = _FakeServer(graph)
         result = handle_state_machine_view(server, {})
-        # We added READS (conn_state) and WRITES (pkt_num) edges on
-        # requirements for send_pkt, so there should be at least one
-        # transition involving send_pkt.
+        # A requirement on send_pkt READS conn_state and send_pkt WRITES
+        # pkt_num, so there should be at least one transition involving it.
         action_names_in_transitions = {t["action"] for t in result["transitions"]}
-        # send_pkt has a before-require that READS conn_state and an
-        # after-ensure that WRITES pkt_num, so it should appear.
         assert "send_pkt" in action_names_in_transitions
 
     def test_no_graph_returns_empty_defaults(self):

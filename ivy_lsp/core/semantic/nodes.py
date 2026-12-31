@@ -89,9 +89,12 @@ class RfcRequirement:
     rfc: str  # e.g. "RFC9000"
     section: str  # e.g. "4.1"
     text: str
-    level: Literal["MUST", "SHOULD", "MAY", "MUST NOT", "SHOULD NOT"]
+    # NONE: the requirement's RFC sentence carries no BCP 14 keyword.
+    level: Literal["MUST", "SHOULD", "MAY", "MUST NOT", "SHOULD NOT", "NONE"]
     layer: str = ""  # e.g. "frame", "connection", "transport"
     testable: bool = True
+    note: str = ""  # the manifest entry's note, as written; "" when it has none
+    witness: str = ""  # e.g. "runtime", "structural"; "" when it has none
 
 
 @dataclass
@@ -113,10 +116,23 @@ class ManifestMetadata:
 
 @dataclass
 class RfcAnnotation:
-    """An RFC bracket-tag annotation found in source code."""
+    """A line of source code carrying RFC tags."""
 
-    id: str  # "filepath:line:0" (unique per source line)
+    # "filepath:line:tags", one per source line. The model holds the line's
+    # requirements beside it, whose ids end in a number.
+    id: str
     file: str
     line: int
     tags: List[str] = field(default_factory=list)  # e.g. ["rfc9000:4.1", "rfc9000:8.1"]
     node_id: Optional[str] = None  # linked semantic node id
+    # Whether the annotated statement asserts nothing (``require true``).
+    # Decided at parse time, where the masked code line is already in hand;
+    # every RfcAnnotation is built in parse_file_rfc_annotations, so no
+    # deserialization path can silently leave this False.
+    trivial: bool = False
+    # What ``trivial`` was read from: "lexical" for the line's text; "semantic" for
+    # the predicate of the line's requirement, which nothing looks up yet.
+    verdict: str = "lexical"
+    # That predicate in the normal form ``trivial`` was decided on; None for
+    # "lexical", which reduces nothing.
+    assertion_expr: Optional[str] = None

@@ -1,83 +1,115 @@
-"""Log handlers, filters, and debug tracing for the Ivy LSP server.
+"""Repeated log messages and debug tracing for the Ivy LSP server.
 
-Consolidates dedup filter, debug tracer, and tool tracing into a single
-module.  The ``LspLogHandler`` class has been extracted to
+Consolidates the count of repeated messages, the debug tracer, and tool tracing
+into a single module.  The ``LspLogHandler`` class has been extracted to
 ``ivy_lsp.lsp.lsp_log_handler`` (it depends on the LSP server type).
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
-import sys
 import time
+import traceback
 from contextlib import contextmanager
-from logging.handlers import RotatingFileHandler
 from typing import Any, Dict, Generator, List, Optional, Tuple
 
-# --- Dedup Filter ---
+from ivy_lsp.infra.utils.private_files import (
+    PrivateRotatingFileHandler,
+    make_private_folder,
+)
+from ivy_lsp.infra.utils.shared_folder import OwnRotatingFileHandler
+
+logger = logging.getLogger(__name__)
+
+# --- Repeated Messages ---
 
 
-class DedupFilter(logging.Filter):
-    """Suppress duplicate log messages by (file, line, message) key.
+class ShownMessages:
+    """The messages shown in the current period, and how often each came again.
 
-    After the first occurrence, duplicates are counted silently.
-    Every *summary_interval* seconds (default 60), a summary of
-    suppressed duplicates is emitted at DEBUG level.
+    Two messages are the same when their file, line, level, text and exception are
+    the same. Exceptions are the same when their types and texts are: not their
+    tracebacks, as one error can be raised again from elsewhere.
+
+    The first message to arrive *period* seconds or more after a period began ends
+    it: every message is forgotten, so each can show again. No timer runs, so what
+    was repeated is told with that message.
+
+    It holds no lock: the caller lets one thread in at a time.
     """
 
-    def __init__(self, summary_interval: float = 60.0) -> None:
-        """Initialize with a summary interval in seconds."""
-        super().__init__()
-        self._seen: Dict[Tuple[str, int, str], int] = {}
-        self._summary_interval = summary_interval
-        self._last_summary = time.monotonic()
+    def __init__(self, period: float = 60.0) -> None:
+        """Initialize with nothing shown; the first message begins a period.
 
-    def filter(self, record: logging.LogRecord) -> bool:
-        """Return False for duplicate messages, True for first occurrence."""
-        key = (
-            getattr(record, "filename", ""),
-            record.lineno,
-            record.getMessage(),
+        Args:
+            period: How long a period lasts at least, in seconds.
+        """
+        self._period = period
+        self._period_start = float("-inf")
+        # The start of each message's text and how often it came again. The key
+        # holds a hash of the words, as a text can be a whole reply to the editor.
+        self._repeats: Dict[Tuple[str, int, int, int], Tuple[str, int]] = {}
+
+    def admit(self, record: logging.LogRecord, now: float) -> Optional[str]:
+        """Count *record* as shown, or as one more repeat of a shown message.
+
+        Args:
+            record: The record about to be shown.
+            now: The monotonic time.
+
+        Returns:
+            None for a repeat, which is not to be shown. Otherwise the messages
+            repeated in the period this record ended and how often each was, or
+            an empty string when there is nothing to tell.
+        """
+        ended: List[Tuple[str, int]] = []
+        if now - self._period_start >= self._period:
+            ended = [repeat for repeat in self._repeats.values() if repeat[1]]
+            self._repeats = {}
+            self._period_start = now
+        text, error = record.getMessage(), ""
+        if record.exc_info:
+            error = "".join(traceback.format_exception_only(*record.exc_info[:2]))
+        key = (record.pathname, record.lineno, record.levelno, hash((text, error)))
+        if key in self._repeats:
+            start, count = self._repeats[key]
+            self._repeats[key] = (start, count + 1)
+            return None
+        self._repeats[key] = (_start_of(text), 0)
+        return _repeats_text(ended) if ended else ""
+
+
+def _start_of(text: str) -> str:
+    """Return the first 60 characters of *text*, on one line."""
+    start = " ".join(text[:60].split())
+    return f"{start}..." if len(text) > 60 else start
+
+
+def _repeats_text(repeats: List[Tuple[str, int]]) -> str:
+    """Name the three most repeated messages, and count the others.
+
+    Args:
+        repeats: The start of each repeated message, and how often it was hidden.
+
+    Returns:
+        A text such as ``hidden: "parser busy" repeated 4 times``.
+    """
+
+    def _times(count: int) -> str:
+        return f"repeated {count} time{'' if count == 1 else 's'}"
+
+    ranked = sorted(repeats, key=lambda repeat: repeat[1], reverse=True)
+    parts = [f'"{start}" {_times(count)}' for start, count in ranked[:3]]
+    rest = [count for _, count in ranked[3:]]
+    if rest:
+        parts.append(
+            f"{len(rest)} other message{'' if len(rest) == 1 else 's'} "
+            f"{_times(sum(rest))} in all"
         )
-
-        count = self._seen.get(key, 0)
-        self._seen[key] = count + 1
-
-        if count == 0:
-            # First occurrence — allow through
-            return True
-
-        # Check if it's time for a summary
-        now = time.monotonic()
-        if now - self._last_summary >= self._summary_interval:
-            self._emit_summary(record)
-            self._last_summary = now
-
-        # Suppress duplicate
-        return False
-
-    def _emit_summary(self, record: logging.LogRecord) -> None:
-        """Emit a summary of suppressed duplicates."""
-        suppressed = {k: v for k, v in self._seen.items() if v > 1}
-        if not suppressed:
-            return
-        total = sum(v - 1 for v in suppressed.values())
-        top_3 = sorted(suppressed.items(), key=lambda x: x[1], reverse=True)[:3]
-        details = ", ".join(
-            f"{k[2][:60]}... (x{v})" if len(k[2]) > 60 else f"{k[2]} (x{v})"
-            for k, v in top_3
-        )
-        record.msg = (
-            f"[dedup] Suppressed {total} duplicate log messages. Top: {details}"
-        )
-        record.args = None
-
-    def reset(self) -> None:
-        """Clear dedup state (e.g. at session boundaries)."""
-        self._seen.clear()
-        self._last_summary = time.monotonic()
+    return f"hidden: {', '.join(parts)}"
 
 
 # --- Debug Tracer ---
@@ -92,8 +124,17 @@ class DebugTracer:
 
     _MAX_OUTPUT_LEN = 2000
 
-    def __init__(self, log_path: str) -> None:
-        """Initialize the tracer with a rotating log file at *log_path*."""
+    def __init__(self, log_path: str, *, in_shared_folder: bool = False) -> None:
+        """Initialize the tracer with a rotating log file at *log_path*.
+
+        Args:
+            log_path: The trace file.
+            in_shared_folder: Others can foresee the path and write to its folder,
+                so a link or another user's file there is refused.
+
+        Raises:
+            OSError: The file cannot be opened, or is refused.
+        """
         self._logger = logging.getLogger("ivy_lsp.debug_trace")
         self._logger.propagate = False
         self._logger.setLevel(logging.DEBUG)
@@ -101,8 +142,12 @@ class DebugTracer:
         # Remove any existing handlers (e.g. from re-init)
         for h in self._logger.handlers[:]:
             self._logger.removeHandler(h)
+            h.close()
 
-        handler = RotatingFileHandler(
+        handler_type = (
+            OwnRotatingFileHandler if in_shared_folder else PrivateRotatingFileHandler
+        )
+        handler = handler_type(
             log_path,
             maxBytes=5 * 1024 * 1024,  # 5 MB
             backupCount=2,
@@ -186,15 +231,7 @@ class DebugTracer:
         lines.append("")
         lines.append(f"=== MCP TOOL === [{time.strftime('%Y-%m-%d %H:%M:%S')}]")
         lines.append(f"Tool:     {tool_name}")
-
-        # Format inputs compactly
-        import json
-
-        try:
-            input_str = json.dumps(inputs, default=str)
-        except (TypeError, ValueError):
-            input_str = str(inputs)
-        lines.append(f"Input:    {input_str}")
+        lines.append(f"Input:    {_traced_text(inputs)}")
         lines.append(f"Duration: {duration_ms:.0f}ms")
 
         if error:
@@ -257,14 +294,18 @@ class DebugTracer:
         self._logger.debug("\n".join(lines))
 
         try:
+            from ivy_lsp.infra.observability.core import get_call_id
             from ivy_lsp.infra.observability.session import get_session_logger
 
+            # Not `request`: the request rows are request_start/request_end, and
+            # this trace carries the running request's call id to join them
+            # (ivy-lsp-performance 14, P1).
             get_session_logger().log_event(
                 channel="lsp",
-                event_type="request",
+                event_type="request_trace",
                 name=method,
                 status=status,
-                call_id=call_id or None,
+                call_id=call_id or get_call_id(),
                 payload={
                     "filepath": filepath,
                     "position": position,
@@ -291,39 +332,99 @@ def get_tracer() -> Optional[DebugTracer]:
 def init_tracer(
     workspace_root: Optional[str] = None,
     log_path: Optional[str] = None,
-) -> DebugTracer:
+) -> Optional[DebugTracer]:
     """Initialize the global DebugTracer and return it.
+
+    Only the trace file's owner can read it: it holds what tools were asked and
+    what they answered.
 
     Args:
         workspace_root: Used to generate a deterministic log filename.
         log_path: Explicit path override (from ``IVY_LSP_DEBUG_LOG_PATH``).
+
+    Returns:
+        The tracer, or ``None`` when its file cannot be opened: a WARNING says
+        so and tracing stays off.
     """
     global _tracer
 
+    in_shared_folder = False
     if log_path is None:
-        try:
-            from ivy_lsp.infra.observability.session import (
-                get_session_id,
-                resolve_session_log_dir,
-            )
+        from ivy_lsp.infra.observability.session import (
+            get_session_id,
+            resolve_session_log_dir,
+        )
 
-            session_dir = resolve_session_log_dir(
-                get_session_id(),
-                workspace_root=workspace_root,
-            )
-            session_dir.mkdir(parents=True, exist_ok=True)
-            log_path = str(session_dir / "debug-trace.log")
-        except (OSError, TypeError, ValueError):
+        # An unresolved session names no directory (journal map ticket 11,
+        # ruling 4): the trace goes to the workspace-keyed file below.
+        session_id = get_session_id()
+        if session_id is not None:
+            try:
+                session_dir = resolve_session_log_dir(
+                    session_id,
+                    workspace_root=workspace_root,
+                )
+                make_private_folder(session_dir)
+                log_path = str(session_dir / "debug-trace.log")
+            except (OSError, TypeError, ValueError):
+                log_path = None
+        if log_path is None:
             # Generate deterministic filename from workspace root
             key = (workspace_root or "default").encode()
             h = hashlib.sha256(key).hexdigest()[:8]
-            log_path = f"/tmp/ivy-lsp-debug-{h}.log"
+            # One fixed path per workspace, so the trace is found again after a
+            # restart. Others on the machine can foresee it, so the file is opened
+            # only when it is this user's own.
+            log_path = f"/tmp/ivy-lsp-debug-{h}.log"  # nosec B108
+            in_shared_folder = True
 
-    _tracer = DebugTracer(log_path)
+    try:
+        _tracer = DebugTracer(log_path, in_shared_folder=in_shared_folder)
+    except OSError as exc:
+        _tracer = None
+        logger.warning(
+            "Debug trace file %s cannot be opened (%s: %s); tracing is off",
+            log_path,
+            type(exc).__name__,
+            exc,
+        )
     return _tracer
 
 
+def reset_tracer() -> None:
+    """Drop the global DebugTracer and close its log file (for tests)."""
+    global _tracer
+    if _tracer is not None:
+        for h in _tracer._logger.handlers[:]:
+            _tracer._logger.removeHandler(h)
+            h.close()
+    _tracer = None
+
+
 # --- Tool Trace Helpers ---
+
+
+def _traced_text(value: Any) -> Optional[str]:
+    """Return the text the trace shows for a tool's input, result or error.
+
+    A dict is written as JSON, a value JSON does not know as its ``str``. A dict
+    JSON cannot write even so (a tuple as a key, a dict that holds itself), and
+    any other value, is written as its own ``str``. A value whose text cannot be
+    made is named by its type: tracing never fails the call it traces.
+    """
+    if value is None or isinstance(value, str):
+        return value
+    try:
+        if isinstance(value, dict):
+            try:
+                return json.dumps(value, default=str)
+            except (TypeError, ValueError):
+                pass
+        return str(value)
+    except Exception as exc:
+        name = type(value).__name__
+        logger.warning("Trace: no text for a %s (%s)", name, type(exc).__name__)
+        return f"<{name} that cannot be written>"
 
 
 class ToolTraceContext:
@@ -348,14 +449,11 @@ class ToolTraceContext:
     def _record(self, result: Any, error: Optional[str] = None) -> None:
         """Record the trace if a tracer is active."""
         if self._tracer is not None:
-            import json as _json
-
             elapsed = (time.monotonic() - self._t0) * 1000
-            trace_output = _json.dumps(result) if isinstance(result, dict) else result
             self._tracer.trace_mcp_call(
                 tool_name=self._tool_name,
                 inputs=self._inputs,
-                output=trace_output,
+                output=_traced_text(result),
                 duration_ms=elapsed,
                 error=error,
             )
@@ -396,19 +494,14 @@ def trace_tool(
     try:
         yield holder
     except Exception as exc:
-        error_msg = f"{type(exc).__name__}: {exc}"
+        error_msg = f"{type(exc).__name__}: {_traced_text(exc)}"
         raise
     finally:
-        import json as _json
-
         elapsed = (time.monotonic() - t0) * 1000
-        trace_output = holder[0]
-        if isinstance(trace_output, dict):
-            trace_output = _json.dumps(trace_output)
         tracer.trace_mcp_call(
             tool_name=tool_name,
             inputs=inputs,
-            output=trace_output,
+            output=_traced_text(holder[0]),
             duration_ms=elapsed,
             error=error_msg,
         )

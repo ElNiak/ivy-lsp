@@ -26,7 +26,7 @@ class TestIncludeGraphSerialization:
     def test_from_edges_simple(self):
         data = {"a.ivy": ["b.ivy", "c.ivy"]}
         graph = IncludeGraph.from_edges(data)
-        assert graph.get_includes("a.ivy") == {"b.ivy", "c.ivy"}
+        assert set(graph.to_edges().get("a.ivy", [])) == {"b.ivy", "c.ivy"}
         assert graph.get_included_by("b.ivy") == {"a.ivy"}
         assert graph.get_included_by("c.ivy") == {"a.ivy"}
 
@@ -42,8 +42,12 @@ class TestIncludeGraphSerialization:
 
         restored = IncludeGraph.from_edges(graph.to_edges())
 
-        assert restored.get_includes("a.ivy") == graph.get_includes("a.ivy")
-        assert restored.get_includes("b.ivy") == graph.get_includes("b.ivy")
+        assert set(restored.to_edges().get("a.ivy", [])) == set(
+            graph.to_edges().get("a.ivy", [])
+        )
+        assert set(restored.to_edges().get("b.ivy", [])) == set(
+            graph.to_edges().get("b.ivy", [])
+        )
         assert restored.get_included_by("d.ivy") == graph.get_included_by("d.ivy")
 
     def test_roundtrip_preserves_transitive(self):
@@ -63,8 +67,8 @@ class TestIncludeGraphSerialization:
 
         restored = IncludeGraph.from_edges(graph.to_edges())
 
-        assert restored.get_includes("test1.ivy") == {"shared.ivy"}
-        assert restored.get_includes("test2.ivy") == {"shared.ivy"}
+        assert set(restored.to_edges().get("test1.ivy", [])) == {"shared.ivy"}
+        assert set(restored.to_edges().get("test2.ivy", [])) == {"shared.ivy"}
         assert restored.get_included_by("shared.ivy") == {"test1.ivy", "test2.ivy"}
         assert restored.get_transitive_includes("test1.ivy") == {
             "shared.ivy",

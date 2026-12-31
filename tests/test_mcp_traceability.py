@@ -1,19 +1,12 @@
 """Tests for MCP traceability and coverage tools.
 
-Covers ivy_extract_requirements (output="structured" and "manifest")
+Covers ivy_extract_requirements (mode="structured" and "manifest")
 and coverage computation logic.
 """
 
 import json
-import sys
-from pathlib import Path
 
 import pytest
-
-IVY_ROOT = Path(__file__).resolve().parent.parent
-if str(IVY_ROOT) not in sys.path:
-    sys.path.insert(0, str(IVY_ROOT))
-
 
 from tests.helpers.mcp_helpers import extract_text, get_mcp_app
 
@@ -85,7 +78,7 @@ class TestIvyExtractRequirements:
 
 
 # ---------------------------------------------------------------------------
-# ivy_extract_requirements (output="manifest")
+# ivy_extract_requirements (mode="manifest")
 # ---------------------------------------------------------------------------
 
 
@@ -97,9 +90,11 @@ class TestIvyGenerateManifest:
         result = await mcp.call_tool(
             "ivy_extract_requirements",
             {
-                "output": "manifest",
+                "mode": "manifest",
                 "rfc_name": "RFC9999",
-                "rfc_text": "The sender MUST send ACK frames. The receiver SHOULD validate.",
+                "rfc_text": (
+                    "The sender MUST send ACK frames. The receiver SHOULD validate."
+                ),
                 "protocol": "test_proto",
             },
         )
@@ -116,7 +111,7 @@ class TestIvyGenerateManifest:
         result = await mcp.call_tool(
             "ivy_extract_requirements",
             {
-                "output": "manifest",
+                "mode": "manifest",
                 "rfc_name": "RFC9000",
                 "rfc_text": "The sender MUST open a connection.",
                 "protocol": "quic",

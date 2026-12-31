@@ -1,5 +1,7 @@
 """Tests for TestScope serialization (to_dict / from_dict)."""
 
+import pytest
+
 from ivy_lsp.core.analysis.test_scope import TestScope
 
 
@@ -17,6 +19,7 @@ class TestTestScopeSerialization:
             exported_actions=frozenset({"quic.send", "quic.recv"}),
             imported_actions=frozenset({"tls.handshake"}),
             tester_role="client",
+            kind="entry_point",
         )
         d = scope.to_dict()
         assert d["test"] == "quic_server_test_stream"
@@ -36,10 +39,12 @@ class TestTestScopeSerialization:
             "exported_actions": ["quic.send"],
             "imported_actions": ["tls.handshake"],
             "file_count": 1,
+            "kind": "entry_point",
         }
         scope = TestScope.from_dict(d)
         assert scope.test_file == "/opt/ivy/quic_tests/quic_server_test_stream.ivy"
         assert scope.tester_role == "client"
+        assert scope.kind == "entry_point"
         assert scope.include_closure == frozenset(
             {"/opt/ivy/quic_stack/quic_types.ivy"}
         )
@@ -55,6 +60,7 @@ class TestTestScopeSerialization:
             exported_actions=frozenset({"quic.send", "quic.recv"}),
             imported_actions=frozenset({"tls.handshake", "tls.close"}),
             tester_role="client",
+            kind="entry_point",
         )
         restored = TestScope.from_dict(scope.to_dict())
         assert restored.test_file == scope.test_file
@@ -70,6 +76,7 @@ class TestTestScopeSerialization:
             exported_actions=frozenset(),
             imported_actions=frozenset(),
             tester_role="unknown",
+            kind="entry_point",
         )
         restored = TestScope.from_dict(scope.to_dict())
         assert restored.test_file == scope.test_file
@@ -79,8 +86,8 @@ class TestTestScopeSerialization:
         assert restored.tester_role == "unknown"
 
     def test_from_dict_defaults(self):
-        """Minimal dict with only entry_file should use safe defaults."""
-        d = {"entry_file": "/test/minimal.ivy"}
+        """A dict with only entry_file and kind uses safe defaults."""
+        d = {"entry_file": "/test/minimal.ivy", "kind": "harness"}
         scope = TestScope.from_dict(d)
         assert scope.test_file == "/test/minimal.ivy"
         assert scope.include_closure == frozenset()
@@ -95,7 +102,30 @@ class TestTestScopeSerialization:
             exported_actions=frozenset(),
             imported_actions=frozenset(),
             tester_role="server",
+            kind="entry_point",
         )
         d = scope.to_dict()
         assert d["test"] == "my_test"
         assert ".ivy" not in d["test"]
+
+    @pytest.mark.parametrize("kind", ["entry_point", "harness"])
+    def test_kind_roundtrip(self, kind):
+        scope = TestScope(
+            test_file="/q/quic_tests/quic_server_test.ivy",
+            include_closure=frozenset({"/q/quic_tests/quic_server_test.ivy"}),
+            exported_actions=frozenset({"quic.send"}),
+            imported_actions=frozenset(),
+            tester_role="client",
+            kind=kind,
+        )
+        d = scope.to_dict()
+        assert d["kind"] == kind
+        assert TestScope.from_dict(d).kind == kind
+
+    def test_from_dict_without_kind_raises(self):
+        with pytest.raises(KeyError):
+            TestScope.from_dict({"entry_file": "/test/minimal.ivy"})
+
+    def test_from_dict_with_an_unknown_kind_raises(self):
+        with pytest.raises(ValueError):
+            TestScope.from_dict({"entry_file": "/test/minimal.ivy", "kind": "lib"})

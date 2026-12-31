@@ -1,10 +1,21 @@
 """Tests for semantic diagnostics (Task 11)."""
 
-from lsprotocol import types as lsp
+import os
+import threading
+from unittest.mock import MagicMock
 
 from ivy_lsp.core.semantic.model import SemanticModel
 from ivy_lsp.core.semantic.nodes import RfcAnnotation, RfcRequirement, SymbolNode
+from ivy_lsp.infra.config import reset_config
 from ivy_lsp.lsp.diagnostics.compute import compute_semantic_diagnostics
+from ivy_lsp.mcp.context import ToolContext
+from tests.helpers.diagnostics_tool import (
+    TAGGED_SOURCE,
+    in_a_workspace,
+    language_server_stand_in,
+    semantic_layer,
+)
+from tests.helpers.lsp_helpers import model_with_an_orphaned_tag
 
 
 class TestComputeSemanticDiagnostics:
@@ -66,34 +77,63 @@ class TestComputeSemanticDiagnostics:
         orphan_diags = [d for d in diags if "Orphaned RFC tag" in d.message]
         assert len(orphan_diags) == 0
 
-    def test_missing_tag_hint(self):
+    def test_no_orphan_when_a_section_tag_reaches_named_entries(self):
+        """A section tag resolves, coarsely, to its section's named entries."""
         model = SemanticModel()
-        source = "#lang ivy1.7\n" "before send_pkt {\n" "    require x > 0;\n" "}\n"
-        diags = compute_semantic_diagnostics(model, "/tmp/test.ivy", source)
-        hint_diags = [
-            d
-            for d in diags
-            if d.severity == lsp.DiagnosticSeverity.Hint
-            and "without RFC bracket tag" in d.message
-        ]
-        assert len(hint_diags) == 1
+        ann = RfcAnnotation(
+            id="/tmp/test.ivy:5:0",
+            file="/tmp/test.ivy",
+            line=5,
+            tags=["rfc9000:4.6"],
+        )
+        model.add_node(ann)
+        req = RfcRequirement(
+            id="rfc9000:4.6:stream_limit",
+            rfc="RFC9000",
+            section="4.6",
+            text="Endpoints MUST NOT exceed the limit set by their peer.",
+            level="MUST",
+        )
+        model.add_node(req)
 
-    def test_no_hint_when_tag_present(self):
+        source = "#lang ivy1.7\n\n\n\n\nrequire x > 0;  # [rfc9000:4.6]\n"
+        diags = compute_semantic_diagnostics(model, "/tmp/test.ivy", source)
+        orphan_diags = [d for d in diags if "Orphaned RFC tag" in d.message]
+        assert len(orphan_diags) == 0
+
+    def test_an_untagged_assertion_draws_no_hint(self):
+        """An assertion that only relates to a requirement carries no RFC tag.
+
+        So a require without one is not a defect to point at. The orphaned
+        RFC tag on the next line shows the semantic checks ran on this source.
+        """
         model = SemanticModel()
+        model.add_node(
+            RfcRequirement(
+                id="rfc9000:4.1",
+                rfc="RFC9000",
+                section="4.1",
+                text="senders MUST NOT...",
+                level="MUST",
+            )
+        )
+        model.add_node(
+            RfcAnnotation(
+                id="/tmp/test.ivy:3:0",
+                file="/tmp/test.ivy",
+                line=3,
+                tags=["rfc9000:99.99"],
+            )
+        )
         source = (
             "#lang ivy1.7\n"
             "before send_pkt {\n"
-            "    require x > 0;  # [rfc9000:4.1]\n"
+            "    require x > 0;\n"
+            "    require y > 0;  # [rfc9000:99.99]\n"
             "}\n"
         )
         diags = compute_semantic_diagnostics(model, "/tmp/test.ivy", source)
-        hint_diags = [
-            d
-            for d in diags
-            if d.severity == lsp.DiagnosticSeverity.Hint
-            and "without RFC bracket tag" in d.message
-        ]
-        assert len(hint_diags) == 0
+        assert [d.code for d in diags] == ["ivy.rfc.orphanedTag"]
 
 
 def test_orphaned_rfc_tag_has_code():
@@ -120,103 +160,333 @@ def test_orphaned_rfc_tag_has_code():
     assert orphan_diags[0].code == "ivy.rfc.orphanedTag"
 
 
-def test_missing_bracket_tag_has_code():
-    model = SemanticModel()
-    req = RfcRequirement(
-        id="rfc9000:4.1",
-        rfc="RFC9000",
-        section="4.1",
-        text="senders MUST NOT...",
-        level="MUST",
-    )
-    model.add_node(req)
-    source = "#lang ivy1.7\nbefore foo {\n  require x > 0;\n}\n"
-    diags = compute_semantic_diagnostics(model, "/tmp/test.ivy", source)
-    hint_diags = [d for d in diags if "bracket tag" in d.message.lower()]
-    assert len(hint_diags) >= 1
-    assert hint_diags[0].code == "ivy.rfc.missingBracketTag"
+def test_repeated_and_integer_ended_rfc_tags_draw_no_duplicate_or_gap():
+    """A repeated RFC tag is legitimate, and RFC tags are not a numbered sequence.
 
-
-def test_rfc_tag_gap_detected():
+    Two assertions may check one requirement, so ``rfc4271:5`` twice is not a
+    defect; and the sections a file cites need not be dense, so ``rfc4271:3``
+    missing among ``1, 2, 4, 5, 6`` is not a gap. The orphaned RFC tag on the
+    last line shows the semantic checks ran on this source.
+    """
     model = SemanticModel()
-    for tag_num in [1, 2, 4, 5, 6, 7]:  # gap at 3, 7 tags total
-        ann = RfcAnnotation(
-            id=f"/tmp/test.ivy:{tag_num}:0",
-            file="/tmp/test.ivy",
-            line=tag_num,
-            tags=[str(tag_num)],
+    for section in ("1", "2", "4", "5", "6"):
+        model.add_node(
+            RfcRequirement(
+                id=f"rfc4271:{section}",
+                rfc="RFC4271",
+                section=section,
+                text="...",
+                level="MUST",
+            )
         )
-        model.add_node(ann)
-    # Need at least one RfcRequirement for the rfc_reqs guard to pass
-    req = RfcRequirement(
-        id="rfc9000:4.1",
-        rfc="RFC9000",
-        section="4.1",
-        text="...",
-        level="MUST",
-    )
-    model.add_node(req)
-    source = "#lang ivy1.7\n" + "require x > 0;\n" * 8
-    diags = compute_semantic_diagnostics(model, "/tmp/test.ivy", source)
-    gaps = [d for d in diags if d.code == "ivy.rfc.tagGap"]
-    assert len(gaps) == 1
-    assert "[3]" in gaps[0].message
-
-
-def test_rfc_tag_gap_not_flagged_when_sparse():
-    model = SemanticModel()
-    # Tags [4], [17], [23] — sparse, not sequential
-    for tag_num in [4, 17, 23]:
-        ann = RfcAnnotation(
-            id=f"/tmp/test.ivy:{tag_num}:0",
-            file="/tmp/test.ivy",
-            line=tag_num,
-            tags=[str(tag_num)],
+    tags = ["rfc4271:5", "rfc4271:5", "rfc4271:1", "rfc4271:2", "rfc4271:4"]
+    tags += ["rfc4271:6", "rfc9000:99.99"]
+    for line, tag in enumerate(tags, start=1):
+        model.add_node(
+            RfcAnnotation(
+                id=f"/tmp/test.ivy:{line}:0",
+                file="/tmp/test.ivy",
+                line=line,
+                tags=[tag],
+            )
         )
-        model.add_node(ann)
-    req = RfcRequirement(
-        id="rfc9000:4.1",
-        rfc="RFC9000",
-        section="4.1",
-        text="...",
-        level="MUST",
-    )
-    model.add_node(req)
-    source = "#lang ivy1.7\n" + "require x > 0;\n" * 24
+    source = "#lang ivy1.7\n" + "".join(f"require x > 0;  # [{t}]\n" for t in tags)
     diags = compute_semantic_diagnostics(model, "/tmp/test.ivy", source)
-    gaps = [d for d in diags if d.code == "ivy.rfc.tagGap"]
-    assert len(gaps) == 0
+    assert [d.code for d in diags] == ["ivy.rfc.orphanedTag"]
+    assert "rfc9000:99.99" in diags[0].message
 
 
-def test_rfc_tag_duplicate_detected():
+class _ReadyModelContext:
+    """The members ``ivy_diagnostics`` reads for its semantic layer, model ready.
+
+    It models the stdio MCP process, whose model is built whole: its discovery
+    is the process's walk, and its analysis record is ``ToolContext``'s default,
+    which answers every file analysed.
+    """
+
+    def __init__(self, root, model):
+        self.root = root
+        self._model = model
+
+    def validate_path(self, relative_path):
+        return os.path.join(self.root, relative_path)
+
+    def find_ivy_files(self, root):
+        from ivy_lsp.infra.utils.ivy_output import find_ivy_files
+
+        return find_ivy_files(root)
+
+    def read_analysis_record(self, files, tier):
+        return ToolContext(root=self.root).read_analysis_record(files, tier)
+
+    def make_resolve_callback(self):
+        return None
+
+    def get_model_status(self):
+        return {"state": "ready"}
+
+    async def get_model(self):
+        return self._model
+
+
+async def test_the_mcp_semantic_layer_draws_no_hint_for_an_untagged_assertion(
+    tmp_path,
+):
+    """``ivy_diagnostics`` has its own copy of the semantic checks.
+
+    It too reports no RFC tag an assertion lacks; the orphaned RFC tag on the
+    next line shows its semantic layer ran.
+    """
+    from ivy_lsp.mcp.tools.diagnostics_tool import register_diagnostic_tools
+
+    ivy_file = tmp_path / "x.ivy"
+    ivy_file.write_text(
+        "#lang ivy1.7\n"
+        "before send_pkt {\n"
+        "    require x > 0;\n"
+        "    require y > 0;  # [rfc9000:99.99]\n"
+        "}\n"
+    )
     model = SemanticModel()
-    ann1 = RfcAnnotation(
-        id="/tmp/test.ivy:5:0",
-        file="/tmp/test.ivy",
-        line=5,
-        tags=["4"],
+    model.add_node(
+        RfcRequirement(
+            id="rfc9000:4.1",
+            rfc="RFC9000",
+            section="4.1",
+            text="senders MUST NOT...",
+            level="MUST",
+        )
     )
-    ann2 = RfcAnnotation(
-        id="/tmp/test.ivy:10:0",
-        file="/tmp/test.ivy",
-        line=10,
-        tags=["4"],
+    model.add_node(
+        RfcAnnotation(
+            id=f"{ivy_file}:3:0",
+            file=str(ivy_file),
+            line=3,
+            tags=["rfc9000:99.99"],
+        )
     )
-    model.add_node(ann1)
-    model.add_node(ann2)
-    req = RfcRequirement(
-        id="rfc9000:4.1",
-        rfc="RFC9000",
-        section="4.1",
-        text="...",
-        level="MUST",
+    tools = {}
+    mcp = MagicMock()
+
+    def capture_tool():
+        def decorator(fn):
+            tools[fn.__name__] = fn
+            return fn
+
+        return decorator
+
+    mcp.tool = capture_tool
+    register_diagnostic_tools(mcp, _ReadyModelContext(str(tmp_path), model), dict)
+
+    result = await tools["ivy_diagnostics"].__wrapped__(
+        relative_path="x.ivy", mode="full", layers=["semantic"]
     )
-    model.add_node(req)
-    source = "#lang ivy1.7\n" + "require x > 0;\n" * 11
-    diags = compute_semantic_diagnostics(model, "/tmp/test.ivy", source)
-    dupes = [d for d in diags if d.code == "ivy.rfc.tagDuplicate"]
-    assert len(dupes) >= 1
-    assert "[4]" in dupes[0].message
+
+    assert result["layer_errors"] == []
+    assert [d["code"] for d in result["diagnostics"]] == ["ivy.rfc.orphanedTag"]
+
+
+# ---------------------------------------------------------------------------
+# The MCP semantic layer checks a file's RFC tags only once it is analysed
+# ---------------------------------------------------------------------------
+
+
+def _language_server_context(root, model):
+    """A Language Server's sidecar context over *root*, its model ready.
+
+    The server's analysis pipeline starts with nothing on record and its
+    resolver discovers the ``.ivy`` files under *root*.
+
+    Returns:
+        ``(ctx, pipeline)``.
+    """
+    ctx, pipeline, _server = language_server_stand_in(root, model)
+    return ctx, pipeline
+
+
+async def test_an_unanalysed_workspace_file_is_named_and_its_tags_go_unchecked(
+    tmp_path,
+):
+    """A file the server has not analysed has empty rows: no tag scan reads them."""
+    ivy_file = tmp_path / "x.ivy"
+    ivy_file.write_text(TAGGED_SOURCE)
+    ctx, _pipeline = _language_server_context(
+        tmp_path, model_with_an_orphaned_tag(str(ivy_file), line=2)
+    )
+
+    result = await semantic_layer(ctx, "x.ivy")
+
+    assert result["layer_errors"] == [
+        {
+            "layer": "semantic",
+            "error": (
+                "x.ivy is not analysed yet, so its RFC tags were not checked; "
+                "retry once the server has analysed it (when the file is "
+                "opened, in its background analysis, or at its next start)"
+            ),
+        }
+    ]
+    assert result["diagnostics"] == []
+
+
+# Where no analysis pass will reach the file, the error says why and promises
+# only what will work.
+
+
+async def _semantic_error(server_setup, tmp_path, content=None) -> str:
+    """The semantic layer's one error for ``x.ivy``, after *server_setup*.
+
+    *server_setup* gets ``(ctx, pipeline, server, path)``; *content* replaces
+    the tagged source on disk when given.
+    """
+    ivy_file = tmp_path / "x.ivy"
+    ivy_file.write_text(TAGGED_SOURCE)
+    ctx, pipeline, server = language_server_stand_in(
+        tmp_path, model_with_an_orphaned_tag(str(ivy_file), line=2)
+    )
+    if content is not None:
+        ivy_file.write_bytes(content)
+    server_setup(ctx, pipeline, server, str(ivy_file))
+
+    result = await semantic_layer(ctx, "x.ivy")
+
+    (error,) = result["layer_errors"]
+    assert error["layer"] == "semantic"
+    assert result["diagnostics"] == []
+    return error["error"]
+
+
+async def test_a_file_with_the_analysis_pass_turned_off_is_named_so(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("IVY_LSP_BULK_ANALYSIS", "0")
+    reset_config()
+    try:
+        error = await _semantic_error(in_a_workspace("quic"), tmp_path)
+    finally:
+        monkeypatch.undo()
+        reset_config()
+
+    assert error == (
+        "x.ivy is not analysed, and this server's analysis pass is turned off "
+        "(IVY_LSP_BULK_ANALYSIS=0), so its RFC tags were not checked; the server "
+        "analyses it when it is opened"
+    )
+
+
+async def test_a_file_outside_the_active_workspace_is_named_so(tmp_path):
+    error = await _semantic_error(in_a_workspace("bgp"), tmp_path)
+
+    assert error == (
+        "x.ivy lies outside the active workspace 'bgp', which no analysis pass "
+        "covers, so its RFC tags were not checked; the server analyses it when "
+        "it is opened, or at a start with a workspace that covers it"
+    )
+
+
+async def test_a_workspace_with_no_group_name_is_the_active_workspace(tmp_path):
+    error = await _semantic_error(in_a_workspace(None), tmp_path)
+
+    assert error.startswith(
+        "x.ivy lies outside the active workspace, which no analysis pass covers,"
+    )
+
+
+async def test_a_file_the_latest_bulk_pass_failed_is_named_with_its_cause(tmp_path):
+    def run_the_pass(_ctx, pipeline, _server, path):
+        pipeline.run_bulk_t1_t2([path])
+
+    error = await _semantic_error(run_the_pass, tmp_path, content=b"\xff\xfe\x00bad")
+
+    assert error == (
+        "x.ivy failed its analysis (unreadable), so its RFC tags were not "
+        "checked; the next start fails the same way unless the file changes"
+    )
+
+
+async def test_an_analysed_workspace_file_has_its_tags_checked(tmp_path):
+    ivy_file = tmp_path / "x.ivy"
+    ivy_file.write_text(TAGGED_SOURCE)
+    ctx, pipeline = _language_server_context(
+        tmp_path, model_with_an_orphaned_tag(str(ivy_file), line=2)
+    )
+    pipeline.run_tier1(TAGGED_SOURCE, str(ivy_file))
+
+    result = await semantic_layer(ctx, "x.ivy")
+
+    assert result["layer_errors"] == []
+    assert [d["code"] for d in result["diagnostics"]] == ["ivy.rfc.orphanedTag"]
+
+
+async def test_the_mcp_process_context_has_every_file_checked(tmp_path):
+    """The stdio MCP process builds its model whole, so no file waits on it."""
+    from ivy_lsp.infra.utils.ivy_output import find_ivy_files
+
+    ivy_file = tmp_path / "x.ivy"
+    ivy_file.write_text(TAGGED_SOURCE)
+    model = model_with_an_orphaned_tag(str(ivy_file), line=2)
+    ctx = ToolContext(root=str(tmp_path), staging_dir=None)
+    walks = []
+
+    def _find(root):
+        walks.append(root)
+        return find_ivy_files(root)
+
+    ctx.find_ivy_files = _find
+    ctx.get_model_status = lambda: {"state": "ready"}
+
+    async def _get_model():
+        return model
+
+    ctx.get_model = _get_model
+
+    result = await semantic_layer(ctx, "x.ivy")
+
+    assert result["layer_errors"] == []
+    assert [d["code"] for d in result["diagnostics"]] == ["ivy.rfc.orphanedTag"]
+    assert walks == [], "a record naming nothing unanalysed needs no walk"
+
+
+async def test_a_file_outside_the_workspace_draws_no_analysis_error(tmp_path):
+    """Only workspace files are analysed, so only they can be waiting on it."""
+    ivy_file = tmp_path / "build" / "x.ivy"
+    ivy_file.parent.mkdir()
+    ivy_file.write_text(TAGGED_SOURCE)
+    ctx, _pipeline = _language_server_context(
+        tmp_path, model_with_an_orphaned_tag(str(ivy_file), line=2)
+    )
+
+    result = await semantic_layer(ctx, "build/x.ivy")
+
+    assert result["layer_errors"] == []
+    assert [d["code"] for d in result["diagnostics"]] == ["ivy.rfc.orphanedTag"]
+
+
+async def test_a_file_outside_the_workspace_with_no_rows_says_why_it_went_unchecked(
+    tmp_path,
+):
+    """No pass analyses it and no open has: a tag check would pass on nothing."""
+    ivy_file = tmp_path / "build" / "x.ivy"
+    ivy_file.parent.mkdir()
+    ivy_file.write_text(TAGGED_SOURCE)
+    ctx, _pipeline = _language_server_context(
+        tmp_path, model_with_an_orphaned_tag(str(tmp_path / "elsewhere.ivy"), line=2)
+    )
+
+    result = await semantic_layer(ctx, "build/x.ivy")
+
+    assert result["layer_errors"] == [
+        {
+            "layer": "semantic",
+            "error": (
+                "build/x.ivy is no workspace file (it lies under the excluded "
+                "path build), so no analysis pass covers it and its RFC tags "
+                "were not checked; a Language Server analyses it when it is "
+                "opened"
+            ),
+        }
+    ]
+    assert result["diagnostics"] == []
 
 
 def test_shadow_declaration_detected():
@@ -252,6 +522,50 @@ def test_shadow_declaration_detected():
     assert "quic_shim.ivy" in shadow[0].message
 
 
+def _shadow_hint(base_line, ext_line):
+    """The hint on ``foo`` of ext.ivy, whose node and base.ivy's have these lines."""
+    base, ext = "/test/base.ivy", "/test/ext.ivy"
+    model = SemanticModel()
+    for path, line in ((base, base_line), (ext, ext_line)):
+        model.add_node(
+            SymbolNode(
+                id=f"{path}:{line}:foo:symbol",
+                name="foo",
+                qualified_name="foo",
+                kind="relation",
+                file=path,
+                line=line,
+            )
+        )
+
+    source = "#lang ivy1.7\ninclude base\nrelation foo\n"
+    [hint] = [
+        d
+        for d in compute_semantic_diagnostics(model, ext, source)
+        if d.code == "ivy.include.shadowDeclaration"
+    ]
+    return hint
+
+
+def test_the_shadow_hint_stands_on_the_line_its_node_names():
+    """A node counts lines from 1 and an editor position from 0."""
+    hint = _shadow_hint(base_line=5, ext_line=3)
+
+    assert hint.message == "'foo' shadows a declaration in 'base.ivy' (line 5)."
+    assert (hint.line, hint.end_line) == (2, 2)
+    assert hint.end_character == len("relation foo")
+    assert [(r.file, r.line) for r in hint.related] == [("/test/base.ivy", 4)]
+
+
+def test_the_shadow_hint_names_no_line_for_a_node_whose_line_is_unknown():
+    """A node's line 0 is no line: the hint stands at the top and names none."""
+    hint = _shadow_hint(base_line=0, ext_line=0)
+
+    assert hint.message == "'foo' shadows a declaration in 'base.ivy'."
+    assert (hint.line, hint.end_line) == (0, 0)
+    assert [r.line for r in hint.related] == [0]
+
+
 def test_no_shadow_when_different_kind():
     model = SemanticModel()
     sym1 = SymbolNode(
@@ -277,6 +591,92 @@ def test_no_shadow_when_different_kind():
     diags = compute_semantic_diagnostics(model, "/test/ext.ivy", source)
     shadow = [d for d in diags if d.code == "ivy.include.shadowDeclaration"]
     assert len(shadow) == 0
+
+
+class _SymbolWhoseFileReadCallsBack(SymbolNode):
+    """A symbol whose first ``file`` read, once armed, calls ``on_read``."""
+
+    armed = False
+    fired = False
+    on_read = None
+
+    @property
+    def file(self):
+        if self.armed and not self.fired:
+            self.fired = True
+            self.on_read()
+        return self.stored_file
+
+    @file.setter
+    def file(self, value):
+        self.stored_file = value
+
+
+def test_shadow_pass_survives_a_write_to_the_model_while_it_runs():
+    """A write on another thread mid-pass, as the deep index makes, raises nothing."""
+    model = SemanticModel()
+    hook = _SymbolWhoseFileReadCallsBack(
+        id="/ws/protocol-testing/bgp/bgp_utils/hook.ivy:1:hook_symbol",
+        name="hook_symbol",
+        qualified_name="hook_symbol",
+        kind="action",
+        file="/ws/protocol-testing/bgp/bgp_utils/hook.ivy",
+        line=1,
+    )
+    model.add_node(hook)
+    model.add_node(
+        SymbolNode(
+            id="/ws/protocol-testing/bgp/bgp_shims/bgp_shim.ivy:61:show_connected",
+            name="show_connected",
+            qualified_name="show_connected",
+            kind="action",
+            file="/ws/protocol-testing/bgp/bgp_shims/bgp_shim.ivy",
+            line=61,
+        )
+    )
+    model.add_node(
+        SymbolNode(
+            id="/ws/protocol-testing/bgp/bgp_utils/helpers.ivy:10:show_connected",
+            name="show_connected",
+            qualified_name="show_connected",
+            kind="action",
+            file="/ws/protocol-testing/bgp/bgp_utils/helpers.ivy",
+            line=10,
+        )
+    )
+    intruder = SymbolNode(
+        id="/ws/protocol-testing/bgp/bgp_utils/late.ivy:1:intruder_symbol",
+        name="intruder_symbol",
+        qualified_name="intruder_symbol",
+        kind="action",
+        file="/ws/protocol-testing/bgp/bgp_utils/late.ivy",
+        line=1,
+    )
+    # A new name grows the index; a write under an existing name would not.
+    assert model.get_nodes_by_name("intruder_symbol") == []
+    writers = []
+
+    def write_on_another_thread():
+        writer = threading.Thread(target=model.add_node, args=(intruder,))
+        writers.append(writer)
+        writer.start()
+        writer.join(timeout=10)
+
+    hook.on_read = write_on_another_thread
+    hook.armed = True  # only now: add_node itself reads ``file``
+
+    source = "#lang ivy1.7\n" + "\n" * 60 + "action show_connected\n"
+    diags = compute_semantic_diagnostics(
+        model, "/ws/protocol-testing/bgp/bgp_shims/bgp_shim.ivy", source
+    )
+
+    assert hook.fired
+    assert len(writers) == 1 and not writers[0].is_alive()
+    shadow = [d for d in diags if d.code == "ivy.include.shadowDeclaration"]
+    assert [d.message for d in shadow] == [
+        "'show_connected' shadows a declaration in 'helpers.ivy' (line 10)."
+    ]
+    assert model.get_nodes_by_name("intruder_symbol") == [intruder]
 
 
 class TestComputeDiagnosticsIntegration:

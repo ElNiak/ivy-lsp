@@ -3,36 +3,19 @@
 Exercises the fallback scanner and PLY parser against minip's diverse
 Ivy constructs: reopened objects, C++ native blocks, ellipsis syntax.
 
-Requires the ``ivy`` package — tests skip when unavailable.
+Requires the ``ivy`` package.
 """
 
-import sys
-from pathlib import Path
-
+import ivy  # noqa: F401
 import pytest
 
-IVY_ROOT = Path(__file__).resolve().parent.parent
-if str(IVY_ROOT) not in sys.path:
-    sys.path.insert(0, str(IVY_ROOT))
-
 from tests.conftest import MINIP_DIR, MINIP_STACK_DIR
-
-try:
-    import ivy  # noqa: F401
-
-    IVY_AVAILABLE = True
-except ImportError:
-    IVY_AVAILABLE = False
-
-requires_ivy = pytest.mark.skipif(not IVY_AVAILABLE, reason="ivy package not installed")
-
 
 # ---------------------------------------------------------------------------
 # Fallback scanner parsing tests
 # ---------------------------------------------------------------------------
 
 
-@requires_ivy
 class TestFallbackParserMinip:
     """Test that the fallback scanner handles all minip files without crashing."""
 
@@ -52,10 +35,9 @@ class TestFallbackParserMinip:
         from ivy_lsp.core.parsing.fallback_scanner import fallback_scan
 
         for subdir in ("minip_entities", "minip_entities_behavior", "minip_shims"):
-            dir_path = MINIP_DIR / subdir
-            if not dir_path.exists():
-                continue
-            for ivy_file in sorted(dir_path.glob("*.ivy")):
+            ivy_files = sorted((MINIP_DIR / subdir).glob("*.ivy"))
+            assert ivy_files, f"no .ivy file in {MINIP_DIR / subdir}"
+            for ivy_file in ivy_files:
                 source = ivy_file.read_text()
                 symbols, _error_info = fallback_scan(source, ivy_file.name)
                 assert isinstance(
@@ -94,7 +76,6 @@ class TestFallbackParserMinip:
 # ---------------------------------------------------------------------------
 
 
-@requires_ivy
 @pytest.mark.slow
 class TestPlyParserMinip:
     """Test the full PLY parser on minip files. Requires the ivy package."""

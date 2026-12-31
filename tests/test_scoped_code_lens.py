@@ -1,16 +1,9 @@
 """Tests for scoped code lenses (code_lens + ScopedRequirementModel)."""
 
 import os
-import sys
-from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
-from lsprotocol import types as lsp
-
-IVY_ROOT = Path(__file__).resolve().parent.parent
-if str(IVY_ROOT) not in sys.path:
-    sys.path.insert(0, str(IVY_ROOT))
 
 from ivy_lsp.core.analysis.requirement_graph import (
     EdgeType,
@@ -45,7 +38,7 @@ def _make_req(
         kind=kind,
         formula_text=formula,
         line=line,
-        col=0,
+        start_col=0,
         file=file,
         monitor_action=action,
         mixin_kind=mixin_kind,
@@ -77,20 +70,20 @@ def scoped_graph():
     # file_a: one require on quic.send
     req_a1 = _make_req(fp_a, 10, "require", "x > 0", "quic.send")
     model.add_requirement(req_a1)
-    model.add_edge(req_a1.id, EdgeType.CONSTRAINS, "quic.send")
+    model.add_edge(req_a1.id, EdgeType.CONSTRAINS, "/quic.send")
 
     # file_b: one require on quic.recv
     req_b1 = _make_req(fp_b, 10, "require", "y > 0", "quic.recv")
     model.add_requirement(req_b1)
-    model.add_edge(req_b1.id, EdgeType.CONSTRAINS, "quic.recv")
+    model.add_edge(req_b1.id, EdgeType.CONSTRAINS, "/quic.recv")
 
     # shared: one require on quic.send, one ensure on quic.recv
     req_s1 = _make_req(fp_shared, 5, "require", "connected", "quic.send")
     req_s2 = _make_req(fp_shared, 10, "ensure", "acked", "quic.recv")
     model.add_requirement(req_s1)
     model.add_requirement(req_s2)
-    model.add_edge(req_s1.id, EdgeType.CONSTRAINS, "quic.send")
-    model.add_edge(req_s2.id, EdgeType.CONSTRAINS, "quic.recv")
+    model.add_edge(req_s1.id, EdgeType.CONSTRAINS, "/quic.send")
+    model.add_edge(req_s2.id, EdgeType.CONSTRAINS, "/quic.recv")
 
     # Register scopes
     scope_a = TestScope(
@@ -99,6 +92,7 @@ def scoped_graph():
         exported_actions=frozenset({"quic.send"}),
         imported_actions=frozenset(),
         tester_role="client",
+        kind="entry_point",
     )
     scope_b = TestScope(
         test_file=fp_test_b,
@@ -106,6 +100,7 @@ def scoped_graph():
         exported_actions=frozenset({"quic.recv"}),
         imported_actions=frozenset(),
         tester_role="server",
+        kind="entry_point",
     )
     model.register_test_scope(scope_a)
     model.register_test_scope(scope_b)
@@ -123,10 +118,13 @@ class TestNoActiveScopeFallsBack:
 
     def test_no_active_scope_shows_all_actions(self, scoped_graph):
         """Both quic.send and quic.recv lenses appear when no scope is active."""
-        source = "before quic.send {\n    require x > 0;\n}\nbefore quic.recv {\n    require y > 0;\n}\n"
+        source = (
+            "before quic.send {\n    require x > 0;\n}\n"
+            "before quic.recv {\n    require y > 0;\n}\n"
+        )
         indexer = _make_indexer(graph=scoped_graph)
         lenses = compute_code_lenses(indexer, _abs("shared.ivy"), source)
-        titles = [l.command.title for l in lenses if l.command]
+        titles = [lens.command.title for lens in lenses if lens.command]
         assert len(titles) == 2
 
     def test_plain_requirement_graph_ignores_scoping(self):
@@ -135,7 +133,7 @@ class TestNoActiveScopeFallsBack:
         graph = RequirementGraph()
         req = _make_req(fp, 1, "require", "x > 0", "foo.step")
         graph.add_requirement(req)
-        graph.add_edge(req.id, EdgeType.CONSTRAINS, "foo.step")
+        graph.add_edge(req.id, EdgeType.CONSTRAINS, "/foo.step")
         indexer = _make_indexer(graph=graph)
         source = "before foo.step {\n    require x > 0;\n}\n"
         lenses = compute_code_lenses(indexer, fp, source)
@@ -152,7 +150,7 @@ class TestActiveScopeFiltersLenses:
         source = "before quic.send {\n    require connected;\n}\n"
         indexer = _make_indexer(graph=scoped_graph)
         lenses = compute_code_lenses(indexer, _abs("shared.ivy"), source)
-        titles = [l.command.title for l in lenses if l.command]
+        titles = [lens.command.title for lens in lenses if lens.command]
         assert len(titles) == 1
         assert "2 require" in titles[0]  # req_a1 + req_s1
 
@@ -162,41 +160,50 @@ class TestActiveScopeFiltersLenses:
         source = "before quic.recv {\n    ensure acked;\n}\n"
         indexer = _make_indexer(graph=scoped_graph)
         lenses = compute_code_lenses(indexer, _abs("shared.ivy"), source)
-        titles = [l.command.title for l in lenses if l.command]
+        titles = [lens.command.title for lens in lenses if lens.command]
         assert len(titles) == 0
 
     def test_mixed_source_only_exported_gets_lens(self, scoped_graph):
         """Source with both actions: only exported action gets a lens."""
         scoped_graph.set_active_test(_abs("test_a.ivy"))
-        source = "before quic.send {\n    require x > 0;\n}\nbefore quic.recv {\n    ensure acked;\n}\n"
+        source = (
+            "before quic.send {\n    require x > 0;\n}\n"
+            "before quic.recv {\n    ensure acked;\n}\n"
+        )
         indexer = _make_indexer(graph=scoped_graph)
         lenses = compute_code_lenses(indexer, _abs("shared.ivy"), source)
-        titles = [l.command.title for l in lenses if l.command]
+        titles = [lens.command.title for lens in lenses if lens.command]
         assert len(titles) == 1
         assert "require" in titles[0]
 
     def test_switching_scope_changes_lenses(self, scoped_graph):
         """Switching from scope A to scope B changes which actions get lenses."""
-        source = "before quic.send {\n    require x > 0;\n}\nbefore quic.recv {\n    ensure acked;\n}\n"
+        source = (
+            "before quic.send {\n    require x > 0;\n}\n"
+            "before quic.recv {\n    ensure acked;\n}\n"
+        )
         indexer = _make_indexer(graph=scoped_graph)
 
         # Scope A: only quic.send
         scoped_graph.set_active_test(_abs("test_a.ivy"))
         lenses_a = compute_code_lenses(indexer, _abs("shared.ivy"), source)
-        titles_a = [l.command.title for l in lenses_a if l.command]
+        titles_a = [lens.command.title for lens in lenses_a if lens.command]
         assert len(titles_a) == 1
         assert "require" in titles_a[0]
 
         # Scope B: only quic.recv
         scoped_graph.set_active_test(_abs("test_b.ivy"))
         lenses_b = compute_code_lenses(indexer, _abs("shared.ivy"), source)
-        titles_b = [l.command.title for l in lenses_b if l.command]
+        titles_b = [lens.command.title for lens in lenses_b if lens.command]
         assert len(titles_b) == 1
         assert "ensure" in titles_b[0]
 
     def test_clearing_scope_restores_global_lenses(self, scoped_graph):
         """set_active_test(None) restores unscoped behavior."""
-        source = "before quic.send {\n    require x > 0;\n}\nbefore quic.recv {\n    ensure acked;\n}\n"
+        source = (
+            "before quic.send {\n    require x > 0;\n}\n"
+            "before quic.recv {\n    ensure acked;\n}\n"
+        )
         indexer = _make_indexer(graph=scoped_graph)
 
         scoped_graph.set_active_test(_abs("test_a.ivy"))
@@ -217,36 +224,41 @@ class TestScopedStateVarReads:
 
         # Add state var and READS edge from req_s1 (quic.send, in scope A)
         sv = StateVarNode(
-            id="sv_conn",
+            id="/sv_conn",
             name="conn_state",
             qualified_name="conn_state",
             file=fp_shared,
             line=1,
             is_relation=True,
+            protocol="",
         )
         scoped_graph.add_state_var(sv)
-        scoped_graph.add_edge(f"{fp_shared}:5", EdgeType.READS, "sv_conn")
+        scoped_graph.add_edge(f"{fp_shared}:5", EdgeType.READS, "/sv_conn")
 
         # Add another state var read from req_s2 (quic.recv, NOT in scope A)
         sv2 = StateVarNode(
-            id="sv_ack",
+            id="/sv_ack",
             name="ack_state",
             qualified_name="ack_state",
             file=fp_shared,
             line=2,
             is_relation=True,
+            protocol="",
         )
         scoped_graph.add_state_var(sv2)
-        scoped_graph.add_edge(f"{fp_shared}:10", EdgeType.READS, "sv_ack")
+        scoped_graph.add_edge(f"{fp_shared}:10", EdgeType.READS, "/sv_ack")
 
         scoped_graph.set_active_test(_abs("test_a.ivy"))
 
-        source = "before quic.send {\n    require connected;\n}\nbefore quic.recv {\n    ensure acked;\n}\n"
+        source = (
+            "before quic.send {\n    require connected;\n}\n"
+            "before quic.recv {\n    ensure acked;\n}\n"
+        )
         indexer = _make_indexer(graph=scoped_graph)
         lenses = compute_code_lenses(indexer, fp_shared, source)
 
         # Only quic.send lens should appear, reading 1 state var (sv_conn)
-        titles = [l.command.title for l in lenses if l.command]
+        titles = [lens.command.title for lens in lenses if lens.command]
         assert len(titles) == 1
         assert "reads 1 state var" in titles[0]
 
@@ -263,7 +275,7 @@ class TestNctCodeLensLabels:
         model = ScopedRequirementModel()
         req = _make_req(_abs("/f.ivy"), 10, "require", "x > 0", "quic.send")
         model.add_requirement(req)
-        model.add_edge(req.id, EdgeType.CONSTRAINS, "quic.send")
+        model.add_edge(req.id, EdgeType.CONSTRAINS, "/quic.send")
 
         scope = TestScope(
             test_file=_abs("/test.ivy"),
@@ -271,6 +283,7 @@ class TestNctCodeLensLabels:
             exported_actions=frozenset({"quic.send"}),
             imported_actions=frozenset(),
             tester_role="client",
+            kind="entry_point",
         )
         model.register_test_scope(scope)
         model.set_active_test(_abs("/test.ivy"))
@@ -278,7 +291,7 @@ class TestNctCodeLensLabels:
         indexer = _make_indexer(graph=model)
         source = "before quic.send {\n    require x > 0;\n}\n"
         lenses = compute_code_lenses(indexer, _abs("/f.ivy"), source)
-        titles = [l.command.title for l in lenses if l.command]
+        titles = [lens.command.title for lens in lenses if lens.command]
         assert any(
             "[ASSUMPTION]" in t for t in titles
         ), f"Expected [ASSUMPTION] in titles: {titles}"
@@ -288,7 +301,7 @@ class TestNctCodeLensLabels:
         model = ScopedRequirementModel()
         req = _make_req(_abs("/f.ivy"), 10, "require", "tls_ready", "tls.handshake")
         model.add_requirement(req)
-        model.add_edge(req.id, EdgeType.CONSTRAINS, "tls.handshake")
+        model.add_edge(req.id, EdgeType.CONSTRAINS, "/tls.handshake")
 
         scope = TestScope(
             test_file=_abs("/test.ivy"),
@@ -296,6 +309,7 @@ class TestNctCodeLensLabels:
             exported_actions=frozenset({"quic.send"}),
             imported_actions=frozenset({"tls.handshake"}),
             tester_role="client",
+            kind="entry_point",
         )
         model.register_test_scope(scope)
         model.set_active_test(_abs("/test.ivy"))
@@ -303,20 +317,23 @@ class TestNctCodeLensLabels:
         indexer = _make_indexer(graph=model)
         source = "before tls.handshake {\n    require tls_ready;\n}\n"
         lenses = compute_code_lenses(indexer, _abs("/f.ivy"), source)
-        titles = [l.command.title for l in lenses if l.command]
+        titles = [lens.command.title for lens in lenses if lens.command]
         assert any(
             "[ASSUMPTION]" in t for t in titles
         ), f"Expected [ASSUMPTION] in titles: {titles}"
 
     def test_nct_label_format_per_requirement_tags(self):
-        """Labels show per-requirement NCT: require+before=[ASSUMPTION], ensure+before=[GUARANTEE]."""
+        """Labels show per-requirement NCT tags.
+
+        require+before=[ASSUMPTION], ensure+before=[GUARANTEE].
+        """
         model = ScopedRequirementModel()
         req1 = _make_req(_abs("/f.ivy"), 10, "require", "x > 0", "quic.send")
         req2 = _make_req(_abs("/f.ivy"), 20, "ensure", "y > 0", "quic.send")
         model.add_requirement(req1)
         model.add_requirement(req2)
-        model.add_edge(req1.id, EdgeType.CONSTRAINS, "quic.send")
-        model.add_edge(req2.id, EdgeType.CONSTRAINS, "quic.send")
+        model.add_edge(req1.id, EdgeType.CONSTRAINS, "/quic.send")
+        model.add_edge(req2.id, EdgeType.CONSTRAINS, "/quic.send")
 
         scope = TestScope(
             test_file=_abs("/test.ivy"),
@@ -324,14 +341,18 @@ class TestNctCodeLensLabels:
             exported_actions=frozenset({"quic.send"}),
             imported_actions=frozenset(),
             tester_role="client",
+            kind="entry_point",
         )
         model.register_test_scope(scope)
         model.set_active_test(_abs("/test.ivy"))
 
         indexer = _make_indexer(graph=model)
-        source = "before quic.send {\n    require x > 0;\n}\nafter quic.send {\n    ensure y > 0;\n}\n"
+        source = (
+            "before quic.send {\n    require x > 0;\n}\n"
+            "after quic.send {\n    ensure y > 0;\n}\n"
+        )
         lenses = compute_code_lenses(indexer, _abs("/f.ivy"), source)
-        titles = [l.command.title for l in lenses if l.command]
+        titles = [lens.command.title for lens in lenses if lens.command]
         assert any(
             "require [ASSUMPTION]" in t and "ensure [GUARANTEE]" in t for t in titles
         ), f"Expected per-requirement NCT format in titles: {titles}"
@@ -341,12 +362,12 @@ class TestNctCodeLensLabels:
         model = ScopedRequirementModel()
         req = _make_req(_abs("/f.ivy"), 10, "require", "x > 0", "quic.send")
         model.add_requirement(req)
-        model.add_edge(req.id, EdgeType.CONSTRAINS, "quic.send")
+        model.add_edge(req.id, EdgeType.CONSTRAINS, "/quic.send")
 
         indexer = _make_indexer(graph=model)
         source = "before quic.send {\n    require x > 0;\n}\n"
         lenses = compute_code_lenses(indexer, _abs("/f.ivy"), source)
-        titles = [l.command.title for l in lenses if l.command]
+        titles = [lens.command.title for lens in lenses if lens.command]
         for t in titles:
             assert "[GUARANTEE]" not in t, f"Unexpected NCT tag in unscoped lens: {t}"
             assert "[ASSUMPTION]" not in t, f"Unexpected NCT tag in unscoped lens: {t}"
@@ -356,7 +377,7 @@ class TestNctCodeLensLabels:
         model = ScopedRequirementModel()
         req = _make_req(_abs("/f.ivy"), 10, "require", "x > 0", "internal.action")
         model.add_requirement(req)
-        model.add_edge(req.id, EdgeType.CONSTRAINS, "internal.action")
+        model.add_edge(req.id, EdgeType.CONSTRAINS, "/internal.action")
 
         scope = TestScope(
             test_file=_abs("/test.ivy"),
@@ -364,6 +385,7 @@ class TestNctCodeLensLabels:
             exported_actions=frozenset({"quic.send"}),
             imported_actions=frozenset({"tls.handshake"}),
             tester_role="client",
+            kind="entry_point",
         )
         model.register_test_scope(scope)
         model.set_active_test(_abs("/test.ivy"))
@@ -371,7 +393,7 @@ class TestNctCodeLensLabels:
         indexer = _make_indexer(graph=model)
         source = "before internal.action {\n    require x > 0;\n}\n"
         lenses = compute_code_lenses(indexer, _abs("/f.ivy"), source)
-        titles = [l.command.title for l in lenses if l.command]
+        titles = [lens.command.title for lens in lenses if lens.command]
         assert (
             len(titles) == 0
         ), f"Internal action should produce no lens, got: {titles}"
@@ -381,12 +403,12 @@ class TestNctCodeLensLabels:
         graph = RequirementGraph()
         req = _make_req(_abs("/f.ivy"), 10, "require", "x > 0", "quic.send")
         graph.add_requirement(req)
-        graph.add_edge(req.id, EdgeType.CONSTRAINS, "quic.send")
+        graph.add_edge(req.id, EdgeType.CONSTRAINS, "/quic.send")
 
         indexer = _make_indexer(graph=graph)
         source = "before quic.send {\n    require x > 0;\n}\n"
         lenses = compute_code_lenses(indexer, _abs("/f.ivy"), source)
-        titles = [l.command.title for l in lenses if l.command]
+        titles = [lens.command.title for lens in lenses if lens.command]
         for t in titles:
             assert (
                 "[GUARANTEE]" not in t

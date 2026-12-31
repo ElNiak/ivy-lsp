@@ -24,6 +24,13 @@ from ivy_lsp.lsp.index_builder import (
 )
 
 
+class _PoolCaptured(Exception):
+    """Raised by the fake pool once it has recorded its arguments.
+
+    Deliberately not an OSError: the builder falls back to sequential on OSError.
+    """
+
+
 def _make_workspace_config(ws_root: str) -> WorkspaceConfig:
     return WorkspaceConfig(workspace_root=ws_root, detected_by="test")
 
@@ -260,8 +267,8 @@ class TestResolverSerialization:
 
             # Basic attribute preservation
             assert restored._workspace_root == ws_root
-            assert restored._staging_dir == staging_dir
-            assert restored._exclude_paths == []
+            assert restored.staging_dir == staging_dir
+            assert restored.exclude_paths == ()
 
             # Step 4: Verify the reconstructed resolver resolves 'types'
             # from main.ivy (cross-directory include — only resolvable via staging)
@@ -298,7 +305,7 @@ class TestResolverSerialization:
         # Roundtrip
         restored = IncludeResolver.from_config(config_dict)
         assert restored._workspace_root == ws_root
-        assert restored._staging_dir is None
+        assert restored.staging_dir is None
 
         # Same-directory resolution still works (types.ivy is beside main.ivy)
         main_ivy = os.path.join(proto_dir, "main.ivy")
@@ -316,8 +323,6 @@ class TestResolverSerialization:
         After roundtrip, the restored resolver must route includes to the
         correct per-layer staging directories.
         """
-        import os
-
         from ivy_lsp.core.indexer.include_resolver import IncludeResolver
         from ivy_lsp.core.workspace.detection import WorkspaceLayer
 
@@ -348,8 +353,8 @@ class TestResolverSerialization:
         resolver.create_staging_directory()
         resolver.build_layered_staging()
 
-        assert resolver._staging_dir is not None
-        assert len(resolver._partition_staging) == 2
+        assert resolver.staging_dir is not None
+        assert len(resolver.partition_staging) == 2
         assert len(resolver._file_to_partition) > 0
 
         try:
@@ -358,12 +363,12 @@ class TestResolverSerialization:
             restored = IncludeResolver.from_config(config_dict)
 
             # Staging dir must be restored
-            assert restored._staging_dir == resolver._staging_dir
+            assert restored.staging_dir == resolver.staging_dir
 
             # Partition staging maps must be rebuilt
-            assert len(restored._partition_staging) == 2, (
-                f"Expected 2 partitions, got {len(restored._partition_staging)}: "
-                f"{list(restored._partition_staging.keys())}"
+            assert len(restored.partition_staging) == 2, (
+                f"Expected 2 partitions, got {len(restored.partition_staging)}: "
+                f"{list(restored.partition_staging.keys())}"
             )
             assert (
                 len(restored._file_to_partition) > 0
@@ -374,7 +379,7 @@ class TestResolverSerialization:
             resolved = restored.resolve("core", test_ivy)
             assert resolved is not None, (
                 "Restored resolver failed to resolve 'core' from test.ivy "
-                f"(partition_staging={list(restored._partition_staging.keys())})"
+                f"(partition_staging={list(restored.partition_staging.keys())})"
             )
             assert resolved.endswith("core.ivy"), f"Expected core.ivy, got {resolved!r}"
         finally:
@@ -686,6 +691,30 @@ class TestParallelExtraction:
             assert seq_sha == par_sha, (
                 f"SHA-256 mismatch for {rel_path}: " f"seq={seq_sha}, par={par_sha}"
             )
+
+    def test_pool_starts_workers_by_spawn(self, multi_file_workspace, monkeypatch):
+        """The index pool asks for spawn, whatever the platform default.
+
+        Fork copies a threaded server, so a worker can inherit a held lock and
+        hang; on Linux the server then never exited (tacas-artifact 21).
+        """
+        import concurrent.futures
+
+        ws_root, proto_dir, config = multi_file_workspace
+        captured = {}
+
+        def fake_pool(*args, **kwargs):
+            captured.update(kwargs)
+            raise _PoolCaptured
+
+        monkeypatch.setattr(concurrent.futures, "ProcessPoolExecutor", fake_pool)
+
+        builder = IndexBuilder(ws_root, config, fast=True, workers=2)
+        with pytest.raises(_PoolCaptured):
+            builder.build_protocol(proto_dir)
+
+        assert "mp_context" in captured, "the pool takes the platform default"
+        assert captured["mp_context"].get_start_method() == "spawn"
 
     def test_workers_clamped_to_minimum_1(self):
         """Workers < 1 are clamped to 1."""

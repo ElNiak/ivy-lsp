@@ -1,7 +1,8 @@
 """Tests for workspace-scoped diagnostic filtering."""
 
+from unittest.mock import MagicMock
+
 import pytest
-from lsprotocol import types as lsp
 
 from ivy_lsp.core.semantic.model import SemanticModel
 from ivy_lsp.core.semantic.nodes import SymbolNode
@@ -18,13 +19,16 @@ class TestShadowDiagnosticScoping:
         return model
 
     def test_cross_protocol_shadow_suppressed(self):
-        """Two symbols with same name in different protocols produce no shadow diagnostic."""
+        """Same-named symbols in different protocols produce no shadow diagnostic."""
         from ivy_lsp.lsp.diagnostics.compute import compute_semantic_diagnostics
 
         model = self._make_model(
             [
                 SymbolNode(
-                    id="/ws/protocol-testing/bgp/bgp_shims/bgp_shim.ivy:61:show_connected",
+                    id=(
+                        "/ws/protocol-testing/bgp/bgp_shims/bgp_shim.ivy"
+                        ":61:show_connected"
+                    ),
                     name="show_connected",
                     qualified_name="show_connected",
                     kind="action",
@@ -32,7 +36,10 @@ class TestShadowDiagnosticScoping:
                     line=60,
                 ),
                 SymbolNode(
-                    id="/ws/protocol-testing/quic/quic_tests/quic_test.ivy:256:show_connected",
+                    id=(
+                        "/ws/protocol-testing/quic/quic_tests/quic_test.ivy"
+                        ":256:show_connected"
+                    ),
                     name="show_connected",
                     qualified_name="show_connected",
                     kind="action",
@@ -50,13 +57,16 @@ class TestShadowDiagnosticScoping:
         assert len(shadow_diags) == 0
 
     def test_same_protocol_shadow_reported(self):
-        """Two symbols with same name in the same protocol produce a shadow diagnostic."""
+        """Same-named symbols in the same protocol produce a shadow diagnostic."""
         from ivy_lsp.lsp.diagnostics.compute import compute_semantic_diagnostics
 
         model = self._make_model(
             [
                 SymbolNode(
-                    id="/ws/protocol-testing/bgp/bgp_shims/bgp_shim.ivy:61:show_connected",
+                    id=(
+                        "/ws/protocol-testing/bgp/bgp_shims/bgp_shim.ivy"
+                        ":61:show_connected"
+                    ),
                     name="show_connected",
                     qualified_name="show_connected",
                     kind="action",
@@ -64,7 +74,10 @@ class TestShadowDiagnosticScoping:
                     line=60,
                 ),
                 SymbolNode(
-                    id="/ws/protocol-testing/bgp/bgp_utils/helpers.ivy:10:show_connected",
+                    id=(
+                        "/ws/protocol-testing/bgp/bgp_utils/helpers.ivy"
+                        ":10:show_connected"
+                    ),
                     name="show_connected",
                     qualified_name="show_connected",
                     kind="action",
@@ -82,49 +95,92 @@ class TestShadowDiagnosticScoping:
         assert len(shadow_diags) == 1
 
 
-from unittest.mock import MagicMock
-
-
 @pytest.mark.unit
-class TestIncludeResolutionFallback:
-    """Bug 1: Partitioned resolver must fall back to full resolver."""
+class TestLspLintResolvesThroughResolve:
+    """The LSP lint answers an include through ``IncludeResolver.resolve`` only."""
 
-    def test_fallback_when_partitioned_returns_none(self):
-        """If resolve_partitioned returns None, fallback to resolve."""
+    class _SpyResolver:
+        """``resolve`` is this spy's one resolution entry point.
+
+        A call to any other resolution entry point raises AttributeError, so
+        the lint cannot take a second chain.
+        """
+
+        def __init__(self, answer, known_modules=()):
+            self._answer = answer
+            self.calls = []
+            self._known_modules = frozenset(known_modules)
+            self.partition_staging = {"some_partition": "/ws/staging/some_partition"}
+
+        def resolve(self, name, from_file):
+            self.calls.append((name, from_file))
+            return self._answer
+
+        def workspace_modules(self):
+            return self._known_modules
+
+        def stdlib_modules(self):
+            return frozenset()
+
+    def _lint(self, resolver):
         from ivy_lsp.lsp.diagnostics.compute import check_structural_issues
 
+        indexer = MagicMock()
+        indexer.resolver = resolver
         source = "#lang ivy1.7\n\ninclude quic_types\n"
         filepath = "/ws/protocol-testing/quic/quic_stack/test.ivy"
+        diags = check_structural_issues(source, filepath, indexer=indexer)
+        return filepath, [d for d in diags if "Unresolved include" in d.message]
 
+    def test_a_populated_partition_staging_still_resolves_through_resolve(self):
+        resolver = self._SpyResolver("/ws/quic_types.ivy")
+
+        filepath, unresolved = self._lint(resolver)
+
+        assert resolver.calls == [("quic_types", filepath)]
+        assert unresolved == []
+
+    def test_resolve_returning_none_is_reported_unresolved(self):
+        resolver = self._SpyResolver(None)
+
+        _filepath, unresolved = self._lint(resolver)
+
+        assert len(resolver.calls) == 1
+        assert len(unresolved) == 1
+
+    def test_a_same_basename_file_in_another_layer_never_resolves_an_include(self):
+        """The module names only suggest near misses; ``resolve`` is the one chain.
+
+        A lint that tried the names before (or instead of) ``resolve``
+        would find ``quic_types.ivy`` here and report nothing. ``resolve``
+        answers ``None``, so exactly one unresolved include is reported, and
+        no near-miss fires: a name that a file has is no misspelling.
+        """
+        resolver = self._SpyResolver(None, known_modules=["quic_types"])
+
+        _filepath, unresolved = self._lint(resolver)
+
+        assert len(resolver.calls) == 1
+        assert len(unresolved) == 1
+        assert unresolved[0].message == "Unresolved include: quic_types"
+
+    def test_an_unresolved_include_with_a_close_basename_is_a_near_miss(self):
+        """The LSP lint hands the resolver's module names to the near-miss hint."""
+        from ivy_lsp.lsp.diagnostics.compute import check_structural_issues
+
+        resolver = self._SpyResolver(None, known_modules=["quic_type"])
         indexer = MagicMock()
-        resolver = MagicMock()
-        resolver.resolve_partitioned.return_value = None
-        resolver.resolve.return_value = (
-            "/ws/protocol-testing/quic/quic_stack/quic_types.ivy"
+        indexer.resolver = resolver
+        source = "#lang ivy1.7\n\ninclude quic_types\n"
+
+        diags = check_structural_issues(
+            source, "/ws/protocol-testing/quic/quic_stack/test.ivy", indexer=indexer
         )
-        resolver._partition_staging = {"some_partition": ["file"]}
-        indexer.resolver = resolver
 
-        diags = check_structural_issues(source, filepath, indexer=indexer)
-        unresolved = [d for d in diags if "Unresolved include" in d.message]
-        assert len(unresolved) == 0
-
-    def test_no_fallback_when_partitioned_resolves(self):
-        """If resolve_partitioned succeeds, don't call fallback."""
-        from ivy_lsp.lsp.diagnostics.compute import check_structural_issues
-
-        source = "#lang ivy1.7\n\ninclude quic_types\n"
-        filepath = "/ws/protocol-testing/quic/quic_stack/test.ivy"
-
-        indexer = MagicMock()
-        resolver = MagicMock()
-        resolver.resolve_partitioned.return_value = "/ws/quic_types.ivy"
-        resolver._partition_staging = {"some_partition": ["file"]}
-        indexer.resolver = resolver
-
-        diags = check_structural_issues(source, filepath, indexer=indexer)
-        unresolved = [d for d in diags if "Unresolved include" in d.message]
-        assert len(unresolved) == 0
+        near = [d for d in diags if d.code == "ivy.include.nearMiss"]
+        assert len(near) == 1
+        assert "Did you mean 'quic_type'?" in near[0].message
+        assert not [d for d in diags if "Unresolved include" in d.message]
 
 
 @pytest.mark.unit
@@ -142,7 +198,7 @@ class TestCollisionCountFiltering:
 
         ws = MagicMock()
         ws.active_group = "test-group"
-        ws.active_layers = list(resolver._active_layers)
+        ws.active_layers = list(resolver.active_layers)
         ws.set_by = "test"
         ctx.active_workspace = ws
 
@@ -151,12 +207,12 @@ class TestCollisionCountFiltering:
     def test_cross_protocol_collisions_excluded(self):
         """Collisions between files in different protocols should not be counted."""
         resolver = MagicMock()
-        resolver._file_to_layer = {
+        resolver.file_to_layer = {
             "/ws/protocol-testing/bgp/bgp_stack/types.ivy": "bgp",
             "/ws/protocol-testing/quic/quic_stack/types.ivy": "quic",
         }
-        resolver._active_layers = {"bgp"}
-        resolver._collision_map = {
+        resolver.active_layers = {"bgp"}
+        resolver.collision_map = {
             "types.ivy": [
                 "/ws/protocol-testing/bgp/bgp_stack/types.ivy",
                 "/ws/protocol-testing/quic/quic_stack/types.ivy",
@@ -169,12 +225,12 @@ class TestCollisionCountFiltering:
     def test_same_protocol_collisions_counted(self):
         """Collisions between files in the same protocol should be counted."""
         resolver = MagicMock()
-        resolver._file_to_layer = {
+        resolver.file_to_layer = {
             "/ws/protocol-testing/quic/quic_stack/types.ivy": "quic",
             "/ws/protocol-testing/quic/quic_utils/types.ivy": "quic",
         }
-        resolver._active_layers = {"quic"}
-        resolver._collision_map = {
+        resolver.active_layers = {"quic"}
+        resolver.collision_map = {
             "types.ivy": [
                 "/ws/protocol-testing/quic/quic_stack/types.ivy",
                 "/ws/protocol-testing/quic/quic_utils/types.ivy",

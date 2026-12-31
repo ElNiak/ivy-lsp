@@ -1,22 +1,35 @@
 """Pattern Library — detection and cross-reference validation for formal model patterns.
 
 Detects recurring patterns (serdes, variants, monitors, shims, modules) in
-Ivy protocol models, and validates cross-references between them.  Used by
-``ivy_patterns`` MCP tool and ``/nct-add-pattern`` plugin command.
+Ivy protocol models, and validates cross-references between them.  Used by the
+``ivy_patterns`` MCP tool; its ``ivy_patterns(mode="scaffold", pattern=<kind>)``
+call returns a pattern's templates filled in for a protocol, writing no file.
 """
 
 from __future__ import annotations
 
 import enum
-import logging
 import os
 import re
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, Iterable, List, Optional, Set
 
 from ivy_lsp.core.analysis.impl_block_parser import analyze_impl_blocks
+from ivy_lsp.core.patterns import (
+    ACTION_RE,
+    EXPORT_RE,
+    FUNCTION_RE,
+    IMPLEMENT_BLOCK_RE,
+    INCLUDE_RE,
+    INSTANCE_RE,
+    MODULE_DECL_RE,
+    MONITOR_BLOCK_RE,
+    OBJECT_RE,
+    RELATION_RE,
+)
+from ivy_lsp.infra.observability import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 def _line_of(source: str, match: re.Match) -> int:  # type: ignore[type-arg]
@@ -28,64 +41,46 @@ def _line_of(source: str, match: re.Match) -> int:  # type: ignore[type-arg]
 # Compiled regex patterns
 # ---------------------------------------------------------------------------
 
-# Object declaration: object name = { ... }
-OBJECT_RE = re.compile(r"^\s*object\s+([\w.]+)\s*=\s*\{", re.MULTILINE)
+# Declaration-level patterns (OBJECT_RE, MODULE_DECL_RE, INSTANCE_RE, ACTION_RE,
+# MONITOR_BLOCK_RE, EXPORT_RE, INCLUDE_RE, RELATION_RE, FUNCTION_RE)
+# come from `ivy_lsp.core.patterns` -- imported above. Only the idiom-shaped
+# patterns below stay here: this module detects *design idioms*, not grammar, and
+# those shapes capture things the canonical declaration patterns deliberately do
+# not (a struct body, an enum's values, an attribute's numeric weight).
 
 # Variant declaration: variant this of X = struct { ... }
+# ivy-pattern-exempt: the `this ... = struct {` spelling is the serdes-variant
+# idiom, narrower than the canonical variant declaration on purpose.
 VARIANT_RE = re.compile(
-    r"^\s*variant\s+this\s+of\s+([\w.]+)\s*=\s*struct\s*\{", re.MULTILINE
+    r"^[^\S\n]*variant\s+this\s+of\s+([\w.]+)\s*=\s*struct\s*\{", re.MULTILINE
 )
 
 # Type struct: type this = struct { field: type, ... }
+# ivy-pattern-exempt: captures the struct BODY (group 1), which canonical TYPE_RE
+# does not.
 TYPE_STRUCT_RE = re.compile(
-    r"^\s*type\s+this\s*=\s*struct\s*\{([^}]+)\}", re.MULTILINE | re.DOTALL
+    r"^[^\S\n]*type\s+this\s*=\s*struct\s*\{([^}]+)\}", re.MULTILINE | re.DOTALL
 )
-
-# Module declaration: module name(params) = { ... }
-MODULE_DECL_RE = re.compile(
-    r"^\s*module\s+([\w.]+)\s*\(([^)]*)\)\s*=\s*\{", re.MULTILINE
-)
-
-# Instance declaration: instance name : module_name(args)
-INSTANCE_RE = re.compile(
-    r"^\s*instance\s+([\w.]+)\s*:\s*([\w.]+)\s*(?:\(([^)]*)\))?", re.MULTILINE
-)
-
-# Action declaration
-ACTION_DECL_RE = re.compile(r"^\s*action\s+([\w.]+)\s*(?:\(([^)]*)\))?", re.MULTILINE)
-
-# Before/after/around monitor
-MONITOR_RE = re.compile(
-    r"^\s*(before|after|around|implement)\s+([\w.]+)\s*(?:\([^)]*\))?\s*\{",
-    re.MULTILINE,
-)
-
-# Export/import action
-EXPORT_RE = re.compile(r"^\s*export\s+action\s+([\w.]+)", re.MULTILINE)
-IMPORT_RE = re.compile(r"^\s*import\s+action\s+([\w.]+)", re.MULTILINE)
-
-# Include statement
-INCLUDE_RE = re.compile(r"^\s*include\s+(\w+)", re.MULTILINE)
 
 # Serdes instance: instance X : serdes(msg_type, data_type, ser, deser)
+# ivy-pattern-exempt: matches only instances of the `serdes` module, an idiom;
+# canonical INSTANCE_RE matches any instance.
 SERDES_INSTANCE_RE = re.compile(
-    r"^\s*instance\s+([\w.]+)\s*:\s*serdes\s*\(([^)]+)\)", re.MULTILINE
+    r"^[^\S\n]*instance\s+([\w.]+)\s*:\s*serdes\s*\(([^)]+)\)", re.MULTILINE
 )
-
-# Relation/function declarations (for shim state tracking)
-RELATION_RE = re.compile(r"^\s*relation\s+([\w.]+)", re.MULTILINE)
-FUNCTION_RE = re.compile(r"^\s*function\s+([\w.]+)", re.MULTILINE)
 
 # _finalize pattern
 FINALIZE_RE = re.compile(r"\b_finalize\b")
 
 # Weight attribute: attribute X.weight = "N"
 WEIGHT_ATTR_RE = re.compile(
-    r'^\s*attribute\s+([\w.]+)\.weight\s*=\s*"(\d+)"', re.MULTILINE
+    r'^[^\S\n]*attribute\s+([\w.]+)\.weight\s*=\s*"(\d+)"', re.MULTILINE
 )
 
 # Type enum: type this = { val1, val2, ... }
-TYPE_ENUM_RE = re.compile(r"^\s*type\s+this\s*=\s*\{([^}]+)\}", re.MULTILINE)
+# ivy-pattern-exempt: captures the enum's VALUES (group 1) and matches only the
+# `this` spelling; canonical TYPE_RE matches any type declaration.
+TYPE_ENUM_RE = re.compile(r"^[^\S\n]*type\s+this\s*=\s*\{([^}]+)\}", re.MULTILINE)
 
 
 # ---------------------------------------------------------------------------
@@ -111,7 +106,7 @@ class PatternInstance:
 
     kind: PatternKind
     file: str
-    line: int
+    line: Optional[int]  # 0-based; None when the pattern has no single line
     name: str
     details: Dict[str, Any] = field(default_factory=dict)
 
@@ -159,7 +154,7 @@ def detect_serdes(source: str, filepath: str) -> List[PatternInstance]:
                 PatternInstance(
                     kind=PatternKind.SERDES,
                     file=filepath,
-                    line=impl.impl_blocks[0].line if impl.impl_blocks else 0,
+                    line=impl.impl_blocks[0].line if impl.impl_blocks else None,
                     name=cls.name,
                     details={
                         "type": "serializer",
@@ -175,7 +170,7 @@ def detect_serdes(source: str, filepath: str) -> List[PatternInstance]:
                 PatternInstance(
                     kind=PatternKind.SERDES,
                     file=filepath,
-                    line=impl.impl_blocks[0].line if impl.impl_blocks else 0,
+                    line=impl.impl_blocks[0].line if impl.impl_blocks else None,
                     name=cls.name,
                     details={
                         "type": "deserializer",
@@ -292,7 +287,7 @@ def detect_monitors(source: str, filepath: str) -> List[PatternInstance]:
     """
     instances = []
 
-    for m in MONITOR_RE.finditer(source):
+    for m in MONITOR_BLOCK_RE.finditer(source):
         mixin_kind = m.group(1)
         action_name = m.group(2)
         line = _line_of(source, m)
@@ -327,13 +322,20 @@ def detect_monitors(source: str, filepath: str) -> List[PatternInstance]:
             )
         )
 
-    # Check for _finalize pattern
+    # Check for _finalize pattern. Any mention gives the row; its line is the
+    # declaration's. Comments and calls often name `_finalize` before it is
+    # declared, so the first mention is not the line, and a file that only calls
+    # it or names it in a comment has no line.
     if FINALIZE_RE.search(source):
+        declaration = next(
+            (m for m in ACTION_RE.finditer(source) if m.group(1) == "_finalize"),
+            None,
+        )
         instances.append(
             PatternInstance(
                 kind=PatternKind.MONITORS,
                 file=filepath,
-                line=0,
+                line=_line_of(source, declaration) if declaration else None,
                 name="_finalize",
                 details={"type": "finalize"},
             )
@@ -377,9 +379,11 @@ def detect_shims(source: str, filepath: str) -> List[PatternInstance]:
     instances = []
     impl = analyze_impl_blocks(source)
 
-    # Check for implement net.recv or similar patterns
-    for m in MONITOR_RE.finditer(source):
-        if m.group(1) == "implement" and ".recv" in m.group(2):
+    # A network handler (`implement net.recv` and the like) is an implement
+    # block. MONITOR_BLOCK_RE matches before/after/around only, so it never
+    # sees one.
+    for m in IMPLEMENT_BLOCK_RE.finditer(source):
+        if ".recv" in m.group(2):
             line = _line_of(source, m)
             instances.append(
                 PatternInstance(
@@ -393,7 +397,7 @@ def detect_shims(source: str, filepath: str) -> List[PatternInstance]:
                     },
                 )
             )
-        elif m.group(1) == "implement" and ".connected" in m.group(2):
+        elif ".connected" in m.group(2):
             line = _line_of(source, m)
             instances.append(
                 PatternInstance(
@@ -407,7 +411,7 @@ def detect_shims(source: str, filepath: str) -> List[PatternInstance]:
                     },
                 )
             )
-        elif m.group(1) == "implement" and ".accept" in m.group(2):
+        elif ".accept" in m.group(2):
             line = _line_of(source, m)
             instances.append(
                 PatternInstance(
@@ -438,7 +442,7 @@ def detect_shims(source: str, filepath: str) -> List[PatternInstance]:
                 PatternInstance(
                     kind=PatternKind.SHIM,
                     file=filepath,
-                    line=0,
+                    line=None,
                     name="connection_state",
                     details={
                         "type": "state_tracking",
@@ -454,7 +458,7 @@ def detect_shims(source: str, filepath: str) -> List[PatternInstance]:
             PatternInstance(
                 kind=PatternKind.SHIM,
                 file=filepath,
-                line=impl.impl_blocks[0].line if impl.impl_blocks else 0,
+                line=impl.impl_blocks[0].line if impl.impl_blocks else None,
                 name="socket_ops",
                 details={
                     "type": "socket_operations",
@@ -474,7 +478,7 @@ def detect_shims(source: str, filepath: str) -> List[PatternInstance]:
             PatternInstance(
                 kind=PatternKind.SHIM,
                 file=filepath,
-                line=0,
+                line=None,
                 name=f"transport_{transport}",
                 details={"type": "transport", "protocol": transport},
             )
@@ -493,7 +497,9 @@ def detect_modules(source: str, filepath: str) -> List[PatternInstance]:
 
     for m in MODULE_DECL_RE.finditer(source):
         name = m.group(1)
-        params_raw = m.group(2)
+        # `or ""`: canonical MODULE_DECL_RE makes the parameter list optional, so
+        # a module declared without parentheses yields None here.
+        params_raw = m.group(2) or ""
         params = [p.strip() for p in params_raw.split(",") if p.strip()]
         line = _line_of(source, m)
         instances.append(
@@ -547,7 +553,7 @@ def detect_entities(source: str, filepath: str) -> List[PatternInstance]:
 
     # Check for behavior actions
     behavior_actions = [
-        m for m in ACTION_DECL_RE.finditer(source) if "behavior" in m.group(1)
+        m for m in ACTION_RE.finditer(source) if "behavior" in m.group(1)
     ]
 
     # Determine entity type based on module count
@@ -566,7 +572,7 @@ def detect_entities(source: str, filepath: str) -> List[PatternInstance]:
             role_type = "symmetric" if len(obj_modules) <= 1 else "asymmetric"
             module_names = [m.group(1) for m in obj_modules]
 
-            line = source[: obj_m.start()].count("\n")
+            line = _line_of(source, obj_m)
             instances.append(
                 PatternInstance(
                     kind=PatternKind.ENTITY,
@@ -603,7 +609,7 @@ def detect_include_chain(
 
     if pre_extracted_includes is not None:
         for name in pre_extracted_includes:
-            includes.append({"name": name, "line": 0})
+            includes.append({"name": name, "line": None})
     else:
         for m in INCLUDE_RE.finditer(source):
             line = _line_of(source, m)
@@ -614,7 +620,7 @@ def detect_include_chain(
             PatternInstance(
                 kind=PatternKind.INCLUDE_CHAIN,
                 file=filepath,
-                line=0,
+                line=None,
                 name="includes",
                 details={
                     "type": "include_chain",
@@ -658,26 +664,21 @@ def detect_all_patterns(
 
 def analyze_protocol(
     protocol_dir: str,
-    ivy_files: Optional[List[str]] = None,
+    ivy_files: Iterable[str],
 ) -> PatternValidationResult:
-    """Analyze all .ivy files in a protocol directory for patterns.
+    """Analyze a protocol's .ivy files for patterns.
 
     Args:
-        protocol_dir: Absolute path to the protocol directory.
-        ivy_files: Optional list of .ivy file paths. If None, discovers files.
+        protocol_dir: Absolute path to the protocol directory; its name is the
+            protocol's.
+        ivy_files: Absolute paths of the files to read. The caller finds them, so
+            that a folder no search reads is not read here either.
 
     Returns:
         PatternValidationResult with all detected patterns and validation issues.
     """
     protocol = os.path.basename(protocol_dir)
     result = PatternValidationResult(protocol=protocol)
-
-    if ivy_files is None:
-        ivy_files = []
-        for dirpath, _, files in os.walk(protocol_dir):
-            for f in files:
-                if f.endswith(".ivy"):
-                    ivy_files.append(os.path.join(dirpath, f))
 
     for fpath in ivy_files:
         try:
@@ -702,6 +703,11 @@ def analyze_protocol(
 # ---------------------------------------------------------------------------
 
 
+# Where a severity sorts among validate's issues; any other severity sorts after
+# these, grouped by its name.
+SEVERITY_SORT_RANK: Dict[str, int] = {"error": 0, "warning": 1, "info": 2}
+
+
 class PatternCrossReferencer:
     """Validates cross-references between detected patterns."""
 
@@ -713,13 +719,41 @@ class PatternCrossReferencer:
             self._by_kind.setdefault(p.kind, []).append(p)
 
     def validate_all(self) -> List[PatternValidationIssue]:
-        """Run all cross-reference validations."""
-        issues: List[PatternValidationIssue] = []
-        issues.extend(self.validate_serdes_coverage())
-        issues.extend(self.validate_monitor_coverage())
-        issues.extend(self.validate_shim_completeness())
-        issues.extend(self.validate_module_instances())
-        return issues
+        """Run all cross-reference validations.
+
+        Returns:
+            Every check's issues in one order, whatever the hash seed (the
+            monitor and module checks loop over sets): by severity (error,
+            warning, info, then any other severity, grouped by name), then by
+            the check that raised the issue, in the order they run here (serdes,
+            monitors, shim, module), then by ``related`` (a null one after any
+            name), then by message, then by file and then line (a null one after
+            any value).
+        """
+        checks = (
+            self.validate_serdes_coverage,
+            self.validate_monitor_coverage,
+            self.validate_shim_completeness,
+            self.validate_module_instances,
+        )
+        ranked = [
+            (rank, issue) for rank, check in enumerate(checks) for issue in check()
+        ]
+        ranked.sort(
+            key=lambda pair: (
+                SEVERITY_SORT_RANK.get(pair[1].severity, len(SEVERITY_SORT_RANK)),
+                pair[1].severity,
+                pair[0],
+                pair[1].related is None,
+                pair[1].related or "",
+                pair[1].message,
+                pair[1].file is None,
+                pair[1].file or "",
+                pair[1].line is None,
+                pair[1].line or 0,
+            )
+        )
+        return [issue for _, issue in ranked]
 
     def validate_serdes_coverage(self) -> List[PatternValidationIssue]:
         """Check that variant types have matching ser/deser state machines.
@@ -774,10 +808,10 @@ class PatternCrossReferencer:
         return issues
 
     def validate_monitor_coverage(self) -> List[PatternValidationIssue]:
-        """Check that exported actions have before/after monitors.
+        """Check that exported actions have before, after or around monitors.
 
-        For each export action, verify there is at least one before or after
-        monitor targeting that action.
+        For each export action other than ``_finalize``, verify there is at
+        least one before, after or around monitor targeting that action.
         """
         issues = []
         monitors = self._by_kind.get(PatternKind.MONITORS, [])
@@ -797,7 +831,10 @@ class PatternCrossReferencer:
                     PatternValidationIssue(
                         severity="warning",
                         pattern=PatternKind.MONITORS,
-                        message=f"Exported action '{action}' has no before/after monitor",
+                        message=(
+                            f"Exported action '{action}' has no before, after "
+                            "or around monitor"
+                        ),
                         related=action,
                     )
                 )

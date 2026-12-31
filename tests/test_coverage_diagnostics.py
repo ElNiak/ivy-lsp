@@ -1,22 +1,17 @@
 """Tests for coverage hint diagnostics and pattern code actions."""
 
-import sys
-from pathlib import Path
-
 import pytest  # noqa: F401
 
-IVY_ROOT = Path(__file__).resolve().parent.parent
-if str(IVY_ROOT) not in sys.path:
-    sys.path.insert(0, str(IVY_ROOT))
-
-from ivy_lsp.core.analysis.requirement_graph import (  # noqa: E402
+from ivy_lsp.core.analysis.orphan_basis import orphan_basis
+from ivy_lsp.core.analysis.requirement_graph import (
     ActionNode,
     EdgeType,
     RequirementGraph,
     RequirementNode,
     StateVarNode,
 )
-from ivy_lsp.core.coverage_hints import compute_coverage_hints  # noqa: E402
+from ivy_lsp.core.coverage_hints import compute_coverage_hints
+from tests.helpers.declaring_model import declaring_model
 
 
 def _build_hint_graph():
@@ -27,7 +22,7 @@ def _build_hint_graph():
         kind="ensure",
         formula_text="pkt_count(C) = old + 1",
         line=12,
-        col=0,
+        start_col=0,
         file="/test/quic.ivy",
         monitor_action="send_pkt",
         mixin_kind="after",
@@ -35,35 +30,38 @@ def _build_hint_graph():
     graph.add_file_requirements("/test/quic.ivy", [r1])
     graph.add_action(
         ActionNode(
-            id="send_pkt",
+            id="/send_pkt",
             name="send_pkt",
             qualified_name="quic.send_pkt",
             file="/test/quic.ivy",
             line=10,
+            protocol="",
         )
     )
     # Action with no monitors
     graph.add_action(
         ActionNode(
-            id="idle",
+            id="/idle",
             name="idle",
             qualified_name="quic.idle",
             file="/test/quic.ivy",
             line=30,
+            protocol="",
         )
     )
     # State var written but not guarded
     graph.add_state_var(
         StateVarNode(
-            id="pkt_count",
+            id="/pkt_count",
             name="pkt_count",
             qualified_name="quic.pkt_count",
             file="/test/quic.ivy",
             line=4,
             is_relation=False,
+            protocol="",
         )
     )
-    graph.add_edge(r1.id, EdgeType.WRITES, "pkt_count")
+    graph.add_edge("/send_pkt", EdgeType.WRITES, "/pkt_count")
     return graph
 
 
@@ -76,7 +74,7 @@ class TestComputeCoverageHints:
         graph = _build_hint_graph()
         result = compute_coverage_hints(graph, "/test/quic.ivy")
         messages = [h.message for h in result]
-        assert any("idle" in m and "no monitor" in m.lower() for m in messages)
+        assert any("idle" in m and "constraining it" in m for m in messages)
 
     def test_detects_unguarded_state_var(self):
         graph = _build_hint_graph()
@@ -96,8 +94,9 @@ class TestComputeCoverageHints:
         """send_pkt has a requirement, so it should not appear as unmonitored."""
         graph = _build_hint_graph()
         result = compute_coverage_hints(graph, "/test/quic.ivy")
-        messages = [h.message for h in result]
-        assert not any("send_pkt" in m and "no monitor" in m.lower() for m in messages)
+        assert not any(
+            h.code == "ivy.action.noMonitor" and "send_pkt" in h.message for h in result
+        )
 
     def test_hint_codes_present(self):
         """Each hint must carry a diagnostic code string."""
@@ -127,7 +126,7 @@ class TestComputeCoverageHints:
         """A state var that is read by a requirement should not be flagged."""
         graph = _build_hint_graph()
         # Add a READS edge so pkt_count becomes guarded
-        graph.add_edge("/test/quic.ivy:12", EdgeType.READS, "pkt_count")
+        graph.add_edge("/test/quic.ivy:12", EdgeType.READS, "/pkt_count")
         result = compute_coverage_hints(graph, "/test/quic.ivy")
         messages = [h.message for h in result]
         assert not any("pkt_count" in m and "written" in m.lower() for m in messages)
@@ -140,7 +139,7 @@ def test_dead_guard_detected():
         kind="require",
         formula_text="false",
         line=10,
-        col=0,
+        start_col=0,
         file="/test/frame.ivy",
         monitor_action="frame.handle",
         mixin_kind="before",
@@ -148,11 +147,12 @@ def test_dead_guard_detected():
     graph.add_file_requirements("/test/frame.ivy", [r1])
     graph.add_action(
         ActionNode(
-            id="frame.handle",
+            id="/frame.handle",
             name="handle",
             qualified_name="frame.handle",
             file="/test/frame.ivy",
             line=8,
+            protocol="",
         )
     )
     hints = compute_coverage_hints(graph, "/test/frame.ivy")
@@ -172,7 +172,7 @@ def test_normal_require_not_flagged_as_dead():
         kind="require",
         formula_text="pkt.seq_num > 0",
         line=5,
-        col=0,
+        start_col=0,
         file="/test/quic.ivy",
         monitor_action="send_pkt",
         mixin_kind="before",
@@ -180,11 +180,12 @@ def test_normal_require_not_flagged_as_dead():
     graph.add_file_requirements("/test/quic.ivy", [r1])
     graph.add_action(
         ActionNode(
-            id="send_pkt",
+            id="/send_pkt",
             name="send_pkt",
             qualified_name="quic.send_pkt",
             file="/test/quic.ivy",
             line=3,
+            protocol="",
         )
     )
     hints = compute_coverage_hints(graph, "/test/quic.ivy")
@@ -199,7 +200,7 @@ def test_unused_state_var_detected():
         kind="require",
         formula_text="pkt_count(C) > 0",
         line=30,
-        col=0,
+        start_col=0,
         file="/test/quic.ivy",
         monitor_action="send_pkt",
         mixin_kind="before",
@@ -209,35 +210,38 @@ def test_unused_state_var_detected():
     graph.add_file_requirements("/test/quic.ivy", [r1])
     graph.add_state_var(
         StateVarNode(
-            id="orphaned_var",
+            id="/orphaned_var",
             name="orphaned_var",
             qualified_name="quic.orphaned_var",
             file="/test/quic.ivy",
             line=20,
             is_relation=True,
+            protocol="",
         )
     )
     # Add a used var for contrast
     graph.add_state_var(
         StateVarNode(
-            id="pkt_count",
+            id="/pkt_count",
             name="pkt_count",
             qualified_name="quic.pkt_count",
             file="/test/quic.ivy",
             line=22,
             is_relation=True,
+            protocol="",
         )
     )
     graph.add_action(
         ActionNode(
-            id="send_pkt",
+            id="/send_pkt",
             name="send_pkt",
             qualified_name="quic.send_pkt",
             file="/test/quic.ivy",
             line=28,
+            protocol="",
         )
     )
-    known_vars = {"orphaned_var", "pkt_count"}
+    known_vars = {"": {"orphaned_var", "pkt_count"}}
     graph.wire_state_var_edges(known_vars)
 
     hints = compute_coverage_hints(graph, "/test/quic.ivy")
@@ -302,7 +306,7 @@ def test_orphaned_hook_detected():
         kind="require",
         formula_text="pkt.type = initial",
         line=15,
-        col=0,
+        start_col=0,
         file="/test/shim.ivy",
         monitor_action="send_ack_elicting_packet",  # typo
         mixin_kind="before",
@@ -311,17 +315,21 @@ def test_orphaned_hook_detected():
     # Add a real action with correct spelling
     graph.add_action(
         ActionNode(
-            id="send_ack_eliciting_packet",
+            id="/send_ack_eliciting_packet",
             name="send_ack_eliciting_packet",
             qualified_name="quic.send_ack_eliciting_packet",
             file="/test/quic.ivy",
             line=10,
+            protocol="",
         )
     )
-    # populate_actions_from_symbols backfills the typo'd action
+    # populate_actions_from_symbols backfills the typo'd action; the graph's
+    # node for it declares nothing.
     graph.populate_actions_from_symbols([])
 
-    hints = compute_coverage_hints(graph, "/test/shim.ivy")
+    hints = compute_coverage_hints(
+        graph, "/test/shim.ivy", basis=orphan_basis(declaring_model_of(graph))
+    )
     orphaned = [h for h in hints if h.code == "ivy.monitor.orphanedHook"]
     assert len(orphaned) == 1
     assert "send_ack_elicting_packet" in orphaned[0].message
@@ -335,7 +343,7 @@ def test_valid_monitor_not_flagged():
         kind="require",
         formula_text="pkt.seq > 0",
         line=20,
-        col=0,
+        start_col=0,
         file="/test/quic.ivy",
         monitor_action="send_pkt",
         mixin_kind="before",
@@ -344,15 +352,85 @@ def test_valid_monitor_not_flagged():
     # Action added after requirements so remove_file doesn't wipe it
     graph.add_action(
         ActionNode(
-            id="send_pkt",
+            id="/send_pkt",
             name="send_pkt",
             qualified_name="quic.send_pkt",
             file="/test/quic.ivy",
             line=10,
+            protocol="",
         )
     )
     graph.populate_actions_from_symbols([])
 
-    hints = compute_coverage_hints(graph, "/test/quic.ivy")
+    hints = compute_coverage_hints(
+        graph, "/test/quic.ivy", basis=orphan_basis(declaring_model_of(graph))
+    )
     orphaned = [h for h in hints if h.code == "ivy.monitor.orphanedHook"]
     assert len(orphaned) == 0
+
+
+class TestNoMonitorHasOneProducer:
+    """Two producers answered the same question for the same action.
+
+    ``compute_requirement_diagnostics`` locates actions by regex and
+    ``compute_coverage_hints`` reads them off the requirement graph, and both
+    then ask that graph whether the action has monitors. An unmonitored action
+    therefore collected two Hints differing only in wording. Where a graph
+    exists the graph-based producer wins, because it carries the token-precise
+    spans Phase 5.2b added -- the same rule already applied to
+    ``ivy.action.unguardedWrite`` a few lines above the suppression.
+    """
+
+    @staticmethod
+    def _run():
+        from unittest.mock import MagicMock
+
+        from ivy_lsp.lsp.diagnostics.compute import compute_diagnostics
+
+        indexer = MagicMock()
+        indexer.requirement_graph = _build_hint_graph()
+        indexer.include_graph = None
+        indexer.resolver = MagicMock()
+
+        parse_result = MagicMock()
+        parse_result.success = True
+        parse_result.errors = []
+
+        source = "#lang ivy1.7\n\ntype cid\n\nrelation pkt_count(C:cid)\n\n"
+        source += "\n" * 24 + "action idle(x:cid)\n" + "action send_pkt(x:cid)\n"
+        return compute_diagnostics(
+            None,
+            source,
+            "/test/quic.ivy",
+            indexer=indexer,
+            parse_result=parse_result,
+        )
+
+    def test_one_diagnostic_per_unmonitored_action(self):
+        no_monitor = [
+            d for d in self._run() if getattr(d, "code", None) == "ivy.action.noMonitor"
+        ]
+        assert len(no_monitor) == 1, [d.message for d in no_monitor]
+
+    def test_the_surviving_one_is_the_graph_producer(self):
+        """Identified by wording: the regex producer says 'in scope'."""
+        no_monitor = [
+            d for d in self._run() if getattr(d, "code", None) == "ivy.action.noMonitor"
+        ]
+        assert "constraining it" in no_monitor[0].message
+
+
+def declaring_model_of(graph):
+    """A model declaring the graph's actions, the backfilled one left out.
+
+    ``populate_actions_from_symbols`` makes a node at the monitor's own place for
+    a target no symbol declares; the model declares only the others.
+    """
+    real = type(graph)()
+    for node in graph.actions.values():
+        if not any(
+            req.file == node.file and req.line == node.line
+            for req in graph.requirements.values()
+        ):
+            real.add_action(node)
+    return declaring_model(real)

@@ -5,15 +5,8 @@ filtering, severity filtering, error paths, and pattern detection.
 """
 
 import json
-import sys
-from pathlib import Path
 
 import pytest
-
-IVY_ROOT = Path(__file__).resolve().parent.parent
-if str(IVY_ROOT) not in sys.path:
-    sys.path.insert(0, str(IVY_ROOT))
-
 
 from tests.helpers.mcp_helpers import extract_text, get_mcp_app
 
@@ -173,7 +166,7 @@ class TestIvyDiagnostics:
 class TestErrorPaths:
     @pytest.mark.asyncio
     async def test_structural_nonexistent_file(self, tmp_path):
-        """ivy_diagnostics(mode='structural') with nonexistent file -> success: False."""
+        """ivy_diagnostics(mode='structural') on a missing file -> success: False."""
         mcp = get_mcp_app(workspace_root=str(tmp_path))
         result = await mcp.call_tool(
             "ivy_diagnostics",

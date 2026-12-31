@@ -20,7 +20,7 @@ def test_cross_layer_include_fires_unresolved():
         source,
         "/fake/apt/test.ivy",
         resolve_callback=resolver,
-        basename_map={"quic_time": ["/fake/quic_standard/quic_time.ivy"]},
+        workspace_modules=lambda: {"quic_time"},
     )
     # Near-miss won't fire (exact name exists but in wrong layer),
     # so unresolved-include should fire

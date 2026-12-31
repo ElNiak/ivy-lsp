@@ -1,9 +1,10 @@
 """Tests for ivy_manifest MCP tool and enhanced ivy_coverage output."""
 
+import errno
 import os
 import tempfile
 
-import pytest
+import yaml
 
 from ivy_lsp.core.semantic.rfc_annotations import (
     find_manifests,
@@ -45,16 +46,11 @@ class TestManifestInfoMode:
             with open(manifest, "w") as f:
                 f.write(SAMPLE_MANIFEST)
 
-            results = find_manifests(tmpdir)
+            results = find_manifests(tmpdir, exclude_paths=())
             assert len(results) == 1
             assert results[0] == manifest
 
     def test_load_manifest_with_metadata_info(self):
-        try:
-            import yaml
-        except ImportError:
-            pytest.skip("PyYAML not installed")
-
         with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False) as f:
             f.write(SAMPLE_MANIFEST)
             path = f.name
@@ -72,11 +68,6 @@ class TestManifestValidateMode:
     """Test validation used by ivy_manifest(mode='validate')."""
 
     def test_valid_manifest(self):
-        try:
-            import yaml
-        except ImportError:
-            pytest.skip("PyYAML not installed")
-
         data = yaml.safe_load(SAMPLE_MANIFEST)
         warnings = validate_manifest(data)
         assert warnings == []
@@ -117,7 +108,7 @@ class TestMultipleProtocols:
                 with open(os.path.join(pt, f"{prot}_requirements.yaml"), "w") as f:
                     f.write(f"rfc: RFC_{prot}\nrequirements: {{}}\n")
 
-            results = find_manifests(tmpdir)
+            results = find_manifests(tmpdir, exclude_paths=())
             assert len(results) == 2
             paths_str = " ".join(results)
             assert "quic" in paths_str
@@ -138,7 +129,7 @@ class TestMultipleProtocols:
             with open(os.path.join(tls_dir, "some_model.ivy"), "w") as f:
                 f.write("# tls model\n")
 
-            manifests = find_manifests(tmpdir)
+            manifests = find_manifests(tmpdir, exclude_paths=())
             assert len(manifests) == 1
 
             # The tls dir exists but has no manifest
@@ -158,3 +149,53 @@ class TestMultipleProtocols:
             without = all_protocols - protocols_with
             assert "tls" in without
             assert "quic" not in without
+
+
+class TestFindManifestsDeterminism:
+    """find_manifests() must return a stable, sorted order (Task 5 step 1).
+
+    os.walk() does not guarantee any particular traversal order, so an
+    unsorted return value made manifest order -- and therefore first-seen
+    prefix matching downstream -- vary by filesystem.
+    """
+
+    def test_results_are_sorted(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # Create protocol dirs in reverse-alphabetical creation order,
+            # each with a manifest, so an unsorted os.walk() would be very
+            # likely to return them out of alphabetical order.
+            for prot in ("zulu", "mike", "alpha"):
+                pt = os.path.join(tmpdir, "protocol-testing", prot)
+                os.makedirs(pt)
+                with open(os.path.join(pt, f"{prot}_requirements.yaml"), "w") as f:
+                    f.write(f"rfc: RFC_{prot}\nrequirements: {{}}\n")
+
+            results = find_manifests(tmpdir, exclude_paths=())
+            assert len(results) == 3
+            assert results == sorted(results)
+
+    def test_results_stable_across_repeated_calls(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for prot in ("bravo", "delta", "charlie"):
+                pt = os.path.join(tmpdir, "protocol-testing", prot)
+                os.makedirs(pt)
+                with open(os.path.join(pt, f"{prot}_requirements.yaml"), "w") as f:
+                    f.write(f"rfc: RFC_{prot}\nrequirements: {{}}\n")
+
+            first = find_manifests(tmpdir, exclude_paths=())
+            second = find_manifests(tmpdir, exclude_paths=())
+            assert first == second == sorted(first)
+
+    def test_closed_folders_are_in_order_too(self, monkeypatch, tmp_path):
+        """The first one is the cause a reply gives, so a walk's order would show."""
+        (tmp_path / "protocol-testing").mkdir()
+
+        def _walk(top, onerror):
+            for name in ("zulu", "alpha", "mike"):
+                onerror(PermissionError(errno.EACCES, "Permission denied", name))
+            return iter(())
+
+        monkeypatch.setattr(os, "walk", _walk)
+        unread: list[OSError] = []
+        find_manifests(str(tmp_path), exclude_paths=(), unread=unread)
+        assert [exc.filename for exc in unread] == ["alpha", "mike", "zulu"]

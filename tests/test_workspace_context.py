@@ -2,36 +2,60 @@
 
 from __future__ import annotations
 
-import gzip
+import builtins
+import dataclasses
+import io
 import json
 import os
-import pickle
+import subprocess
+import sys
 import time
 
 import pytest
+from _protocol_tree import write_gzip_pickle
 
+from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel
+from ivy_lsp.core.semantic.model import SemanticModel
+from ivy_lsp.core.semantic.nodes import TypeNode
 from ivy_lsp.core.workspace.context import (
-    FileChange,
+    NO_STORED_INDEX,
     ProtocolIndex,
     StalenessInfo,
     WorkspaceContext,
     _load_json,
     _load_pickle,
-    _load_scopes,
+    read_stored_manifests,
 )
+from ivy_lsp.lsp.index_builder import INDEX_FORMAT_VERSION
+from ivy_lsp.mcp.model_builder import stored_index_faults
+from tests.helpers.mcp_child import ivy_lsp_root
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 
 
-def _make_manifest(tmp_path, protocol, files_meta=None):
+SENTINEL_SOURCE = "_fixture_sentinel.ivy"
+
+
+def _make_manifest(
+    tmp_path,
+    protocol,
+    files_meta=None,
+    with_source=True,
+    version=INDEX_FORMAT_VERSION,
+):
     """Create a minimal .ivy-index directory with manifest.json.
 
     Args:
         tmp_path: Base workspace directory.
         protocol: Protocol name (e.g. "quic").
         files_meta: Optional dict of {rel_path: {"mtime": float}} for staleness.
+        with_source: Give the protocol directory one ``.ivy`` source (a sentinel
+            unless the test already placed one). Pass False for a source-less
+            (``empty``) protocol.
+        version: The stored-index format the manifest claims. The loader
+            refuses any format but the engine's own.
 
     Returns:
         Path to the .ivy-index directory.
@@ -42,11 +66,25 @@ def _make_manifest(tmp_path, protocol, files_meta=None):
 
     manifest = {
         "protocol": protocol,
-        "version": 1,
+        "version": version,
         "created": time.time(),
     }
     if files_meta is not None:
         manifest["files"] = files_meta
+
+    # A directory with no .ivy source is an `empty` protocol and the loader
+    # excludes it, so a fixture that should load needs one source. A source the
+    # test already placed there is enough; otherwise write a sentinel. Left
+    # unregistered when the caller gave files_meta (the staleness walk covers
+    # manifest entries only, so counts do not move); registered with its real
+    # mtime otherwise, so the fixture reads `fresh`.
+    if with_source and not any(proto_dir.rglob("*.ivy")):
+        sentinel = proto_dir / SENTINEL_SOURCE
+        sentinel.write_text("#lang ivy1.7\n")
+        if files_meta is None:
+            manifest["files"] = {
+                SENTINEL_SOURCE: {"mtime": os.path.getmtime(str(sentinel))}
+            }
 
     (index_dir / "manifest.json").write_text(json.dumps(manifest))
     return index_dir
@@ -76,41 +114,6 @@ def _make_exports_json(index_dir, exports_data):
     (index_dir / "exports.json").write_text(json.dumps(exports_data))
 
 
-def _make_scope_file(index_dir, test_name, scope_data):
-    """Write a scopes/<test>.json file."""
-    scopes_dir = index_dir / "scopes"
-    scopes_dir.mkdir(exist_ok=True)
-    (scopes_dir / f"{test_name}.json").write_text(json.dumps(scope_data))
-
-
-def _make_scopes_meta(index_dir, entries):
-    """Write a scopes/_meta.json file."""
-    scopes_dir = index_dir / "scopes"
-    scopes_dir.mkdir(exist_ok=True)
-    (scopes_dir / "_meta.json").write_text(json.dumps(entries))
-
-
-def _make_pickle_gz(path, obj):
-    """Write a gzipped pickle file."""
-    with gzip.open(str(path), "wb") as f:
-        pickle.dump(obj, f, protocol=pickle.HIGHEST_PROTOCOL)
-
-
-def _scope_dict(
-    test_name, entry_file, includes=None, exports=None, imports=None, role="unknown"
-):
-    """Create a scope dict matching TestScope.from_dict() format."""
-    return {
-        "test": test_name,
-        "entry_file": entry_file,
-        "role": role,
-        "transitive_includes": includes or [],
-        "exported_actions": exports or [],
-        "imported_actions": imports or [],
-        "file_count": len(includes or []),
-    }
-
-
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
@@ -129,7 +132,7 @@ def ws(tmp_path, monkeypatch):
     }
     (tmp_path / ".ivyworkspace").write_text(json.dumps(marker))
     # Ensure no env vars leak into detection
-    monkeypatch.delenv("IVY_LSP_WORKSPACE", raising=False)
+    monkeypatch.delenv("IVY_WORKSPACE_ROOT", raising=False)
     monkeypatch.delenv("IVY_LSP_WORKSPACE_HINT", raising=False)
     return tmp_path
 
@@ -159,7 +162,7 @@ class TestLoadWithValidIndex:
         assert idx.protocol == "quic"
         assert "quic_types.ivy" in idx.symbols
         assert len(idx.symbols["quic_types.ivy"]) == 1
-        assert idx.includes.get_includes("conn.ivy") == {"quic_types.ivy"}
+        assert set(idx.includes.to_edges().get("conn.ivy", [])) == {"quic_types.ivy"}
 
     def test_load_with_exports(self, ws):
         """Exports JSON loads as ExportImportInfo objects."""
@@ -184,44 +187,76 @@ class TestLoadWithValidIndex:
         assert einfo.exports == ["send", "recv"]
         assert einfo.imports == ["open_connection"]
 
-    def test_load_with_scopes_individual_files(self, ws):
-        """Scopes load from individual <test>.json files."""
+
+# ---------------------------------------------------------------------------
+# Test: the stored-index format gate
+# ---------------------------------------------------------------------------
+
+
+class TestStoredIndexFormatGate:
+    """An index stored in another format is never loaded."""
+
+    OLD_FORMAT = INDEX_FORMAT_VERSION - 1
+
+    def test_an_index_of_another_format_is_not_loaded(self, ws, caplog):
+        _make_manifest(ws, "quic", version=self.OLD_FORMAT)
+
+        with caplog.at_level("WARNING", logger="ivy_lsp.core.workspace.context"):
+            ctx = WorkspaceContext.load(str(ws))
+
+        assert "quic" not in ctx.protocol_indexes
+        gate_warnings = [
+            r.getMessage()
+            for r in caplog.records
+            if r.levelname == "WARNING" and "format version" in r.getMessage()
+        ]
+        assert len(gate_warnings) == 1
+        message = gate_warnings[0]
+        assert "quic" in message
+        assert str(self.OLD_FORMAT) in message
+        assert str(INDEX_FORMAT_VERSION) in message
+        assert "not loaded" in message
+        assert "ivy_index" in message
+        assert "live scan" not in message
+
+    def test_a_manifest_without_a_format_is_not_loaded(self, ws):
         index_dir = _make_manifest(ws, "quic")
-        _make_scope_file(
-            index_dir,
-            "quic_server_test_stream",
-            _scope_dict(
-                "quic_server_test_stream",
-                "quic_tests/server_tests/quic_server_test_stream.ivy",
-                includes=["quic_types.ivy", "quic_frame.ivy"],
-                exports=["send_frame"],
-                role="client",
-            ),
-        )
+        manifest = json.loads((index_dir / "manifest.json").read_text())
+        del manifest["version"]
+        (index_dir / "manifest.json").write_text(json.dumps(manifest))
 
         ctx = WorkspaceContext.load(str(ws))
-        idx = ctx.protocol_indexes["quic"]
-        assert "quic_server_test_stream" in idx.scopes
-        scope = idx.scopes["quic_server_test_stream"]
-        assert scope.tester_role == "client"
-        assert "quic_types.ivy" in scope.include_closure
 
-    def test_load_with_scopes_meta(self, ws):
-        """Scopes load from _meta.json bulk format."""
-        index_dir = _make_manifest(ws, "quic")
-        _make_scopes_meta(
-            index_dir,
-            [
-                _scope_dict("test_a", "tests/test_a.ivy", role="server"),
-                _scope_dict("test_b", "tests/test_b.ivy", role="client"),
-            ],
+        assert "quic" not in ctx.protocol_indexes
+
+    def test_an_index_of_the_engines_format_loads(self, ws, caplog):
+        _make_manifest(ws, "quic", version=INDEX_FORMAT_VERSION)
+
+        with caplog.at_level("WARNING", logger="ivy_lsp.core.workspace.context"):
+            ctx = WorkspaceContext.load(str(ws))
+
+        assert "quic" in ctx.protocol_indexes
+        assert not [r for r in caplog.records if "format version" in r.getMessage()]
+
+    def test_the_gate_runs_before_any_pickle_is_read(self, ws):
+        index_dir = _make_manifest(ws, "quic", version=self.OLD_FORMAT)
+        pickle_path = index_dir / "requirement_graph.pickle.gz"
+        pickle_path.write_bytes(b"an old format this engine cannot unpickle")
+
+        WorkspaceContext.load(str(ws))
+
+        assert pickle_path.read_bytes() == (
+            b"an old format this engine cannot unpickle"
         )
+        assert not list(index_dir.glob("*.corrupt-*"))
+
+    def test_another_protocols_index_still_loads(self, ws):
+        _make_manifest(ws, "quic", version=self.OLD_FORMAT)
+        _make_manifest(ws, "apt", version=INDEX_FORMAT_VERSION)
 
         ctx = WorkspaceContext.load(str(ws))
-        idx = ctx.protocol_indexes["quic"]
-        assert "test_a" in idx.scopes
-        assert "test_b" in idx.scopes
-        assert idx.scopes["test_a"].tester_role == "server"
+
+        assert sorted(ctx.protocol_indexes) == ["apt"]
 
 
 # ---------------------------------------------------------------------------
@@ -246,7 +281,6 @@ class TestLoadWithoutIndex:
         """Workspace with nothing returns empty indexes."""
         ctx = WorkspaceContext.load(str(ws))
         assert not ctx.has_index()
-        assert ctx.list_tests() == []
 
 
 # ---------------------------------------------------------------------------
@@ -317,12 +351,35 @@ class TestStalenessDetection:
         assert idx.staleness.changed_files == 2
 
     def test_stale_major_no_files_key(self, ws):
-        """Missing files key in manifest -> stale_major."""
+        """A manifest describing none of the sources that exist -> stale_major."""
+        _make_ivy_file(ws, "quic", "types.ivy")
         _make_manifest(ws, "quic")  # No files_meta
 
         ctx = WorkspaceContext.load(str(ws))
         idx = ctx.protocol_indexes["quic"]
         assert idx.staleness.status == "stale_major"
+
+    def test_empty_manifest_is_empty_when_there_are_no_sources(self, ws):
+        """A protocol with no .ivy files is `empty`, and never enters the index map.
+
+        `patterns` holds zero .ivy files, so its manifest is legitimately
+        empty -- yet an unconditional stale_major made it permanently stale.
+        build_mcp_model() accepts the offline index only when NOTHING was
+        skipped, so that one protocol forced a full 644-file rebuild of the
+        semantic model on every attempt, which timed out at 600s. `fresh` hid
+        it as a protocol with nothing to be stale against; `empty` names it and
+        the loader leaves it out (Engine Landing ticket 49, rulings 2 and 6).
+        """
+        _make_manifest(ws, "quic", with_source=False)  # no .ivy files on disk
+
+        info = WorkspaceContext._check_staleness(
+            {"version": 1, "files": {}}, str(ws / "protocol-testing" / "quic")
+        )
+        assert info.status == "empty"
+        assert info.total_files == 0
+
+        ctx = WorkspaceContext.load(str(ws))
+        assert "quic" not in ctx.protocol_indexes
 
     def test_stale_deleted_file(self, ws):
         """File in manifest but deleted from disk -> counted as changed."""
@@ -404,20 +461,46 @@ class TestCorruptJsonRecovery:
         # "bad.ivy" is a string, not a dict -> from_dict raises -> skipped
         assert "bad.ivy" not in idx.exports
 
-    def test_corrupt_scope_file_skipped(self, ws):
-        """Corrupt scope JSON file is skipped, other scopes load."""
+    def test_a_load_never_opens_a_scopes_folder(self, ws, monkeypatch, caplog):
+        """A ``scopes/`` folder an older build left is never listed or read.
+
+        A test's scope is read from the stored requirement graph alone, so a
+        load touches none of the folder's files, valid or corrupt.
+        """
         index_dir = _make_manifest(ws, "quic")
         scopes_dir = index_dir / "scopes"
         scopes_dir.mkdir()
-        (scopes_dir / "good_test.json").write_text(
-            json.dumps(_scope_dict("good_test", "tests/good_test.ivy"))
-        )
+        (scopes_dir / "_meta.json").write_text("[corrupt")
         (scopes_dir / "bad_test.json").write_text("{corrupt}")
+        (scopes_dir / "good_test.json").write_text(
+            json.dumps({"test": "good_test", "entry_file": "tests/good_test.ivy"})
+        )
+        under = os.path.realpath(str(scopes_dir))
+        touched = []
 
-        ctx = WorkspaceContext.load(str(ws))
-        idx = ctx.protocol_indexes["quic"]
-        assert "good_test" in idx.scopes
-        assert "bad_test" not in idx.scopes
+        # Every route to a file's bytes or a folder's entries: the builtin open,
+        # the one pathlib calls, and the listings glob and pathlib walk with.
+        def spy(real):
+            def call(*args, **kwargs):
+                if args and isinstance(args[0], (str, os.PathLike)):
+                    if os.path.realpath(os.fspath(args[0])).startswith(under):
+                        touched.append(os.fspath(args[0]))
+                return real(*args, **kwargs)
+
+            return call
+
+        monkeypatch.setattr(builtins, "open", spy(builtins.open))
+        monkeypatch.setattr(io, "open", spy(io.open))
+        monkeypatch.setattr(os, "listdir", spy(os.listdir))
+        monkeypatch.setattr(os, "scandir", spy(os.scandir))
+
+        with caplog.at_level("WARNING", logger="ivy_lsp"):
+            ctx = WorkspaceContext.load(str(ws))
+
+        assert "quic" in ctx.protocol_indexes
+        assert touched == []
+        assert not [r for r in caplog.records if under in r.getMessage()]
+        assert "scopes" not in {f.name for f in dataclasses.fields(ProtocolIndex)}
 
 
 # ---------------------------------------------------------------------------
@@ -447,12 +530,13 @@ class TestCorruptPickleRecovery:
     def test_valid_pickle_loads(self, ws):
         """Valid pickle.gz loads correctly."""
         index_dir = _make_manifest(ws, "quic")
-        model_data = {"nodes": ["a", "b"], "edges": []}
-        _make_pickle_gz(index_dir / "semantic_model.pickle.gz", model_data)
+        model = SemanticModel()
+        model.add_node(TypeNode("t", "t", "t", "types.ivy", 1))
+        write_gzip_pickle(index_dir / "semantic_model.pickle.gz", model)
 
         ctx = WorkspaceContext.load(str(ws))
         idx = ctx.protocol_indexes["quic"]
-        assert idx.semantic_model == model_data
+        assert idx.semantic_model.get_node("t") == model.get_node("t") is not None
 
     def test_missing_pickle_is_none(self, ws):
         """Missing pickle file -> field is None (not an error)."""
@@ -473,19 +557,12 @@ class TestProtocolIsolation:
     """Test 6: Two protocols with independent indexes."""
 
     def test_two_protocols_independent(self, ws):
-        """Each protocol has its own symbols, scopes, etc."""
+        """Each protocol has its own symbols."""
         # Protocol: quic
         quic_idx = _make_manifest(ws, "quic")
         _make_symbols_json(
             quic_idx,
             {"quic_types.ivy": [{"name": "cid", "kind": 5, "range": [0, 0, 0, 3]}]},
-        )
-        _make_scope_file(
-            quic_idx,
-            "quic_test_stream",
-            _scope_dict(
-                "quic_test_stream", "tests/quic_test_stream.ivy", role="client"
-            ),
         )
 
         # Protocol: apt
@@ -493,11 +570,6 @@ class TestProtocolIsolation:
         _make_symbols_json(
             apt_idx,
             {"apt_types.ivy": [{"name": "pkt", "kind": 5, "range": [0, 0, 0, 3]}]},
-        )
-        _make_scope_file(
-            apt_idx,
-            "apt_test_basic",
-            _scope_dict("apt_test_basic", "tests/apt_test_basic.ivy", role="server"),
         )
 
         ctx = WorkspaceContext.load(str(ws))
@@ -510,18 +582,6 @@ class TestProtocolIsolation:
         assert "quic_types.ivy" not in apt.symbols
         assert "apt_types.ivy" in apt.symbols
         assert "apt_types.ivy" not in quic.symbols
-
-    def test_protocols_dont_share_scopes(self, ws):
-        """Scopes in one protocol don't appear in another."""
-        quic_idx = _make_manifest(ws, "quic")
-        _make_scope_file(
-            quic_idx, "quic_test", _scope_dict("quic_test", "tests/quic_test.ivy")
-        )
-        _make_manifest(ws, "apt")  # No scopes
-
-        ctx = WorkspaceContext.load(str(ws))
-        assert "quic_test" in ctx.protocol_indexes["quic"].scopes
-        assert "quic_test" not in ctx.protocol_indexes["apt"].scopes
 
 
 # ---------------------------------------------------------------------------
@@ -543,6 +603,8 @@ class TestDetect:
                 "types.ivy": {"mtime": actual_mtime},
             },
         )
+        # apt has a source file but a manifest that describes none of it.
+        _make_ivy_file(ws, "apt", "apt_types.ivy")
         _make_manifest(ws, "apt")
 
         result = WorkspaceContext.detect(str(ws))
@@ -553,7 +615,7 @@ class TestDetect:
         assert sorted(result["protocols"]) == ["apt", "quic"]
         assert result["has_index"] is True
         assert result["staleness"]["quic"] == "fresh"
-        assert result["staleness"]["apt"] == "stale_major"  # No files key
+        assert result["staleness"]["apt"] == "stale_major"  # index describes nothing
 
     def test_detect_without_indexes(self, ws):
         """detect() returns empty protocols list when no indexes."""
@@ -562,97 +624,6 @@ class TestDetect:
         assert result["has_index"] is False
         assert result["protocols"] == []
         assert result["staleness"] == {}
-
-
-# ---------------------------------------------------------------------------
-# Test: get_test_scope() across protocols
-# ---------------------------------------------------------------------------
-
-
-class TestGetTestScope:
-    """Test 8: get_test_scope() finds scope across protocols."""
-
-    def test_find_scope_in_first_protocol(self, ws):
-        """Scope found in the first protocol searched."""
-        idx = _make_manifest(ws, "quic")
-        _make_scope_file(
-            idx,
-            "test_stream",
-            _scope_dict(
-                "test_stream",
-                "tests/test_stream.ivy",
-                exports=["send_frame"],
-                role="client",
-            ),
-        )
-
-        ctx = WorkspaceContext.load(str(ws))
-        scope = ctx.get_test_scope("test_stream")
-        assert scope is not None
-        assert scope.tester_role == "client"
-        assert "send_frame" in scope.exported_actions
-
-    def test_find_scope_in_second_protocol(self, ws):
-        """Scope found when it's in a different protocol."""
-        _make_manifest(ws, "quic")  # No scopes
-        apt_idx = _make_manifest(ws, "apt")
-        _make_scope_file(
-            apt_idx,
-            "apt_test",
-            _scope_dict("apt_test", "tests/apt_test.ivy", role="server"),
-        )
-
-        ctx = WorkspaceContext.load(str(ws))
-        scope = ctx.get_test_scope("apt_test")
-        assert scope is not None
-        assert scope.tester_role == "server"
-
-    def test_missing_scope_returns_none(self, ws):
-        """Non-existent scope returns None."""
-        _make_manifest(ws, "quic")
-
-        ctx = WorkspaceContext.load(str(ws))
-        assert ctx.get_test_scope("nonexistent") is None
-
-
-# ---------------------------------------------------------------------------
-# Test: list_tests()
-# ---------------------------------------------------------------------------
-
-
-class TestListTests:
-    """Test 9: list_tests() with and without protocol filter."""
-
-    def test_list_all_tests(self, ws):
-        """list_tests() without filter returns all tests sorted."""
-        quic_idx = _make_manifest(ws, "quic")
-        _make_scope_file(quic_idx, "test_b", _scope_dict("test_b", "tests/test_b.ivy"))
-        _make_scope_file(quic_idx, "test_a", _scope_dict("test_a", "tests/test_a.ivy"))
-
-        apt_idx = _make_manifest(ws, "apt")
-        _make_scope_file(apt_idx, "test_c", _scope_dict("test_c", "tests/test_c.ivy"))
-
-        ctx = WorkspaceContext.load(str(ws))
-        tests = ctx.list_tests()
-        assert tests == ["test_a", "test_b", "test_c"]
-
-    def test_list_tests_filtered(self, ws):
-        """list_tests(protocol=...) returns only that protocol's tests."""
-        quic_idx = _make_manifest(ws, "quic")
-        _make_scope_file(quic_idx, "quic_test", _scope_dict("quic_test", "t.ivy"))
-        apt_idx = _make_manifest(ws, "apt")
-        _make_scope_file(apt_idx, "apt_test", _scope_dict("apt_test", "t.ivy"))
-
-        ctx = WorkspaceContext.load(str(ws))
-        assert ctx.list_tests(protocol="quic") == ["quic_test"]
-        assert ctx.list_tests(protocol="apt") == ["apt_test"]
-
-    def test_list_tests_unknown_protocol(self, ws):
-        """list_tests(protocol=...) with unknown protocol returns empty."""
-        _make_manifest(ws, "quic")
-
-        ctx = WorkspaceContext.load(str(ws))
-        assert ctx.list_tests(protocol="nonexistent") == []
 
 
 # ---------------------------------------------------------------------------
@@ -676,47 +647,6 @@ class TestListProtocols:
         """No protocols -> empty list."""
         ctx = WorkspaceContext.load(str(ws))
         assert ctx.list_protocols() == []
-
-
-# ---------------------------------------------------------------------------
-# Test: resolve_include()
-# ---------------------------------------------------------------------------
-
-
-class TestResolveInclude:
-    """resolve_include() searches include graphs and symbol keys."""
-
-    def test_resolve_from_include_graph(self, ws):
-        """Finds file via include graph edges."""
-        idx_dir = _make_manifest(ws, "quic")
-        _make_includes_json(idx_dir, {"conn.ivy": ["/opt/ivy/quic_types.ivy"]})
-
-        ctx = WorkspaceContext.load(str(ws))
-        result = ctx.resolve_include("quic_types")
-        assert result == "/opt/ivy/quic_types.ivy"
-
-    def test_resolve_from_symbols_keys(self, ws):
-        """Finds file via symbols dict keys when not in include graph."""
-        idx_dir = _make_manifest(ws, "quic")
-        _make_symbols_json(
-            idx_dir,
-            {
-                "/workspace/quic_frame.ivy": [
-                    {"name": "frame", "kind": 5, "range": [0, 0, 0, 5]}
-                ]
-            },
-        )
-
-        ctx = WorkspaceContext.load(str(ws))
-        result = ctx.resolve_include("quic_frame")
-        assert result == "/workspace/quic_frame.ivy"
-
-    def test_resolve_not_found(self, ws):
-        """Returns None when include name not found."""
-        _make_manifest(ws, "quic")
-
-        ctx = WorkspaceContext.load(str(ws))
-        assert ctx.resolve_include("nonexistent") is None
 
 
 # ---------------------------------------------------------------------------
@@ -751,9 +681,9 @@ class TestLoadPickleHelper:
 
     def test_valid_pickle(self, tmp_path):
         p = tmp_path / "obj.pickle.gz"
-        obj = {"key": [1, 2, 3]}
-        _make_pickle_gz(p, obj)
-        assert _load_pickle(str(p), "test", "proto") == obj
+        write_gzip_pickle(p, ScopedRequirementModel())
+        loaded = _load_pickle(str(p), "requirement_graph", "proto")
+        assert isinstance(loaded, ScopedRequirementModel)
 
     def test_missing_pickle(self, tmp_path):
         assert _load_pickle(str(tmp_path / "nope.pickle.gz"), "test", "proto") is None
@@ -762,70 +692,6 @@ class TestLoadPickleHelper:
         p = tmp_path / "bad.pickle.gz"
         p.write_bytes(b"not a pickle")
         assert _load_pickle(str(p), "test", "proto") is None
-
-
-# ---------------------------------------------------------------------------
-# Test: _load_scopes helper
-# ---------------------------------------------------------------------------
-
-
-class TestLoadScopesHelper:
-    """Unit tests for the _load_scopes helper."""
-
-    def test_no_scopes_dir(self, tmp_path):
-        """Missing scopes/ directory -> empty dict."""
-        assert _load_scopes(str(tmp_path), "quic") == {}
-
-    def test_meta_json_bulk_load(self, tmp_path):
-        """_meta.json with list of scope dicts."""
-        scopes_dir = tmp_path / "scopes"
-        scopes_dir.mkdir()
-        (scopes_dir / "_meta.json").write_text(
-            json.dumps(
-                [
-                    _scope_dict("test_a", "tests/test_a.ivy", role="client"),
-                    _scope_dict("test_b", "tests/test_b.ivy", role="server"),
-                ]
-            )
-        )
-
-        result = _load_scopes(str(tmp_path), "quic")
-        assert "test_a" in result
-        assert "test_b" in result
-        assert result["test_a"].tester_role == "client"
-
-    def test_individual_scope_files(self, tmp_path):
-        """Individual <test>.json files load independently."""
-        scopes_dir = tmp_path / "scopes"
-        scopes_dir.mkdir()
-        (scopes_dir / "my_test.json").write_text(
-            json.dumps(_scope_dict("my_test", "tests/my_test.ivy", role="mim"))
-        )
-
-        result = _load_scopes(str(tmp_path), "quic")
-        assert "my_test" in result
-        assert result["my_test"].tester_role == "mim"
-
-    def test_meta_takes_precedence(self, tmp_path):
-        """If test appears in both _meta.json and individual file, _meta wins."""
-        scopes_dir = tmp_path / "scopes"
-        scopes_dir.mkdir()
-
-        # _meta says role=client
-        (scopes_dir / "_meta.json").write_text(
-            json.dumps(
-                [
-                    _scope_dict("test_x", "tests/test_x.ivy", role="client"),
-                ]
-            )
-        )
-        # Individual file says role=server
-        (scopes_dir / "test_x.json").write_text(
-            json.dumps(_scope_dict("test_x", "tests/test_x.ivy", role="server"))
-        )
-
-        result = _load_scopes(str(tmp_path), "quic")
-        assert result["test_x"].tester_role == "client"
 
 
 # ---------------------------------------------------------------------------
@@ -851,7 +717,6 @@ class TestDataclasses:
         assert idx.symbols == {}
         assert idx.includes.to_edges() == {}
         assert idx.exports == {}
-        assert idx.scopes == {}
         assert idx.semantic_model is None
         assert idx.requirement_graph is None
         assert idx.staleness.status == "stale_major"
@@ -919,3 +784,91 @@ class TestFileChangeStaleness:
         }
         info = WorkspaceContext._check_staleness(manifest, str(tmp_path))
         assert info.file_changes[0].cached_sha256 is None
+
+
+class TestAClosedFolderIsTheReason:
+    """A protocol whose files a closed folder hides says which folder to open."""
+
+    @pytest.fixture
+    def folder(self, tmp_path):
+        """A protocol's folder with its one source in ``src/``."""
+        folder = tmp_path / "protocol-testing" / "quic"
+        (folder / "src").mkdir(parents=True)
+        (folder / "src" / "types.ivy").write_text("#lang ivy1.7\ntype t\n")
+        return folder
+
+    @staticmethod
+    def _told(folder):
+        return f"{folder} cannot be read or entered. Change its permissions."
+
+    @pytest.mark.parametrize("closed", ["", "src"], ids=["whole", "its-folder"])
+    def test_a_protocol_without_a_stored_index(self, folder, tmp_path, closed):
+        """No build can give it one before the folder is open."""
+        shut = folder / closed
+        shut.chmod(0)
+        try:
+            [stored] = read_stored_manifests(str(tmp_path))
+        finally:
+            shut.chmod(0o755)
+        assert stored.refusal == self._told(shut)
+        assert stored.protocol in stored_index_faults([stored])
+
+        [stored] = read_stored_manifests(str(tmp_path))
+        assert stored.refusal == NO_STORED_INDEX
+
+    def test_an_index_that_lists_no_file(self, folder, tmp_path, caplog):
+        _make_manifest(tmp_path, "quic", files_meta={}, with_source=False)
+        shut = folder / "src"
+        shut.chmod(0)
+        try:
+            [stored] = read_stored_manifests(str(tmp_path))
+            loaded = WorkspaceContext.load(str(tmp_path)).protocol_indexes["quic"]
+        finally:
+            shut.chmod(0o755)
+        assert (stored.staleness, stored.reason) == ("stale_major", self._told(shut))
+        assert loaded.staleness.reason == self._told(shut)
+        told = f"protocol quic is out of date: {self._told(shut)}"
+        [line] = [m for m in caplog.messages if "is out of date" in m]
+        assert line.endswith(told), "no build can help before the folder is open"
+
+        [stored] = read_stored_manifests(str(tmp_path))
+        assert (stored.staleness, stored.reason) == ("stale_major", None)
+
+    def test_a_closed_folder_that_is_excluded_is_no_reason(self, folder, tmp_path):
+        """No build looks into it, so opening it would change nothing."""
+        marker = {"version": 3, "exclude_paths": ["protocol-testing/quic/src"]}
+        (tmp_path / ".ivyworkspace").write_text(json.dumps(marker))
+        (folder / "src").chmod(0)
+        try:
+            assert read_stored_manifests(str(tmp_path)) == []
+        finally:
+            (folder / "src").chmod(0o755)
+
+    def test_a_load_without_the_optional_mcp_package(self, folder, tmp_path):
+        """The Language Server loads the indexes too, and needs no MCP package."""
+        _make_manifest(tmp_path, "quic", files_meta={}, with_source=False)
+        for name in ("apt", "tls"):
+            _make_manifest(tmp_path, name, files_meta={"a.ivy": {}})
+        script = (
+            "import sys\n"
+            "sys.modules['mcp'] = None\n"
+            "from ivy_lsp.core.workspace.context import WorkspaceContext\n"
+            "loaded = WorkspaceContext.load(sys.argv[1])\n"
+            "print(sorted(loaded.protocol_indexes), loaded.indexes_loaded())\n"
+            "print(loaded.protocol_indexes['quic'].staleness.reason)\n"
+        )
+        shut = folder / "src"
+        shut.chmod(0)
+        try:
+            run = subprocess.run(
+                [sys.executable, "-c", script, str(tmp_path)],
+                capture_output=True,
+                text=True,
+                env={**os.environ, "PYTHONPATH": ivy_lsp_root()},
+            )
+        finally:
+            shut.chmod(0o755)
+        assert run.returncode == 0, run.stderr
+        loaded, reason = run.stdout.splitlines()
+        assert loaded == "['apt', 'quic', 'tls'] True"
+        assert str(shut) in reason

@@ -2,17 +2,10 @@
 """Tests for scoped requirement diagnostics (diagnostics + ScopedRequirementModel)."""
 
 import os
-import sys
-from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
-from lsprotocol import types as lsp
 from lsprotocol.types import DiagnosticSeverity
-
-IVY_ROOT = Path(__file__).resolve().parent.parent
-if str(IVY_ROOT) not in sys.path:
-    sys.path.insert(0, str(IVY_ROOT))
 
 from ivy_lsp.core.analysis.requirement_graph import (
     EdgeType,
@@ -46,7 +39,7 @@ def _make_req(
         kind=kind,
         formula_text=formula,
         line=line,
-        col=0,
+        start_col=0,
         file=file,
         monitor_action=action,
         mixin_kind=mixin_kind,
@@ -55,7 +48,7 @@ def _make_req(
 
 def _unmonitored_diags(diags):
     """Filter diagnostics to only unmonitored-action hints."""
-    return [d for d in diags if "no before/after" in d.message.lower()]
+    return [d for d in diags if d.code == "ivy.action.noMonitor"]
 
 
 # ---------------------------------------------------------------------------
@@ -105,6 +98,7 @@ def scoped_graph():
         exported_actions=frozenset({"quic.send"}),
         imported_actions=frozenset(),
         tester_role="client",
+        kind="entry_point",
     )
     scope_b = TestScope(
         test_file=fp_test_b,
@@ -112,6 +106,7 @@ def scoped_graph():
         exported_actions=frozenset({"quic.recv"}),
         imported_actions=frozenset(),
         tester_role="server",
+        kind="entry_point",
     )
     model.register_test_scope(scope_a)
     model.register_test_scope(scope_b)
@@ -168,6 +163,7 @@ class TestActiveScopeFiltersUnmonitored:
             exported_actions=frozenset({"quic.send"}),
             imported_actions=frozenset(),
             tester_role="client",
+            kind="entry_point",
         )
         model.register_test_scope(scope_a)
         model.set_active_test(_abs("test_a.ivy"))
@@ -179,7 +175,7 @@ class TestActiveScopeFiltersUnmonitored:
         assert len(hints) == 0
 
     def test_exported_action_without_monitors_produces_hint(self):
-        """An exported action with no monitors in scope produces a Hint."""
+        """An exported action no requirement in scope constrains produces a Hint."""
         model = ScopedRequirementModel()
         scope = TestScope(
             test_file=_abs("test_a.ivy"),
@@ -187,6 +183,7 @@ class TestActiveScopeFiltersUnmonitored:
             exported_actions=frozenset({"quic.send"}),
             imported_actions=frozenset(),
             tester_role="client",
+            kind="entry_point",
         )
         model.register_test_scope(scope)
         model.set_active_test(_abs("test_a.ivy"))
@@ -195,7 +192,9 @@ class TestActiveScopeFiltersUnmonitored:
         diags = compute_requirement_diagnostics(source, _abs("f.ivy"), indexer)
         hints = _unmonitored_diags(diags)
         assert len(hints) == 1
-        assert "quic.send" in hints[0].message
+        assert hints[0].message == (
+            "Action 'quic.send' has no requirement in active test scope"
+        )
 
     def test_exported_action_with_monitors_no_hint(self, scoped_graph):
         """An exported action that HAS monitors in scope produces no diagnostic."""
@@ -216,6 +215,7 @@ class TestActiveScopeFiltersUnmonitored:
             exported_actions=frozenset({"quic.send"}),
             imported_actions=frozenset(),
             tester_role="client",
+            kind="entry_point",
         )
         model.register_test_scope(scope)
         model.set_active_test(_abs("test_a.ivy"))
@@ -237,6 +237,7 @@ class TestActiveScopeFiltersUnmonitored:
             exported_actions=frozenset({"quic.send"}),
             imported_actions=frozenset(),
             tester_role="client",
+            kind="entry_point",
         )
         scope_b = TestScope(
             test_file=_abs("test_b.ivy"),
@@ -244,6 +245,7 @@ class TestActiveScopeFiltersUnmonitored:
             exported_actions=frozenset({"quic.recv"}),
             imported_actions=frozenset(),
             tester_role="server",
+            kind="entry_point",
         )
         model.register_test_scope(scope_a)
         model.register_test_scope(scope_b)
@@ -274,6 +276,7 @@ class TestActiveScopeFiltersUnmonitored:
             exported_actions=frozenset({"quic.send"}),
             imported_actions=frozenset(),
             tester_role="client",
+            kind="entry_point",
         )
         model.register_test_scope(scope)
         indexer = _make_indexer(graph=model)
@@ -307,6 +310,7 @@ class TestScopedDiagnosticMessage:
             exported_actions=frozenset({"quic.send"}),
             imported_actions=frozenset(),
             tester_role="client",
+            kind="entry_point",
         )
         model.register_test_scope(scope)
         model.set_active_test(_abs("test_a.ivy"))
@@ -340,6 +344,7 @@ class TestScopedDiagnosticProperties:
             exported_actions=frozenset({"quic.send"}),
             imported_actions=frozenset(),
             tester_role="client",
+            kind="entry_point",
         )
         model.register_test_scope(scope)
         model.set_active_test(_abs("test_a.ivy"))
@@ -357,6 +362,7 @@ class TestScopedDiagnosticProperties:
             exported_actions=frozenset({"quic.send"}),
             imported_actions=frozenset(),
             tester_role="client",
+            kind="entry_point",
         )
         model.register_test_scope(scope)
         model.set_active_test(_abs("test_a.ivy"))

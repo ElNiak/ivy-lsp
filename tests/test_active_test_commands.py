@@ -1,30 +1,36 @@
 # tests/test_active_test_commands.py
-"""Tests for ivy/setActiveTest, ivy/listTests, ivy/compileTest commands."""
+"""Tests for ivy/setActiveTest and ivy/listTests commands."""
 
 import asyncio
-import sys
-from collections import namedtuple
-from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
+import signal
+from unittest.mock import MagicMock, patch
 
 import pytest
-
-IVY_ROOT = Path(__file__).resolve().parent.parent
-if str(IVY_ROOT) not in sys.path:
-    sys.path.insert(0, str(IVY_ROOT))
+from lsprotocol import types as lsp
 
 from ivy_lsp.core.analysis.requirement_graph import RequirementGraph
 from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel, TestScope
 from ivy_lsp.lsp.commands import register
+from ivy_lsp.lsp.diagnostics.publisher import DiagnosticCache
+from tests.helpers.entry_point import framed, replies_of, run_lsp_child
+from tests.helpers.include_editor import IncludeEditor
+from tests.helpers.lsp_commands import namedtuple_params as _make_namedtuple_params
+from tests.helpers.lsp_helpers import model_with_an_orphaned_tag
 
 # ---------------------------------------------------------------------------
-# Helpers (duplicated from test_commands.py -- small, self-contained)
+# Helpers (small, self-contained; tests/helpers/lsp_commands.py has one like the first)
 # ---------------------------------------------------------------------------
 
 
 def _make_registered_handlers():
     """Register handlers on a mock server and return (server, handlers dict)."""
     server = MagicMock()
+    server.diagnostic_cache = DiagnosticCache()
+    return server, _make_registered_handlers_of(server)
+
+
+def _make_registered_handlers_of(server):
+    """Register handlers on *server* and return them by method."""
     registered = {}
 
     def fake_feature(method, _options=None):
@@ -36,7 +42,7 @@ def _make_registered_handlers():
 
     server.feature = fake_feature
     register(server)
-    return server, registered
+    return registered
 
 
 def _call(fn, *args, **kwargs):
@@ -47,17 +53,14 @@ def _call(fn, *args, **kwargs):
     return result
 
 
-def _make_namedtuple_params(fields: dict):
-    """Build a nested namedtuple mimicking pygls _dict_to_object() output."""
-
-    def _convert(obj):
-        if isinstance(obj, dict):
-            converted = {k: _convert(v) for k, v in obj.items()}
-            NT = namedtuple("Object", list(converted.keys()), rename=True)
-            return NT(**converted)
-        return obj
-
-    return _convert(fields)
+def _diagnostic(message: str) -> lsp.Diagnostic:
+    return lsp.Diagnostic(
+        range=lsp.Range(
+            start=lsp.Position(line=0, character=0),
+            end=lsp.Position(line=0, character=1),
+        ),
+        message=message,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -83,6 +86,7 @@ def scoped_server():
         exported_actions=frozenset({"quic.send_packet", "quic.send_frame"}),
         imported_actions=frozenset({"tls.handshake"}),
         tester_role="client",
+        kind="entry_point",
     )
     scope_server = TestScope(
         test_file="/workspace/quic_server_test.ivy",
@@ -95,6 +99,7 @@ def scoped_server():
         exported_actions=frozenset({"quic.recv_packet"}),
         imported_actions=frozenset(),
         tester_role="server",
+        kind="entry_point",
     )
     model.register_test_scope(scope_client)
     model.register_test_scope(scope_server)
@@ -117,16 +122,15 @@ class TestNewCommandsRegistered:
         _server, registered = _make_registered_handlers()
         assert "ivy/listTests" in registered
 
-    def test_compile_test_registered(self):
+    def test_compile_test_not_registered(self):
         _server, registered = _make_registered_handlers()
-        assert "ivy/compileTest" in registered
+        assert "ivy/compileTest" not in registered
 
     def test_existing_commands_still_registered(self):
         _server, registered = _make_registered_handlers()
         assert "ivy/verify" in registered
         assert "ivy/compile" in registered
         assert "ivy/showModel" in registered
-        assert "ivy/capabilities" in registered
 
 
 # ---------------------------------------------------------------------------
@@ -147,6 +151,18 @@ class TestSetActiveTestHandler:
         assert result["activeTest"] == "/workspace/quic_client_test.ivy"
         assert model.get_active_scope() is not None
         assert model.get_active_scope().tester_role == "client"
+
+    def test_a_test_is_set_by_its_path_below_a_link(self, tmp_path):
+        folder, link = tmp_path.resolve() / "there", tmp_path.resolve() / "link"
+        folder.mkdir()
+        link.symlink_to(folder)
+        test = folder / "test.ivy"
+        test.write_text("#lang ivy1.7\naction go\nexport go\n")
+        params = _make_namedtuple_params({"testFile": str(link / "test.ivy")})
+        with IncludeEditor(link) as editor:
+            registered = _make_registered_handlers_of(editor.server)
+            result = _call(registered["ivy/setActiveTest"], params)
+        assert result == {"success": True, "activeTest": str(test)}
 
     def test_clear_active_test(self, scoped_server):
         server, registered, model = scoped_server
@@ -169,6 +185,17 @@ class TestSetActiveTestHandler:
         result = _call(registered["ivy/setActiveTest"], params)
         assert result["success"] is False
         assert "error" in result
+
+    def test_an_empty_test_file_is_refused_and_called_empty(self, scoped_server):
+        _server, registered, model = scoped_server
+        model.set_active_test("/workspace/quic_client_test.ivy")
+        params = _make_namedtuple_params({"testFile": ""})
+        result = _call(registered["ivy/setActiveTest"], params)
+        assert result == {
+            "success": False,
+            "error": "testFile is empty; null chooses no test",
+            "activeTest": "/workspace/quic_client_test.ivy",
+        }
 
     def test_no_scoped_model_returns_error(self):
         server, registered = _make_registered_handlers()
@@ -201,7 +228,7 @@ class TestSetActiveTestHandler:
         assert model.get_active_scope().tester_role == "server"
 
     def test_set_unknown_after_known_returns_error(self, scoped_server):
-        """Setting unknown test after a known one must fail, not silently keep the old."""
+        """Setting unknown test after known one must fail, not silently keep the old."""
         server, registered, model = scoped_server
         params_valid = _make_namedtuple_params(
             {
@@ -272,176 +299,6 @@ class TestListTestsHandler:
         server, registered, model = scoped_server
         result = _call(registered["ivy/listTests"], None)
         assert result["activeTest"] is None
-
-
-# ---------------------------------------------------------------------------
-# ivy/compileTest
-# ---------------------------------------------------------------------------
-
-
-class TestCompileTestHandler:
-    @pytest.mark.asyncio
-    async def test_compile_success(self, scoped_server):
-        server, registered, model = scoped_server
-        server.indexer.resolver.get_staged_path.return_value = (
-            "/tmp/staging/quic_client_test.ivy"
-        )
-
-        params = _make_namedtuple_params(
-            {
-                "testFile": "/workspace/quic_client_test.ivy",
-                "workDoneToken": None,
-            }
-        )
-
-        with patch("asyncio.create_subprocess_exec") as mock_exec:
-            mock_proc = AsyncMock()
-            mock_proc.communicate.return_value = (b"ok\n", b"")
-            mock_proc.returncode = 0
-            mock_exec.return_value = mock_proc
-
-            result = await registered["ivy/compileTest"](params)
-
-        assert result["success"] is True
-        assert result["message"] == "OK"
-
-    @pytest.mark.asyncio
-    async def test_compile_uses_staging(self, scoped_server):
-        server, registered, model = scoped_server
-        server.indexer.resolver.get_staged_path.return_value = (
-            "/tmp/staging/quic_client_test.ivy"
-        )
-
-        params = _make_namedtuple_params(
-            {
-                "testFile": "/workspace/quic_client_test.ivy",
-                "workDoneToken": None,
-            }
-        )
-
-        with patch("asyncio.create_subprocess_exec") as mock_exec:
-            mock_proc = AsyncMock()
-            mock_proc.communicate.return_value = (b"ok\n", b"")
-            mock_proc.returncode = 0
-            mock_exec.return_value = mock_proc
-
-            await registered["ivy/compileTest"](params)
-
-        call_args = mock_exec.call_args[0]
-        assert "quic_client_test.ivy" in call_args
-        assert "/workspace/quic_client_test.ivy" not in call_args
-        assert mock_exec.call_args.kwargs.get("cwd") == "/tmp/staging"
-
-    @pytest.mark.asyncio
-    async def test_compile_cmd_has_target_test(self, scoped_server):
-        server, registered, model = scoped_server
-        server.indexer.resolver.get_staged_path.return_value = None
-
-        params = _make_namedtuple_params(
-            {
-                "testFile": "/workspace/quic_client_test.ivy",
-                "workDoneToken": None,
-            }
-        )
-
-        with patch("asyncio.create_subprocess_exec") as mock_exec:
-            mock_proc = AsyncMock()
-            mock_proc.communicate.return_value = (b"ok\n", b"")
-            mock_proc.returncode = 0
-            mock_exec.return_value = mock_proc
-
-            await registered["ivy/compileTest"](params)
-
-        call_args = mock_exec.call_args[0]
-        assert "ivyc" in call_args
-        assert "target=test" in call_args
-
-    @pytest.mark.asyncio
-    async def test_compile_stores_result(self, scoped_server):
-        server, registered, model = scoped_server
-        server.indexer.resolver.get_staged_path.return_value = None
-
-        params = _make_namedtuple_params(
-            {
-                "testFile": "/workspace/quic_client_test.ivy",
-                "workDoneToken": None,
-            }
-        )
-
-        with patch("asyncio.create_subprocess_exec") as mock_exec:
-            mock_proc = AsyncMock()
-            mock_proc.communicate.return_value = (b"ok\n", b"")
-            mock_proc.returncode = 0
-            mock_exec.return_value = mock_proc
-
-            await registered["ivy/compileTest"](params)
-
-        result = model.get_compilation_result("/workspace/quic_client_test.ivy")
-        assert result is not None
-        assert result["success"]
-
-    @pytest.mark.asyncio
-    async def test_compile_no_test_file(self, scoped_server):
-        server, registered, model = scoped_server
-        params = _make_namedtuple_params(
-            {
-                "testFile": None,
-                "workDoneToken": None,
-            }
-        )
-        result = await registered["ivy/compileTest"](params)
-        assert result["success"] is False
-        assert (
-            "testFile" in result["message"].lower()
-            or "test" in result["message"].lower()
-        )
-
-    @pytest.mark.asyncio
-    async def test_compile_failure_exit_code(self, scoped_server):
-        server, registered, model = scoped_server
-        server.indexer.resolver.get_staged_path.return_value = None
-
-        params = _make_namedtuple_params(
-            {
-                "testFile": "/workspace/quic_client_test.ivy",
-                "workDoneToken": None,
-            }
-        )
-
-        with patch("asyncio.create_subprocess_exec") as mock_exec:
-            mock_proc = AsyncMock()
-            mock_proc.communicate.return_value = (b"", b"error: compilation failed\n")
-            mock_proc.returncode = 1
-            mock_exec.return_value = mock_proc
-
-            result = await registered["ivy/compileTest"](params)
-
-        assert result["success"] is False
-        assert "Exit code 1" in result["message"]
-
-    @pytest.mark.asyncio
-    async def test_compile_without_scoped_model_still_works(self):
-        """Compile should work even with plain RequirementGraph."""
-        server, registered = _make_registered_handlers()
-        server.indexer.requirement_graph = RequirementGraph()
-        server.indexer.resolver.get_staged_path.return_value = None
-
-        params = _make_namedtuple_params(
-            {
-                "testFile": "/workspace/test.ivy",
-                "workDoneToken": None,
-            }
-        )
-
-        with patch("asyncio.create_subprocess_exec") as mock_exec:
-            mock_proc = AsyncMock()
-            mock_proc.communicate.return_value = (b"ok\n", b"")
-            mock_proc.returncode = 0
-            mock_exec.return_value = mock_proc
-
-            result = await registered["ivy/compileTest"](params)
-
-        assert result["success"] is True
 
 
 # ---------------------------------------------------------------------------
@@ -530,7 +387,7 @@ class TestSetActiveTestDiagnosticRefresh:
         }
 
         with patch(
-            "ivy_lsp.lsp.diagnostics.compute.compute_diagnostics",
+            "ivy_lsp.lsp.diagnostics.publisher.compute_diagnostics",
             return_value=[],
         ) as mock_compute:
             params = _make_namedtuple_params(
@@ -584,6 +441,88 @@ class TestSetActiveTestDiagnosticRefresh:
             _call(registered["ivy/setActiveTest"], params)
 
         assert server.text_document_publish_diagnostics.call_count == 3
+
+    def test_each_open_documents_list_is_stored_and_asks_for_a_new_pull(
+        self, scoped_server
+    ):
+        """The switch stores what it publishes, so a pull is answered the same."""
+        server, registered, _model = scoped_server
+        docs = {}
+        for name in ("quic_stack.ivy", "quic_types.ivy"):
+            doc = MagicMock()
+            doc.source = f"# {name}\n"
+            doc.version = 1
+            doc.uri = f"file:///workspace/{name}"
+            docs[doc.uri] = doc
+        server.workspace.text_documents = docs
+
+        def compute(_parser, source, *_rest):
+            return [_diagnostic(source.strip())]
+
+        with patch("ivy_lsp.lsp.diagnostics.publisher.compute_diagnostics", compute):
+            params = _make_namedtuple_params(
+                {"testFile": "/workspace/quic_client_test.ivy"}
+            )
+            _call(registered["ivy/setActiveTest"], params)
+
+        for uri, doc in docs.items():
+            entry = server.diagnostic_cache.get(uri)
+            assert [d.message for d in entry.diagnostics] == [doc.source.strip()]
+        assert server.ask_for_new_pull.call_count == 2
+
+    def test_the_stored_and_pushed_list_carries_the_semantic_diagnostics(
+        self, scoped_server
+    ):
+        """The switch's list holds what the semantic model finds, as an event's does."""
+        server, registered, _model = scoped_server
+        server.semantic_model = model_with_an_orphaned_tag("/workspace/quic_stack.ivy")
+        server.parser = MagicMock()
+        server.parser.parse.return_value = MagicMock(success=True, errors=[])
+        doc = MagicMock()
+        doc.source = "#lang ivy1.7\nrequire x > 0;  # [rfc9000:99.99]\n"
+        doc.version = 1
+        doc.uri = uri = "file:///workspace/quic_stack.ivy"
+        server.workspace.text_documents = {uri: doc}
+
+        params = _make_namedtuple_params(
+            {"testFile": "/workspace/quic_client_test.ivy"}
+        )
+        _call(registered["ivy/setActiveTest"], params)
+
+        stored = server.diagnostic_cache.get(uri).diagnostics
+        published = server.text_document_publish_diagnostics.call_args.args[0]
+        assert "ivy.rfc.orphanedTag" in [d.code for d in stored]
+        assert published.diagnostics == stored
+
+    def test_an_edit_during_the_refresh_leaves_the_entry_and_sends_no_push(
+        self, scoped_server
+    ):
+        """A list made from text the client has edited since is not stored or pushed."""
+        server, registered, _model = scoped_server
+        uri = "file:///workspace/quic_stack.ivy"
+        doc = MagicMock()
+        doc.source = "# older\n"
+        doc.version = 1
+        doc.uri = uri
+        server.workspace.text_documents = {uri: doc}
+        newer = "# newer\n"
+
+        def compute(_parser, source, *_rest):
+            # The client edits while the list is made, and the edit's event stores.
+            doc.source, doc.version = newer, 2
+            server.diagnostic_cache.update_fast(uri, newer, [_diagnostic("newer")])
+            return [_diagnostic(source.strip())]
+
+        with patch("ivy_lsp.lsp.diagnostics.publisher.compute_diagnostics", compute):
+            params = _make_namedtuple_params(
+                {"testFile": "/workspace/quic_client_test.ivy"}
+            )
+            _call(registered["ivy/setActiveTest"], params)
+
+        kept = server.diagnostic_cache.get_merged_for_text(uri, newer)
+        assert kept is not None
+        assert [d.message for d in kept[1]] == ["newer"]
+        server.text_document_publish_diagnostics.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -726,20 +665,13 @@ class TestActiveDocumentChanged:
 
 
 class TestNoneParamsGuards:
-    """Verify all custom handlers survive params=None (pygls deserialization edge case)."""
+    """All custom handlers survive params=None (a pygls deserialization edge case)."""
 
     def test_set_active_test_none_params(self):
         server, registered = _make_registered_handlers()
         result = _call(registered["ivy/setActiveTest"], None)
         assert result["success"] is False
         assert "No params" in result["error"]
-
-    @pytest.mark.asyncio
-    async def test_compile_test_none_params(self):
-        server, registered = _make_registered_handlers()
-        result = await registered["ivy/compileTest"](None)
-        assert result["success"] is False
-        assert "No params" in result["message"]
 
     def test_active_document_changed_none_params(self):
         server, registered = _make_registered_handlers()
@@ -748,72 +680,51 @@ class TestNoneParamsGuards:
 
 
 # ---------------------------------------------------------------------------
-# pygls converter monkey-patch (_fixed_params_hook)
+# Messages without ``params``, through the real server
 # ---------------------------------------------------------------------------
 
 
-class TestFixedParamsHook:
-    """Verify the pygls monkey-patch handles optional JSON-RPC params."""
+@pytest.fixture(scope="module")
+def replies(tmp_path_factory):
+    """What the real server answers, by request id, and its log.
 
-    def test_missing_params_injects_none(self):
-        """When 'params' key is absent, hook should set params=None."""
-        from ivy_lsp.__main__ import _fixed_params_hook
+    pygls's own structure hook refuses a custom message that omits ``params``, which
+    JSON-RPC 2.0 allows. The server the entry point builds takes it.
+    """
+    test_file = {"textDocument": {"uri": "file:///workspace/test.ivy"}}
+    messages: list[dict] = [
+        {"method": "ivy/activeDocumentChanged"},
+        {"id": 1, "method": "ivy/setActiveTest"},
+        {"id": 2, "method": "ivy/setActiveTest", "params": None},
+        {"id": 3, "method": "ivy/compile", "params": test_file},
+    ]
+    _returncode, files, _pid = run_lsp_child(
+        tmp_path_factory.mktemp("messages"),
+        hold="serve",
+        stdin_bytes=b"".join(framed({"jsonrpc": "2.0", **m}) for m in messages),
+        until_reply_to=3,
+        sig=signal.SIGTERM,
+    )
+    return replies_of(files), files["log"].read_text()
 
-        calls = []
 
-        def fake_cls(**kwargs):
-            calls.append(kwargs)
-            return kwargs
+class TestMessagesWithoutParams:
+    """A custom message's ``params`` may be absent, null or an object."""
 
-        obj = {"jsonrpc": "2.0", "id": 1, "method": "ivy/listTests"}
-        result = _fixed_params_hook(obj, fake_cls)
-        assert result["params"] is None
-
-    def test_present_params_dict_converted(self):
-        """When 'params' key is present with a dict, hook should convert it."""
-        from ivy_lsp.__main__ import _fixed_params_hook
-
-        calls = []
-
-        def fake_cls(**kwargs):
-            calls.append(kwargs)
-            return kwargs
-
-        obj = {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "ivy/setActiveTest",
-            "params": {"testFile": "/workspace/test.ivy"},
+    @pytest.mark.parametrize("request_id", [1, 2], ids=["absent", "null"])
+    def test_a_request_without_params_reaches_its_handler(self, replies, request_id):
+        answers, _log = replies
+        assert answers.get(request_id, {}).get("result") == {
+            "success": False,
+            "error": "No params provided",
         }
-        result = _fixed_params_hook(obj, fake_cls)
-        # _dict_to_object converts dicts to namedtuples
-        assert hasattr(result["params"], "testFile")
-        assert result["params"].testFile == "/workspace/test.ivy"
 
-    def test_null_params_stays_none(self):
-        """When 'params' key is present but None, hook should keep it None."""
-        from ivy_lsp.__main__ import _fixed_params_hook
+    def test_a_request_with_params_hands_them_over_as_objects(self, replies):
+        """The handler reads ``params.textDocument.uri`` before anything else."""
+        answers, _log = replies
+        assert "result" in answers[3], answers[3]
 
-        def fake_cls(**kwargs):
-            return kwargs
-
-        obj = {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "ivy/listTests",
-            "params": None,
-        }
-        result = _fixed_params_hook(obj, fake_cls)
-        assert result["params"] is None
-
-    def test_patch_function_registers_hooks(self):
-        """_patch_pygls_converter should register hooks on the converter."""
-        from ivy_lsp.__main__ import _patch_pygls_converter
-
-        mock_server = MagicMock()
-        mock_converter = MagicMock()
-        mock_server.protocol._converter = mock_converter
-
-        _patch_pygls_converter(mock_server)
-
-        assert mock_converter.register_structure_hook.call_count == 2
+    def test_a_notification_without_params_is_taken(self, replies):
+        _answers, log = replies
+        errors = [ln for ln in log.splitlines() if " ERROR: " in ln]
+        assert [ln for ln in errors if " pygls." in ln] == []

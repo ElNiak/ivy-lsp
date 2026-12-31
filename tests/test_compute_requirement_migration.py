@@ -4,15 +4,9 @@ Verifies each returned item uses registry-validated codes.
 """
 
 import os
-import sys
-from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
-
-IVY_ROOT = Path(__file__).resolve().parent.parent
-if str(IVY_ROOT) not in sys.path:
-    sys.path.insert(0, str(IVY_ROOT))
 
 from ivy_lsp.core.analysis.requirement_graph import (
     EdgeType,
@@ -86,13 +80,13 @@ class TestReturnType:
                 kind="require",
                 formula_text=f"connected(X{i},Y{i})",
                 line=i,
-                col=0,
+                start_col=0,
                 file=f,
                 monitor_action="foo.step",
                 mixin_kind="before",
             )
             graph.add_requirement(req)
-            graph.add_edge(req.id, EdgeType.READS, "connected")
+            graph.add_edge(req.id, EdgeType.READS, "/connected")
 
         indexer = _make_indexer_with_graph(graph)
         source = "#lang ivy1.7\n    relation connected(X:cid, Y:cid)\n"
@@ -117,7 +111,7 @@ class TestReturnType:
             kind="require",
             formula_text="x > 0",
             line=5,
-            col=0,
+            start_col=0,
             file=other_file,
             monitor_action="foo.step",
             mixin_kind="before",
@@ -157,7 +151,7 @@ class TestRelatedLocationShape:
             kind="require",
             formula_text="cond",
             line=2,
-            col=0,
+            start_col=0,
             file=other_file,
             monitor_action="foo.step",
             mixin_kind="before",
@@ -189,7 +183,7 @@ class TestRelatedLocationShape:
 
 
 class TestCanonicalCodes:
-    """Spot-check that the three emitted codes are exactly the expected canonical ones."""
+    """Spot-check that the three emitted codes are exactly the canonical ones."""
 
     def test_nomonitor_code_value(self, tmp_path):
         graph = RequirementGraph()
@@ -198,9 +192,11 @@ class TestCanonicalCodes:
         diags = compute_requirement_diagnostics(
             source=source, filepath=str(tmp_path / "x.ivy"), indexer=indexer
         )
-        action_diags = [d for d in diags if "no before/after" in d.message]
+        action_diags = [d for d in diags if d.code == "ivy.action.noMonitor"]
         assert len(action_diags) >= 1
-        assert action_diags[0].code == "ivy.action.noMonitor"
+        assert action_diags[0].message == (
+            "Action 'unguarded' has no requirement in scope"
+        )
 
     def test_high_impact_code_value(self, tmp_path):
         filepath = str(tmp_path / "x.ivy")
@@ -212,13 +208,13 @@ class TestCanonicalCodes:
                 kind="require",
                 formula_text="st(X)",
                 line=i,
-                col=0,
+                start_col=0,
                 file=f,
                 monitor_action="foo.step",
                 mixin_kind="before",
             )
             graph.add_requirement(req)
-            graph.add_edge(req.id, EdgeType.READS, "st")
+            graph.add_edge(req.id, EdgeType.READS, "/st")
         indexer = _make_indexer_with_graph(graph)
         source = "#lang ivy1.7\n    relation st(X:t)\n"
         diags = compute_requirement_diagnostics(
@@ -237,7 +233,7 @@ class TestCanonicalCodes:
             kind="require",
             formula_text="true",
             line=1,
-            col=0,
+            start_col=0,
             file=other_file,
             monitor_action="foo.step",
             mixin_kind="before",
@@ -287,13 +283,13 @@ class TestRangePrecision:
                 kind="require",
                 formula_text="st(X)",
                 line=i,
-                col=0,
+                start_col=0,
                 file=f,
                 monitor_action="foo.step",
                 mixin_kind="before",
             )
             graph.add_requirement(req)
-            graph.add_edge(req.id, EdgeType.READS, "st")
+            graph.add_edge(req.id, EdgeType.READS, "/st")
         indexer = _make_indexer_with_graph(graph)
         # Line 1 = "    relation st(X:t)"; "st" starts at column 13.
         source = "#lang ivy1.7\n    relation st(X:t)\n"
@@ -314,7 +310,7 @@ class TestRangePrecision:
             kind="require",
             formula_text="true",
             line=1,
-            col=0,
+            start_col=0,
             file=other_file,
             monitor_action="foo.step",
             mixin_kind="before",

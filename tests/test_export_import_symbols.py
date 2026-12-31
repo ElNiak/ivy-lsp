@@ -6,8 +6,6 @@ from unittest.mock import patch
 
 from lsprotocol.types import SymbolKind
 
-from ivy_lsp.core.parsing.symbols import IvySymbol
-
 # ---------------------------------------------------------------------------
 # Fake AST types for mocking ivy.ivy_ast
 # ---------------------------------------------------------------------------
@@ -41,10 +39,13 @@ class _Sentinel:
     """Type that no fake decl is an instance of.
 
     Used for all non-export/import decl types so isinstance checks
-    in _convert_decl fall through to the export/import handlers.
+    in _convert_decl fall through to the export/import handlers. An
+    instance stands for every one of those types at once, so it carries
+    the ``args`` every Ivy AST node has (``ivy_ast.Decl.__init__``): none,
+    as a declaration with nothing in it.
     """
 
-    pass
+    args = ()
 
 
 def _make_lineno(line_1based: int) -> SimpleNamespace:

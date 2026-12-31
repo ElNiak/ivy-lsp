@@ -1,16 +1,10 @@
 """Tests for code lens feature (ivy_lsp.lsp.ui.code_lens)."""
 
 import os
-import sys
-from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
 from lsprotocol import types as lsp
-
-IVY_ROOT = Path(__file__).resolve().parent.parent
-if str(IVY_ROOT) not in sys.path:
-    sys.path.insert(0, str(IVY_ROOT))
 
 from ivy_lsp.core.analysis.requirement_graph import (
     EdgeType,
@@ -18,6 +12,7 @@ from ivy_lsp.core.analysis.requirement_graph import (
     RequirementGraph,
     RequirementNode,
     StateVarNode,
+    node_id,
 )
 from ivy_lsp.lsp.ui.code_lens import compute_code_lenses
 
@@ -82,13 +77,13 @@ class TestMonitorLenses:
             kind="require",
             formula_text="x ~= x",
             line=1,
-            col=0,
+            start_col=0,
             file=filepath,
             monitor_action="foo.step",
             mixin_kind="before",
         )
         graph.add_requirement(req)
-        graph.add_edge(req.id, EdgeType.CONSTRAINS, "foo.step")
+        graph.add_edge(req.id, EdgeType.CONSTRAINS, "/foo.step")
 
         indexer = _make_indexer(graph=graph)
         source = "before foo.step {\n    require x ~= x;\n}\n"
@@ -110,13 +105,13 @@ class TestMonitorLenses:
             kind="ensure",
             formula_text="true",
             line=2,
-            col=0,
+            start_col=0,
             file=filepath,
             monitor_action="foo.step",
             mixin_kind="after",
         )
         graph.add_requirement(req)
-        graph.add_edge(req.id, EdgeType.CONSTRAINS, "foo.step")
+        graph.add_edge(req.id, EdgeType.CONSTRAINS, "/foo.step")
 
         indexer = _make_indexer(graph=graph)
         source = "after foo.step {\n    ensure true;\n}\n"
@@ -135,22 +130,23 @@ class TestMonitorLenses:
             kind="require",
             formula_text="connected(X,Y)",
             line=1,
-            col=0,
+            start_col=0,
             file=filepath,
             monitor_action="foo.step",
             mixin_kind="before",
         )
         graph.add_requirement(req)
-        graph.add_edge(req.id, EdgeType.CONSTRAINS, "foo.step")
-        graph.add_edge(req.id, EdgeType.READS, "connected")
+        graph.add_edge(req.id, EdgeType.CONSTRAINS, "/foo.step")
+        graph.add_edge(req.id, EdgeType.READS, "/connected")
 
         sv = StateVarNode(
-            id="connected",
+            id="/connected",
             name="connected",
             qualified_name="connected",
             file=filepath,
             line=0,
             is_relation=True,
+            protocol="",
         )
         graph.add_state_var(sv)
 
@@ -173,16 +169,19 @@ class TestMonitorLenses:
                 kind="require",
                 formula_text="true",
                 line=0,
-                col=0,
+                start_col=0,
                 file=filepath,
                 monitor_action=action,
                 mixin_kind="before",
             )
             graph.add_requirement(req)
-            graph.add_edge(req.id, EdgeType.CONSTRAINS, action)
+            graph.add_edge(req.id, EdgeType.CONSTRAINS, node_id("", action))
 
         indexer = _make_indexer(graph=graph)
-        source = "before foo.step {\n    require true;\n}\nbefore bar.step {\n    require true;\n}\n"
+        source = (
+            "before foo.step {\n    require true;\n}\n"
+            "before bar.step {\n    require true;\n}\n"
+        )
         lenses = compute_code_lenses(indexer, filepath, source)
 
         assert len(lenses) == 2
@@ -197,12 +196,13 @@ class TestStateVarLenses:
         graph = RequirementGraph()
 
         sv = StateVarNode(
-            id="connected",
+            id="/connected",
             name="connected",
             qualified_name="connected",
             file=filepath,
             line=0,
             is_relation=True,
+            protocol="",
         )
         graph.add_state_var(sv)
 
@@ -211,7 +211,7 @@ class TestStateVarLenses:
             kind="require",
             formula_text="connected(X,Y)",
             line=5,
-            col=0,
+            start_col=0,
             file=filepath,
             monitor_action="foo.step",
             mixin_kind="before",
@@ -221,15 +221,15 @@ class TestStateVarLenses:
             kind="ensure",
             formula_text="connected(A,B)",
             line=10,
-            col=0,
+            start_col=0,
             file="/other/file.ivy",
             monitor_action="bar.step",
             mixin_kind="after",
         )
         graph.add_requirement(req1)
         graph.add_requirement(req2)
-        graph.add_edge(req1.id, EdgeType.READS, "connected")
-        graph.add_edge(req2.id, EdgeType.READS, "connected")
+        graph.add_edge(req1.id, EdgeType.READS, "/connected")
+        graph.add_edge(req2.id, EdgeType.READS, "/connected")
 
         indexer = _make_indexer(graph=graph)
         source = "relation connected(X:cid, Y:cid)\n"
@@ -247,12 +247,13 @@ class TestStateVarLenses:
         graph = RequirementGraph()
 
         sv = StateVarNode(
-            id="lonely",
+            id="/lonely",
             name="lonely",
             qualified_name="lonely",
             file=filepath,
             line=0,
             is_relation=True,
+            protocol="",
         )
         graph.add_state_var(sv)
 
@@ -271,13 +272,13 @@ class TestStateVarLenses:
             kind="require",
             formula_text="count > 0",
             line=5,
-            col=0,
+            start_col=0,
             file=filepath,
             monitor_action="foo.step",
             mixin_kind="before",
         )
         graph.add_requirement(req)
-        graph.add_edge(req.id, EdgeType.READS, "count")
+        graph.add_edge(req.id, EdgeType.READS, "/count")
 
         indexer = _make_indexer(graph=graph)
         source = "function count(X:t) : nat\n"
@@ -297,12 +298,13 @@ class TestPropertyLenses:
 
         # State variable that both property and requirement read
         sv = StateVarNode(
-            id="r",
+            id="/r",
             name="r",
             qualified_name="r",
             file=filepath,
             line=0,
             is_relation=True,
+            protocol="",
         )
         graph.add_state_var(sv)
 
@@ -315,7 +317,7 @@ class TestPropertyLenses:
             line=0,
         )
         graph.add_property(prop)
-        graph.add_edge(prop.id, EdgeType.READS, "r")
+        graph.add_edge(prop.id, EdgeType.READS, "/r")
 
         # A requirement also reads "r"
         req = RequirementNode(
@@ -323,13 +325,13 @@ class TestPropertyLenses:
             kind="require",
             formula_text="r(A,B)",
             line=5,
-            col=0,
+            start_col=0,
             file=filepath,
             monitor_action="foo.step",
             mixin_kind="before",
         )
         graph.add_requirement(req)
-        graph.add_edge(req.id, EdgeType.READS, "r")
+        graph.add_edge(req.id, EdgeType.READS, "/r")
 
         indexer = _make_indexer(graph=graph)
         source = "axiom [sym] r(X,Y) -> r(Y,X)\n"
@@ -366,12 +368,13 @@ class TestPropertyLenses:
 
         # State variable shared by property and requirement
         sv = StateVarNode(
-            id="connected",
+            id="/connected",
             name="connected",
             qualified_name="connected",
             file=filepath,
             line=0,
             is_relation=True,
+            protocol="",
         )
         graph.add_state_var(sv)
 
@@ -384,20 +387,20 @@ class TestPropertyLenses:
             line=0,
         )
         graph.add_property(prop)
-        graph.add_edge(prop.id, EdgeType.READS, "connected")
+        graph.add_edge(prop.id, EdgeType.READS, "/connected")
 
         req = RequirementNode(
             id=f"{filepath}:10",
             kind="require",
             formula_text="connected(A,B)",
             line=10,
-            col=0,
+            start_col=0,
             file=filepath,
             monitor_action="foo.step",
             mixin_kind="before",
         )
         graph.add_requirement(req)
-        graph.add_edge(req.id, EdgeType.READS, "connected")
+        graph.add_edge(req.id, EdgeType.READS, "/connected")
 
         indexer = _make_indexer(graph=graph)
         source = "invariant [inv1] connected(X,Y) -> connected(Y,X)\n"
@@ -421,7 +424,7 @@ class TestIncludeLenses:
             kind="require",
             formula_text="x > 0",
             line=5,
-            col=0,
+            start_col=0,
             file=other_file,
             monitor_action="foo.step",
             mixin_kind="before",
@@ -474,7 +477,7 @@ class TestIncludeLenses:
             kind="require",
             formula_text="true",
             line=1,
-            col=0,
+            start_col=0,
             file="/other.ivy",
             monitor_action="foo.step",
             mixin_kind="before",
@@ -486,7 +489,7 @@ class TestIncludeLenses:
         lenses = compute_code_lenses(indexer, filepath, source)
         # No include lenses because include_graph is None
         include_lenses = [
-            l for l in lenses if "brings" in (l.command.title or "").lower()
+            lens for lens in lenses if "brings" in (lens.command.title or "").lower()
         ]
         assert len(include_lenses) == 0
 
@@ -504,7 +507,7 @@ class TestIncludeLenses:
                 kind="require",
                 formula_text=f"cond_{i}",
                 line=i,
-                col=0,
+                start_col=0,
                 file=types_file,
                 monitor_action="foo.step",
                 mixin_kind="before",
@@ -517,7 +520,7 @@ class TestIncludeLenses:
             kind="require",
             formula_text="util_cond",
             line=0,
-            col=0,
+            start_col=0,
             file=utils_file,
             monitor_action="bar.step",
             mixin_kind="before",
@@ -539,7 +542,9 @@ class TestIncludeLenses:
         source = "include types\ninclude utils\n"
         lenses = compute_code_lenses(indexer, filepath, source)
 
-        include_lenses = [l for l in lenses if "brings" in l.command.title.lower()]
+        include_lenses = [
+            lens for lens in lenses if "brings" in lens.command.title.lower()
+        ]
         assert len(include_lenses) == 2
         # First include (types) shows 3, second (utils) shows 1
         assert "3" in include_lenses[0].command.title
@@ -561,7 +566,7 @@ class TestIncludeLenses:
         lenses = compute_code_lenses(indexer, filepath, source)
 
         include_lenses = [
-            l for l in lenses if "brings" in (l.command.title or "").lower()
+            lens for lens in lenses if "brings" in (lens.command.title or "").lower()
         ]
         assert len(include_lenses) == 0
 
@@ -576,7 +581,7 @@ class TestIncludeLenses:
             kind="require",
             formula_text="x > 0",
             line=0,
-            col=0,
+            start_col=0,
             file=other_file,
             monitor_action="foo.step",
             mixin_kind="before",
@@ -591,7 +596,7 @@ class TestIncludeLenses:
         lenses = compute_code_lenses(indexer, filepath, source)
 
         include_lenses = [
-            l for l in lenses if "brings" in (l.command.title or "").lower()
+            lens for lens in lenses if "brings" in (lens.command.title or "").lower()
         ]
         assert len(include_lenses) == 0
 
@@ -608,7 +613,7 @@ class TestIncludeLenses:
             kind="require",
             formula_text="t > 0",
             line=0,
-            col=0,
+            start_col=0,
             file=types_file,
             monitor_action="foo.step",
             mixin_kind="before",
@@ -622,7 +627,7 @@ class TestIncludeLenses:
                 kind="require",
                 formula_text=f"base_{i}",
                 line=i,
-                col=0,
+                start_col=0,
                 file=base_file,
                 monitor_action="bar.step",
                 mixin_kind="before",
@@ -641,7 +646,9 @@ class TestIncludeLenses:
         source = "include types\n"
         lenses = compute_code_lenses(indexer, filepath, source)
 
-        include_lenses = [l for l in lenses if "brings" in l.command.title.lower()]
+        include_lenses = [
+            lens for lens in lenses if "brings" in lens.command.title.lower()
+        ]
         assert len(include_lenses) == 1
         assert "3" in include_lenses[0].command.title  # 1 own + 2 transitive
 
@@ -659,7 +666,7 @@ class TestIncludeLenses:
             kind="require",
             formula_text="t > 0",
             line=0,
-            col=0,
+            start_col=0,
             file=types_file,
             monitor_action="foo.step",
             mixin_kind="before",
@@ -672,7 +679,7 @@ class TestIncludeLenses:
             kind="require",
             formula_text="u > 0",
             line=0,
-            col=0,
+            start_col=0,
             file=utils_file,
             monitor_action="bar.step",
             mixin_kind="before",
@@ -686,7 +693,7 @@ class TestIncludeLenses:
                 kind="require",
                 formula_text=f"base_{i}",
                 line=i,
-                col=0,
+                start_col=0,
                 file=base_file,
                 monitor_action="baz.step",
                 mixin_kind="before",
@@ -712,7 +719,9 @@ class TestIncludeLenses:
         source = "include types\ninclude utils\n"
         lenses = compute_code_lenses(indexer, filepath, source)
 
-        include_lenses = [l for l in lenses if "brings" in l.command.title.lower()]
+        include_lenses = [
+            lens for lens in lenses if "brings" in lens.command.title.lower()
+        ]
         assert len(include_lenses) == 2
         # types claims: own (1) + base (2) = 3
         assert "3" in include_lenses[0].command.title
@@ -733,13 +742,13 @@ class TestLensRange:
             kind="require",
             formula_text="true",
             line=3,
-            col=0,
+            start_col=0,
             file=filepath,
             monitor_action="foo.step",
             mixin_kind="before",
         )
         graph.add_requirement(req)
-        graph.add_edge(req.id, EdgeType.CONSTRAINS, "foo.step")
+        graph.add_edge(req.id, EdgeType.CONSTRAINS, "/foo.step")
 
         indexer = _make_indexer(graph=graph)
         # The 'before' is on line 2 (0-indexed)
@@ -763,7 +772,7 @@ class TestClickableCodeLenses:
             kind="require",
             formula_text="x > 0",
             line=1,
-            col=0,
+            start_col=0,
             file=filepath,
             monitor_action="send",
             mixin_kind="before",
@@ -789,7 +798,7 @@ class TestClickableCodeLenses:
             kind="require",
             formula_text="x > 0",
             line=1,
-            col=0,
+            start_col=0,
             file=filepath,
             monitor_action="send",
             mixin_kind="before",
@@ -815,13 +824,13 @@ class TestClickableCodeLenses:
             kind="require",
             formula_text="connected(X,Y)",
             line=5,
-            col=0,
+            start_col=0,
             file=filepath,
             monitor_action="foo.step",
             mixin_kind="before",
         )
         graph.add_requirement(req)
-        graph.add_edge(req.id, EdgeType.READS, "connected")
+        graph.add_edge(req.id, EdgeType.READS, "/connected")
 
         indexer = _make_indexer(graph=graph)
         source = "relation connected(X:cid, Y:cid)\n"
@@ -859,7 +868,7 @@ class TestRegisterHandler:
     async def test_code_lens_disabled_returns_empty(self):
         server, handler = self._make_server_and_handler()
         assert handler is not None
-        server._code_lens_enabled = False
+        server.code_lens_enabled = False
         params = MagicMock()
         result = await handler(params)
         assert result == []
@@ -867,7 +876,7 @@ class TestRegisterHandler:
     @pytest.mark.asyncio
     async def test_no_indexer_returns_empty(self):
         server, handler = self._make_server_and_handler()
-        server._code_lens_enabled = True
+        server.code_lens_enabled = True
         server.indexer = None
         params = MagicMock()
         params.text_document.uri = "file:///test.ivy"
@@ -887,12 +896,11 @@ class TestComputeCodeLensesErrorPaths:
     """
 
     def test_attribute_error_propagates(self):
-        """AttributeError from graph propagates (handler will catch it)."""
+        """AttributeError from the graph's copy propagates (handler will catch it)."""
         indexer = MagicMock()
         indexer.requirement_graph = MagicMock()
-        indexer.requirement_graph.get_requirements_for_action.side_effect = (
-            AttributeError("bad attr")
-        )
+        copy = indexer.requirement_graph.snapshot.return_value
+        copy.get_requirements_for_action.side_effect = AttributeError("bad attr")
         indexer.include_graph = None
         indexer.resolver = None
 

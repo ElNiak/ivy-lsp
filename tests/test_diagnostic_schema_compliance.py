@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 from typing import List
 
+import ivy  # noqa: F401
 import pytest
 from lsprotocol import types as lsp
 
@@ -37,7 +38,7 @@ _VALID_SEVERITIES = frozenset(
 def _drive_pipeline(filepath: Path) -> List[lsp.Diagnostic]:
     """Run the structural diagnostic pipeline on *filepath*.
 
-    Mirrors the call shape used by test_task_3_2_diagnostics.py: parser=None
+    Mirrors the call shape used by test_diagnostics_compute_and_publish.py: parser=None
     triggers structural-only checks which cover check_structural_issues()
     and its sub-checks without requiring a live IvyParserWrapper.
     """
@@ -63,13 +64,7 @@ def _drive_full_pipeline(filepath: Path) -> List[lsp.Diagnostic]:
     nodes — must use os.path.realpath. Otherwise the cluster filters
     (e.g. coverage_hints' ``action_node.file != filepath`` check) drop
     every diagnostic and the test silently undercovers.
-
-    Skips when the ``ivy`` package isn't installed (required by the
-    parser); mirrors the behavior of the ``minip_indexer`` fixture in
-    conftest.py.
     """
-    pytest.importorskip("ivy")
-
     from ivy_lsp.core.indexer.include_resolver import IncludeResolver
     from ivy_lsp.core.indexer.workspace_indexer import WorkspaceIndexer
     from ivy_lsp.core.parsing.parser_session import IvyParserWrapper
@@ -85,7 +80,7 @@ def _drive_full_pipeline(filepath: Path) -> List[lsp.Diagnostic]:
     indexer = WorkspaceIndexer(str(workspace), parser, resolver)
     indexer.index_workspace()
 
-    # Seed the SemanticModel with an annotation pointing at the bracket-tagged
+    # Seed the SemanticModel with an annotation pointing at the RFC-tagged
     # require line (orphan tag — the requirement we register has a different ID).
     # The orphan-tag check at compute_semantic_diagnostics filters annotations
     # by file == abs_path, so the file field MUST match the realpath.
@@ -316,7 +311,8 @@ def test_all_clusters_have_lsp_schema_fields(tmp_path: Path):
 # ---------------------------------------------------------------------------
 
 # Representative (code, severity, severity-string, source) tuples covering
-# the five Phase 1.5 MCP emit sites. The wire-shape test below uses these
+# four MCP emit sites and a Language Server hint. The wire-shape test below
+# uses these
 # to pin the to_mcp_dict() contract; emit-site coverage is enforced
 # separately in tests/test_diagnostic_registry_completeness.py.
 _MCP_WIRE_SHAPE_CASES: list[tuple[str, lsp.DiagnosticSeverity, str, str]] = [
@@ -328,7 +324,7 @@ _MCP_WIRE_SHAPE_CASES: list[tuple[str, lsp.DiagnosticSeverity, str, str]] = [
         "ivy-lsp-semantic",
     ),
     (
-        "ivy.rfc.missingBracketTag",
+        "ivy.include.shadowDeclaration",
         lsp.DiagnosticSeverity.Hint,
         "hint",
         "ivy-lsp-semantic",

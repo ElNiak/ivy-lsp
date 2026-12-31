@@ -13,28 +13,37 @@ from typing import TYPE_CHECKING, Optional, Tuple
 
 from lsprotocol import types as lsp
 
+from ivy_lsp.core.environment import record_ivy_install
+from ivy_lsp.core.workspace.active_workspace import (
+    selection_at_start,
+    selection_summary,
+)
 from ivy_lsp.infra.config import get_config
 from ivy_lsp.infra.observability import (
     LogCategory,
     LogEvent,
     StructuredLogAdapter,
+    get_logger,
     timed_phase,
 )
-from ivy_lsp.infra.utils import uri_to_path
+from ivy_lsp.infra.observability.session import pinned_session_id
+from ivy_lsp.infra.utils import path_as_written
 from ivy_lsp.lsp.lsp_log_handler import LspLogHandler
 
 if TYPE_CHECKING:
     from pygls.lsp.server import LanguageServer as _LS
 
+    from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel
     from ivy_lsp.core.indexer.include_resolver import IncludeResolver
     from ivy_lsp.lsp._protocols import IvyServerHost
 
-    class _SetupBase(IvyServerHost, _LS): ...  # type: ignore[misc]
+    class _SetupBase(IvyServerHost, _LS):  # type: ignore[misc]
+        ...
 
 else:
     _SetupBase = object
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 slog = StructuredLogAdapter(logger, {})
 
 
@@ -78,7 +87,7 @@ class ServerSetupMixin(_SetupBase):
 
         ws_folders = self.workspace.folders
         if ws_folders:
-            ws_root = uri_to_path(list(ws_folders.values())[0].uri)
+            ws_root = path_as_written(list(ws_folders.values())[0].uri)
         else:
             ws_root = os.getcwd()
 
@@ -104,31 +113,20 @@ class ServerSetupMixin(_SetupBase):
                 ),
             )
 
-        # Load active workspace state with RF-5 tiebreak logic.
-        # workspace_config comes from the WorkspaceContext that was just loaded;
-        # protocol_id is set when a .ivyworkspace marker declares one.
+        # This session's own selection, else the starting workspace; the
+        # session is the one this process pinned at its start.
         try:
-            _ws_cfg = getattr(self._workspace_context, "workspace_config", None)
-            _detected_protocol_id = (
-                getattr(_ws_cfg, "protocol_id", None) if _ws_cfg is not None else None
-            )
-            _state_file = os.path.join(
-                self._workspace_context.workspace_root,
-                ".ivy-workspace-state.json",
-            )
             if hasattr(self._workspace_context, "load_active_workspace"):
-                self._workspace_context.load_active_workspace(
-                    _state_file,
-                    detected_protocol_id=_detected_protocol_id,
-                )
-                logger.debug(
-                    "Active workspace loaded: set=%s, group=%s, set_by=%s",
-                    self._workspace_context.active_workspace.is_set(),
-                    self._workspace_context.active_workspace.active_group,
-                    self._workspace_context.active_workspace.set_by,
+                session_id = pinned_session_id()
+                self._workspace_context.load_active_workspace(session_id)
+                logger.info(
+                    "%s",
+                    selection_at_start(
+                        self._workspace_context.active_workspace, session_id
+                    ),
                 )
         except Exception:
-            logger.debug(
+            logger.warning(
                 "load_active_workspace failed; proceeding with cleared state",
                 exc_info=True,
             )
@@ -141,8 +139,16 @@ class ServerSetupMixin(_SetupBase):
             channel="lsp",
         ):
             resolver, ws_root = self._create_resolver(ws_root)
+        # Which Ivy this process imported, against the detected root (never
+        # raises; warns on mismatch). Before the early return, so a failed
+        # resolver still leaves a record.
+        record_ivy_install("lsp", workspace_root=ws_root)
         if resolver is None:
             return
+
+        # Before the offline-index thread, the parser and the indexer: every
+        # start-up pass asks the resolver which files are the workspace's.
+        self._apply_restored_workspace(resolver)
 
         with timed_phase(
             logger,
@@ -169,7 +175,7 @@ class ServerSetupMixin(_SetupBase):
             else:
                 logger.warning("Parsing tier: 3 (regex) — Tier 1/2 unavailable")
         except Exception:
-            logger.debug("Tier probe failed", exc_info=True)
+            logger.warning("Tier probe failed", exc_info=True)
 
         # Signal parser readiness — documentSymbol can start serving symbols.
         self._parser_ready_event.set()
@@ -203,6 +209,70 @@ class ServerSetupMixin(_SetupBase):
             channel="lsp",
         ):
             self._setup_analysis_pipeline()
+
+    def _apply_restored_workspace(self, resolver: "IncludeResolver") -> None:
+        """Give *resolver* the workspace selection this server restored.
+
+        The start-up passes take their file lists from the resolver's filtered
+        discovery, so a selection that stays in the workspace context alone
+        narrows nothing. The selection is read from the context, wherever it
+        was restored from. One that matches no file is applied all the same:
+        the passes then cover nothing, and a warning says why.
+
+        The step is a start-up phase whose end row names the selection
+        (ivy-lsp-performance 04, R4's G16).
+
+        Args:
+            resolver: The include resolver the indexer will be built on.
+        """
+        context = getattr(self, "_workspace_context", None)
+        with timed_phase(
+            logger,
+            category=LogCategory.MILESTONE,
+            phase="setup",
+            name="apply_restored_workspace",
+            channel="lsp",
+        ) as phase:
+            phase.fields["active_workspace"] = selection_summary(
+                getattr(context, "active_workspace", None)
+            )
+            if context is None:
+                return
+            selection = context.active_workspace
+            if not selection.is_set():
+                return
+            resolver.set_active_workspace(selection.active_layers)
+            selected = len(resolver.find_all_ivy_files(filter_active=True))
+            total = len(resolver.find_all_ivy_files())
+            layers = sorted(selection.active_layers)
+            if selected == 0:
+                logger.warning(
+                    "Active workspace %s (layers %s) matches no .ivy file under %s; "
+                    "the start-up passes cover nothing until the selection is changed",
+                    selection.active_group,
+                    layers,
+                    context.workspace_root,
+                )
+                return
+            slog.info(
+                "Active workspace at start: %s (layers %s), %d of %d workspace files",
+                selection.active_group,
+                layers,
+                selected,
+                total,
+                extra={
+                    "event": LogEvent(
+                        LogCategory.MILESTONE,
+                        "active_workspace",
+                        {
+                            "group": selection.active_group,
+                            "layers": layers,
+                            "files": selected,
+                            "workspace_files": total,
+                        },
+                    )
+                },
+            )
 
     def _load_offline_indexes_background(self) -> None:
         """Load offline protocol indexes in a background thread."""
@@ -382,7 +452,10 @@ class ServerSetupMixin(_SetupBase):
 
             from ivy_lsp.core.parsing.parser_session import IvyParserWrapper
 
-            self._parser = IvyParserWrapper(resolve_callback=resolver.resolve)
+            self._parser = IvyParserWrapper(
+                resolve_callback=resolver.resolve,
+                stdlib_resolve_callback=resolver.resolve_stdlib,
+            )
             self._full_mode = True
             slog.info(
                 "Full parser available (z3 found)",
@@ -417,16 +490,19 @@ class ServerSetupMixin(_SetupBase):
         """
         from ivy_lsp.core.indexer.workspace_indexer import WorkspaceIndexer
 
-        progress_cb = self._make_progress_callback(
+        progress_cb = self.make_progress_callback(
             "Ivy Deep Index",
             "Parsing {total} test files...",
             "Indexed {total} test files",
         )
+        settings = get_config()
         try:
             self._indexer = WorkspaceIndexer(
                 ws_root,
                 self._parser,
                 resolver,
+                persistent_cache=settings.persistent_cache,
+                cache_dir=settings.cache_dir,
                 progress_callback=progress_cb,
                 done_callback=self._start_bulk_analysis,
             )
@@ -445,22 +521,44 @@ class ServerSetupMixin(_SetupBase):
             index_start = time.time()
 
             ws_ctx = getattr(self, "_workspace_context", None)
-            if ws_ctx is not None and ws_ctx.has_index():
-                self._prepopulate_from_offline_index(ws_ctx)
+            stored_graph = self._stored_start_graph(ws_ctx, ws_root)
+            if stored_graph is not None:
+                self._prepopulate_from_offline_index(ws_ctx, stored_graph)
             else:
                 self._indexer.index_workspace()
 
             index_duration = time.time() - index_start
             self.state_tracker.set_indexed(index_duration)
-            n_files = len(self._indexer._cache._cache) if self._indexer._cache else 0  # type: ignore[attr-defined]
-            if n_files == 0:
-                # Offline index pre-population bypasses the file cache;
-                # fall back to progress-tracked file count.
-                n_files = len(self._indexer._deep_index_progress.file_statuses)
+            # Files the scan (or the offline pre-population) marked shallow-
+            # indexed. Not the file cache's length: that is an LRU capped at
+            # 500 entries, which made every 646-file workspace read "Indexed
+            # 500 of 646" (Statusline Repair map, ticket 21).
+            n_files = sum(
+                1
+                for status in self._indexer.get_deep_index_progress()[
+                    "file_statuses"
+                ].values()
+                if status.shallow_indexed
+            )
             n_symbols = sum(1 for _ in self._indexer.lookup_all_symbols())
+            # Report coverage, not just volume: "Indexed N files" reads as
+            # complete even when the workspace holds many more.  The resolver
+            # already knows the discoverable set (a dict-keys read once layered
+            # staging is built), so the shortfall costs nothing to surface.
+            # The set counted is the one the scan covers: every file with no
+            # workspace active, otherwise the active workspace's own files and
+            # what its entry points include.
+            n_discovered = n_files
+            _resolver = getattr(self._indexer, "resolver", None)
+            if _resolver is not None:
+                try:
+                    n_discovered = max(n_files, len(self._indexer.covered_files()))
+                except Exception:
+                    logger.warning("Could not count discoverable files", exc_info=True)
             slog.info(
-                "Indexed %d files, %d symbols",
+                "Indexed %d of %d files, %d symbols",
                 n_files,
+                n_discovered,
                 n_symbols,
                 extra={
                     "event": LogEvent(
@@ -468,18 +566,36 @@ class ServerSetupMixin(_SetupBase):
                         "indexing",
                         {
                             "files": n_files,
+                            "discovered": n_discovered,
                             "symbols": n_symbols,
                             "duration_s": round(index_duration, 3),
                         },
                     )
                 },
             )
+            if n_discovered > n_files:
+                # Discovered files that neither the scan nor the offline
+                # pre-population marked shallow-indexed: an unreadable file
+                # (the scan warns about each one), or one outside every
+                # offline index. Reported without claiming which. Until
+                # ticket 21 this fired on every start, because n_files read
+                # the 500-entry file cache.
+                logger.info(
+                    "Indexed file count (%d) is below the %d discoverable "
+                    ".ivy files (%d unaccounted for)",
+                    n_files,
+                    n_discovered,
+                    n_discovered - n_files,
+                )
             # Explicit notification bypasses the log-handler rate limiter
             # so clients always see this milestone in the Output channel.
             self.window_log_message(
                 lsp.LogMessageParams(
                     type=lsp.MessageType.Info,
-                    message=f"Indexed {n_files} files, {n_symbols} symbols",
+                    message=(
+                        f"Indexed {n_files} of {n_discovered} files, "
+                        f"{n_symbols} symbols"
+                    ),
                 )
             )
             self._send_model_ready_notification()
@@ -499,7 +615,53 @@ class ServerSetupMixin(_SetupBase):
     # Offline index pre-population
     # ------------------------------------------------------------------
 
-    def _prepopulate_from_offline_index(self, ws_ctx) -> None:
+    def _stored_start_graph(self, ws_ctx, ws_root: str):
+        """Return the stored start's requirement graph, or None to scan instead.
+
+        The stored start is taken only once the background load of the stored
+        indexes has returned, and only when every protocol's stored graph
+        merges by the rule the stdio route reads them by. Nothing is filled
+        before this decision, so a start that cannot be taken whole leaves the
+        indexer as the workspace scan finds it. Each start that scans says why.
+
+        Args:
+            ws_ctx: The workspace context, or None.
+            ws_root: The workspace root the merged graph is rooted at.
+
+        Returns:
+            Every protocol's stored graph merged, or None.
+        """
+        from ivy_lsp.core.parsing.tiered_extractor import tier1_available
+        from ivy_lsp.core.workspace.context import NO_STORED_INDEX
+        from ivy_lsp.mcp.model_builder import merge_stored_requirement_graphs
+
+        if ws_ctx is not None and not ws_ctx.indexes_loaded():
+            reason = "the stored indexes are still loading"
+        elif ws_ctx is None:
+            reason = NO_STORED_INDEX
+        else:
+            try:
+                merge = merge_stored_requirement_graphs(
+                    ws_ctx.protocol_indexes, ws_root, tier1_available
+                )
+            except Exception as exc:
+                # The scan needs nothing of what is stored.
+                logger.warning(
+                    "The stored requirement graphs could not be merged", exc_info=True
+                )
+                reason = f"their merge failed: {type(exc).__name__}: {exc}"
+            else:
+                if merge.graph is not None:
+                    return merge.graph
+                reason = NO_STORED_INDEX
+                if merge.skipped:
+                    reason = "a protocol's stored graph cannot be used: " + ", ".join(
+                        merge.skipped
+                    )
+        logger.info("Stored start not taken (%s): scanning the workspace", reason)
+        return None
+
+    def _prepopulate_from_offline_index(self, ws_ctx, requirement_graph) -> None:
         """Replace the fast-scan phase with pre-built index data."""
         from ivy_lsp.lsp.offline_index_loader import populate_from_offline_index
 
@@ -507,13 +669,18 @@ class ServerSetupMixin(_SetupBase):
             workspace_context=ws_ctx,
             indexer=self._indexer,
             analysis_pipeline=getattr(self, "_analysis_pipeline", None),
+            requirement_graph=requirement_graph,
         )
         self._semantic_model_from_cache = model is not None
         if model is not None:
             self._semantic_model = model
 
     def _setup_analysis_pipeline(self) -> None:
-        """Set up semantic model, adapters, compiler manager, and analysis pipeline."""
+        """Set up semantic model, adapters, compiler manager, and analysis pipeline.
+
+        Then start the Tier 1 sweep of the covered files beside the deep index
+        (:meth:`start_tier1_sweep`), which needs the pipeline.
+        """
         try:
             from ivy_lsp.core.adapters.null_adapter import (
                 NullAstEnrichmentAdapter,
@@ -546,7 +713,7 @@ class ServerSetupMixin(_SetupBase):
                         # CompilerManager needs the persistent path.
                         if self._indexer:
                             compiler_staging_dir = getattr(
-                                self._indexer.resolver, "_staging_dir", None
+                                self._indexer.resolver, "staging_dir", None
                             )
                         if compiler_staging_dir is None:
                             logger.warning(
@@ -571,23 +738,28 @@ class ServerSetupMixin(_SetupBase):
                             timeout=_cfg.compile_timeout,
                             cache_ttl=_cfg.compile_cache_ttl,
                             max_concurrent=_cfg.compile_workers,
+                            # Each compile's directory comes from the one
+                            # staging lookup over this resolver's layers.
+                            resolver=(
+                                self._indexer.resolver if self._indexer else None
+                            ),
+                            queue_timeout=_cfg.compile_queue_timeout,
                         )
                         compiler = CompilerAdapter(self._compiler_manager)
                     except Exception:
                         logger.warning(
-                            "CompilerManager unavailable, using legacy adapter",
+                            "CompilerManager unavailable; Tier 3 compilation is off "
+                            "(Tiers 1 and 2 keep working)",
                             exc_info=True,
                         )
-                        compiler = CompilerAdapter(
-                            staging_dir=compiler_staging_dir,
-                        )
+                        compiler = NullCompilerAdapter()
                         self.window_show_message(
                             lsp.ShowMessageParams(
                                 type=lsp.MessageType.Warning,
                                 message=(
-                                    "Ivy CompilerManager unavailable; "
-                                    "using legacy compilation adapter. "
-                                    "Compilation features may be degraded."
+                                    "Ivy CompilerManager unavailable; Tier 3 "
+                                    "compilation is off. Parsing and type "
+                                    "enrichment keep working."
                                 ),
                             )
                         )
@@ -595,27 +767,33 @@ class ServerSetupMixin(_SetupBase):
                     enrichment = NullAstEnrichmentAdapter()
                     compiler = NullCompilerAdapter()
                     logger.warning(
-                        "Full-mode adapters unavailable; falling back to null adapters. "
-                        "Tier 2/3 analysis will be inactive."
+                        "Full-mode adapters unavailable; falling back to null "
+                        "adapters. Tier 2/3 analysis will be inactive."
                     )
                     self.window_show_message(
                         lsp.ShowMessageParams(
                             type=lsp.MessageType.Warning,
-                            message="Ivy full-mode adapters unavailable (missing Z3 or ivy). "
-                            "Type enrichment, compilation, and semantic diagnostics are disabled.",
+                            message=(
+                                "Ivy full-mode adapters unavailable (missing Z3 or "
+                                "ivy). Type enrichment, compilation, and semantic "
+                                "diagnostics are disabled."
+                            ),
                         )
                     )
             else:
                 enrichment = NullAstEnrichmentAdapter()
                 compiler = NullCompilerAdapter()
 
-            def _resolve_test_file(filepath: str):
-                """Resolve a module file to its enclosing test file for T3."""
-                from ivy_lsp.lsp.commands_helpers import _find_enclosing_test
+            def _resolve_test_file(filepath: str, source: str) -> Optional[str]:
+                """Return the test entry point T3 compiles for a saved file."""
+                from ivy_lsp.lsp.commands_helpers import resolve_tester_target
 
-                return _find_enclosing_test(self, filepath)
+                return resolve_tester_target(self, filepath, source)
 
-            requirement_graph = getattr(self._indexer, "requirement_graph", None)
+            def _current_graph() -> "Optional[ScopedRequirementModel]":
+                """Return the requirement graph the indexer holds now."""
+                return getattr(self._indexer, "requirement_graph", None)
+
             assert self._parser is not None
             self._analysis_pipeline = AnalysisPipeline(
                 self._semantic_model,
@@ -624,12 +802,9 @@ class ServerSetupMixin(_SetupBase):
                 compiler,
                 compiler_manager=self._compiler_manager,
                 test_file_resolver=_resolve_test_file,
-                requirement_graph=requirement_graph,
+                graph_provider=_current_graph,
                 notification_callback=self._send_compilation_progress,
             )
-            # Wire scope provider for scope-aware bulk T1/T2 filtering
-            if requirement_graph is not None:
-                self._analysis_pipeline.set_scope_provider(requirement_graph)
             if self._indexer is not None:
                 self._indexer.set_analysis_pipeline(self._analysis_pipeline)
             slog.info(
@@ -641,7 +816,13 @@ class ServerSetupMixin(_SetupBase):
             self.window_show_message(
                 lsp.ShowMessageParams(
                     type=lsp.MessageType.Warning,
-                    message="Semantic analysis initialization failed. "
-                    "Hover enrichment, RFC code lenses, and semantic diagnostics unavailable.",
+                    message=(
+                        "Semantic analysis initialization failed. Hover enrichment, "
+                        "RFC code lenses, and semantic diagnostics unavailable."
+                    ),
                 )
             )
+        # Here, and never where the deep index starts: _create_indexer starts it
+        # before this method builds the pipeline, and a sweep without one never
+        # runs. Outside the try, so a sweep is never reported as a failed set-up.
+        self.start_tier1_sweep()

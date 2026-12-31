@@ -7,17 +7,17 @@ the ``textDocument/documentSymbol`` request handler on the server.
 from __future__ import annotations
 
 import asyncio
-import logging
 from typing import List, Optional
 
 from lsprotocol import types as lsp
 
 from ivy_lsp.core.parsing.symbols import IvySymbol
+from ivy_lsp.infra.observability import get_logger
 from ivy_lsp.infra.utils import uri_to_path
 from ivy_lsp.infra.utils.position_utils import make_range
 from ivy_lsp.infra.utils.symbol_resolver import ensure_deep_parsed
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 _ZERO_RANGE = (0, 0, 0, 0)
 
@@ -55,7 +55,8 @@ def ivy_symbol_to_document_symbol(sym: IvySymbol) -> lsp.DocumentSymbol:
 
     Returns:
         An LSP DocumentSymbol with matching name, kind, range, detail,
-        and recursively-converted children.
+        and recursively-converted children. A row with no detail shows the
+        keyword its declaration is written with (``instance``) as its detail.
     """
     r = make_range(*sym.range)
     children: Optional[List[lsp.DocumentSymbol]] = None
@@ -66,7 +67,7 @@ def ivy_symbol_to_document_symbol(sym: IvySymbol) -> lsp.DocumentSymbol:
         kind=sym.kind,
         range=r,
         selection_range=r,
-        detail=sym.detail,
+        detail=sym.detail or sym.decl_keyword,
         children=children,
     )
 
@@ -190,12 +191,12 @@ def register(server) -> None:
         status = "ok"
         result_summary = "0 symbols"
         try:
-            server._last_active_uri = uri
+            server.last_active_uri = uri
 
             # Wait for parser initialization before reading parser/indexer.
-            # _parser_ready_event fires after _create_parser (~1.6s),
+            # parser_ready_event fires after _create_parser (~1.6s),
             # much earlier than _ready_event which waits for full indexing.
-            parser_ready = getattr(server, "_parser_ready_event", None)
+            parser_ready = getattr(server, "parser_ready_event", None)
             if parser_ready is not None and not parser_ready.is_set():
                 loop = asyncio.get_running_loop()
                 timed_out = not await loop.run_in_executor(
@@ -243,7 +244,8 @@ def register(server) -> None:
                     result = [
                         _status_document_symbol(
                             "symbol extraction unavailable",
-                            "Parser and indexer are unavailable; check ivy-lsp server health.",
+                            "Parser and indexer are unavailable; check "
+                            "ivy-lsp server health.",
                         )
                     ]
                 elif not indexer_has_data and not parser_available:
@@ -251,7 +253,8 @@ def register(server) -> None:
                     result = [
                         _status_document_symbol(
                             "symbol extraction unavailable",
-                            "Parser and indexer are unavailable; check ivy-lsp server health.",
+                            "Parser and indexer are unavailable; check "
+                            "ivy-lsp server health.",
                         )
                     ]
                 else:

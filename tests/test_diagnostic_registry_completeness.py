@@ -155,3 +155,20 @@ def test_every_emit_site_source_matches_registry():
             + "\n\nUpdate either the emit site or the registry in "
             + "ivy_lsp/core/diagnostics/codes.py so they agree."
         )
+
+
+def test_no_code_reports_a_missing_repeated_or_skipped_rfc_tag():
+    """An assertion that only relates to a requirement carries no RFC tag.
+
+    So no code reports a tag an assertion lacks, a tag two assertions share,
+    a section number a file skips, or a malformed tag (a reader of local
+    requirement labels). The orphaned-tag code, which still reports, stays.
+    """
+    for code in (
+        "ivy.rfc.missingBracketTag",
+        "ivy.rfc.tagDuplicate",
+        "ivy.rfc.tagGap",
+        "ivy.rfc.tagFormatError",
+    ):
+        assert code not in DIAGNOSTIC_REGISTRY
+    assert "ivy.rfc.orphanedTag" in DIAGNOSTIC_REGISTRY

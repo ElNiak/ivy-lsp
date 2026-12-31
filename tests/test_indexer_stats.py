@@ -2,13 +2,11 @@
 
 import os
 import tempfile
+from pathlib import Path
 from unittest.mock import MagicMock
 
-import pytest
-from lsprotocol.types import SymbolKind
-
 from ivy_lsp.core.indexer.workspace_indexer import IndexerStats, WorkspaceIndexer
-from ivy_lsp.core.parsing.symbols import IncludeGraph, IvySymbol, SymbolTable
+from tests.helpers.deep_index import index_to_the_end
 
 
 def _make_indexer(workspace_root="/tmp/test"):
@@ -18,13 +16,11 @@ def _make_indexer(workspace_root="/tmp/test"):
     return WorkspaceIndexer(workspace_root, parser, resolver)
 
 
-def _make_symbol(name, filepath):
-    return IvySymbol(
-        name=name,
-        kind=SymbolKind.Function,
-        range=(0, 0, 0, 0),
-        file_path=filepath,
-    )
+def _index_one_file(indexer, path, text):
+    """Write *text* to *path* and index a workspace of that one file."""
+    Path(path).write_text(text)
+    indexer.resolver.find_all_ivy_files.return_value = [str(path)]
+    index_to_the_end(indexer)
 
 
 class TestIndexerStats:
@@ -43,13 +39,9 @@ class TestIndexerStats:
         assert stats.per_file_errors == []
         assert stats.stale_files == []
 
-    def test_stats_after_symbols_added(self):
-        indexer = _make_indexer()
-        # Add symbols directly to the symbol table
-        sym1 = _make_symbol("foo", "a.ivy")
-        sym2 = _make_symbol("bar", "a.ivy")
-        indexer._symbol_table.add_symbol(sym1)
-        indexer._symbol_table.add_symbol(sym2)
+    def test_stats_after_symbols_added(self, tmp_path):
+        indexer = _make_indexer(str(tmp_path))
+        _index_one_file(indexer, tmp_path / "a.ivy", "type foo\ntype bar\n")
         stats = indexer.get_stats()
         assert stats.symbol_count == 2
         assert stats.file_count == 1
@@ -72,13 +64,9 @@ class TestIndexerStats:
     def test_stale_file_detection(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             test_file = os.path.join(tmpdir, "test.ivy")
-            with open(test_file, "w") as f:
-                f.write("#lang ivy1.7\n")
-
             indexer = _make_indexer(workspace_root=tmpdir)
-            # Add a symbol for this file so it's tracked
-            sym = _make_symbol("x", test_file)
-            indexer._symbol_table.add_symbol(sym)
+            # A file with a symbol is tracked
+            _index_one_file(indexer, test_file, "#lang ivy1.7\ntype x\n")
 
             # File exists: no stale
             stale = indexer.detect_stale_files()
@@ -100,12 +88,11 @@ class TestIndexerStats:
 
 
 class TestReindex:
-    def test_reindex_clears_and_reindexes(self):
-        indexer = _make_indexer()
-        # Add a symbol
-        sym = _make_symbol("old", "old.ivy")
-        indexer._symbol_table.add_symbol(sym)
+    def test_reindex_clears_and_reindexes(self, tmp_path):
+        indexer = _make_indexer(str(tmp_path))
+        _index_one_file(indexer, tmp_path / "old.ivy", "type cid\n")
         assert indexer.get_stats().symbol_count == 1
+        indexer.resolver.find_all_ivy_files.return_value = []
 
         # reindex() resets everything
         indexer.reindex()

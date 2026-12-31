@@ -1,0 +1,603 @@
+"""isolate=None with fan_out verifies isolates individually, not whole-file.
+
+These tests pin the wiring: what fan-out runs, how N verdicts compose into the
+one result shape callers expect, how the caller's ``timeout`` is divided, and
+what an entry whose include closure could not be fully resolved is allowed to
+claim. Where the isolates come from, Ivy's own load of the entry point through
+the public-action probe, is ``tests/test_isolate_fan_out_from_ivy.py``'s.
+"""
+
+import inspect
+from unittest.mock import AsyncMock, patch
+
+import pytest
+
+from ivy_lsp.core.ivy_run import IvyRunner, ServerInterpreter
+from ivy_lsp.infra.progress import progress
+from ivy_lsp.mcp import outcome as _outcome
+from ivy_lsp.mcp.tools import verification
+from tests.helpers.clocks import SubRunClock
+from tests.helpers.verify_runs import check_run, checks_by_isolate, timeout_run
+from tests.helpers.verify_tool import payload_or_header, registered_verify_listing
+
+pytestmark = pytest.mark.unit
+
+
+# ---------------------------------------------------------------------------
+# The brief's source-level guard
+# ---------------------------------------------------------------------------
+
+
+def test_fan_out_is_a_declared_parameter():
+    assert "fan_out" in inspect.getsource(verification.register_verification_tools)
+
+
+# ---------------------------------------------------------------------------
+# What fan-out runs
+# ---------------------------------------------------------------------------
+
+
+async def test_fan_out_runs_one_check_per_isolate(tmp_path):
+    """Two listed isolates become two ivy_check runs, not one whole-file run."""
+    ivy_verify, _ = registered_verify_listing(tmp_path, ["iso_a", "iso_b"])
+    stub = checks_by_isolate({"iso_a": check_run("iso_a"), "iso_b": check_run("iso_b")})
+    with (
+        patch.object(IvyRunner, "check", stub),
+        patch.object(ServerInterpreter, "importable", return_value=True),
+    ):
+        data = payload_or_header(
+            await ivy_verify(relative_path="entry.ivy", fan_out=True)
+        )
+
+    assert stub.await_count == 2
+    assert [c.kwargs["isolate"] for c in stub.await_args_list] == ["iso_a", "iso_b"]
+    assert data["fan_out"] is True
+    assert data["isolates"] == ["iso_a", "iso_b"]
+
+
+async def test_default_is_a_single_whole_file_run(tmp_path):
+    """fan_out defaults off, so existing callers see exactly what they saw."""
+    ivy_verify, _ = registered_verify_listing(tmp_path, ["iso_a", "iso_b"])
+    stub = checks_by_isolate({None: check_run("iso_a")})
+    with (
+        patch.object(IvyRunner, "check", stub),
+        patch.object(ServerInterpreter, "importable", return_value=True),
+    ):
+        data = payload_or_header(await ivy_verify(relative_path="entry.ivy"))
+
+    assert stub.await_count == 1
+    assert stub.await_args_list[0].kwargs["isolate"] is None
+    assert not data.get("fan_out")
+
+
+async def test_no_isolate_to_fan_out_over_falls_back_to_whole_file(tmp_path):
+    """Fan-out degrades to the whole-file run rather than verifying nothing."""
+    ivy_verify, _ = registered_verify_listing(tmp_path, [])
+    stub = checks_by_isolate({None: check_run("this")})
+    with (
+        patch.object(IvyRunner, "check", stub),
+        patch.object(ServerInterpreter, "importable", return_value=True),
+    ):
+        data = payload_or_header(
+            await ivy_verify(relative_path="entry.ivy", fan_out=True)
+        )
+
+    assert stub.await_count == 1
+    assert stub.await_args_list[0].kwargs["isolate"] is None
+    assert data.get("fan_out") is False
+    assert data["fan_out_skipped_reason"] == (
+        "ivy_check would check no isolate of this file or its includes but the "
+        "top-level scope"
+    )
+
+
+async def test_an_explicit_isolate_with_fan_out_runs_its_public_actions(tmp_path):
+    """With isolate= named, fan_out divides that isolate by its public actions.
+
+    The isolate fan-out applies only when the caller named no isolate; with
+    one, map #9's 33 ruling 5 makes the same flag the per-action fan-out
+    (tests/test_action_fan_out.py), so the old skip is gone.
+    """
+    ivy_verify, _ = registered_verify_listing(tmp_path, None)
+    stub = checks_by_isolate({"iso_a": check_run("iso_a")})
+    probe = {
+        "status": "ok",
+        "isolates": {
+            "iso_a": {
+                "actions": ["hit"],
+                "skipped": None,
+                "skip_detail": None,
+                "error": None,
+                "crashed": None,
+            }
+        },
+        "message": None,
+        "diagnostics": [],
+        "duration_seconds": 0.1,
+        "raw_output_tail": "",
+    }
+    with (
+        patch.object(IvyRunner, "check", stub),
+        patch.object(ServerInterpreter, "importable", return_value=True),
+        patch(
+            "ivy_lsp.core.ivy_run.IvyRunner.probe",
+            AsyncMock(return_value=probe),
+        ),
+    ):
+        data = payload_or_header(
+            await ivy_verify(relative_path="entry.ivy", isolate="iso_a", fan_out=True)
+        )
+
+    assert stub.await_count == 1
+    assert stub.await_args.kwargs["isolate"] == "iso_a"
+    assert stub.await_args.kwargs["action"] == "hit"
+    assert data.get("fan_out") is True
+    assert "fan_out_skipped_reason" not in data
+    assert data["outcome"]["mode"] == "action_fan_out"
+
+
+# ---------------------------------------------------------------------------
+# Composition: N verdicts into one
+# ---------------------------------------------------------------------------
+
+
+async def test_every_isolate_passing_is_a_pass(tmp_path):
+    ivy_verify, _ = registered_verify_listing(tmp_path, ["iso_a", "iso_b"])
+    stub = checks_by_isolate({"iso_a": check_run("iso_a"), "iso_b": check_run("iso_b")})
+    with (
+        patch.object(IvyRunner, "check", stub),
+        patch.object(ServerInterpreter, "importable", return_value=True),
+    ):
+        data = payload_or_header(
+            await ivy_verify(relative_path="entry.ivy", fan_out=True)
+        )
+
+    assert data["success"] is True
+    assert data["outcome"]["status"] == _outcome.PASS
+    assert sorted(data["outcome"]["evidence"]["subjects"]) == ["iso_a", "iso_b"]
+    assert data["outcome"]["evidence"]["evaluated"] == 2
+
+
+async def test_a_refutation_is_not_collapsed_by_a_neighbours_timeout(tmp_path):
+    """One isolate FAILs, another times out: FAIL stands, the timeout shows."""
+    ivy_verify, _ = registered_verify_listing(tmp_path, ["iso_a", "iso_b"])
+    stub = checks_by_isolate(
+        {
+            "iso_a": check_run("iso_a", passed=0, failed=1),
+            "iso_b": timeout_run("iso_b"),
+        }
+    )
+    with (
+        patch.object(IvyRunner, "check", stub),
+        patch.object(ServerInterpreter, "importable", return_value=True),
+    ):
+        data = payload_or_header(
+            await ivy_verify(relative_path="entry.ivy", fan_out=True)
+        )
+
+    outcome = data["outcome"]
+    assert outcome["status"] == _outcome.FAIL
+    assert outcome["reason"] == "check_failed"
+    assert "iso_a" in outcome["evidence"]["subjects"]
+    assert "iso_b" in outcome["evidence"]["unevaluated"]
+    assert data["success"] is False
+
+
+async def test_every_isolate_timing_out_is_incomplete(tmp_path):
+    ivy_verify, _ = registered_verify_listing(tmp_path, ["iso_a", "iso_b"])
+    stub = checks_by_isolate(
+        {"iso_a": timeout_run("iso_a"), "iso_b": timeout_run("iso_b")}
+    )
+    with (
+        patch.object(IvyRunner, "check", stub),
+        patch.object(ServerInterpreter, "importable", return_value=True),
+    ):
+        data = payload_or_header(
+            await ivy_verify(relative_path="entry.ivy", fan_out=True)
+        )
+
+    outcome = data["outcome"]
+    assert outcome["status"] == _outcome.INCOMPLETE
+    assert outcome["reason"] == "timeout"
+    assert sorted(outcome["evidence"]["unevaluated"]) == ["iso_a", "iso_b", "this"]
+    assert outcome["partial"] is True
+
+
+async def test_a_fan_out_pass_says_the_whole_file_scope_was_not_attempted(tmp_path):
+    """A fan-out never runs the top-level scope, so it may not stay silent."""
+    ivy_verify, _ = registered_verify_listing(tmp_path, ["iso_a", "iso_b"])
+    stub = checks_by_isolate({"iso_a": check_run("iso_a"), "iso_b": check_run("iso_b")})
+    with (
+        patch.object(IvyRunner, "check", stub),
+        patch.object(ServerInterpreter, "importable", return_value=True),
+    ):
+        data = payload_or_header(
+            await ivy_verify(relative_path="entry.ivy", fan_out=True)
+        )
+
+    outcome = data["outcome"]
+    assert outcome["status"] == _outcome.PASS
+    assert (
+        "this" in outcome["evidence"]["unevaluated"]
+    ), "a fan-out PASS claimed a scope it never attempted"
+
+
+async def test_a_ran_timeout_beside_a_pass_is_incomplete(tmp_path):
+    """The sibling of the skipped-isolate case: it ran, and it did not finish."""
+    ivy_verify, _ = registered_verify_listing(tmp_path, ["iso_a", "iso_b"])
+    stub = checks_by_isolate(
+        {"iso_a": check_run("iso_a"), "iso_b": timeout_run("iso_b")}
+    )
+    with (
+        patch.object(IvyRunner, "check", stub),
+        patch.object(ServerInterpreter, "importable", return_value=True),
+    ):
+        data = payload_or_header(
+            await ivy_verify(relative_path="entry.ivy", fan_out=True)
+        )
+
+    outcome = data["outcome"]
+    assert outcome["status"] == _outcome.INCOMPLETE
+    assert outcome["reason"] == "timeout"
+    assert data["success"] is False, "a PASS covered an isolate that never finished"
+    assert "iso_a" in outcome["evidence"]["subjects"]
+    assert "iso_b" in outcome["evidence"]["unevaluated"]
+
+
+async def test_an_unevaluated_isolate_is_listed_in_check_results(tmp_path):
+    """A timed-out isolate gets a 0/0 summary entry, never a mined PASS."""
+    ivy_verify, _ = registered_verify_listing(tmp_path, ["iso_a", "iso_b"])
+    stub = checks_by_isolate(
+        {"iso_a": check_run("iso_a"), "iso_b": timeout_run("iso_b")}
+    )
+    with (
+        patch.object(IvyRunner, "check", stub),
+        patch.object(ServerInterpreter, "importable", return_value=True),
+    ):
+        data = payload_or_header(
+            await ivy_verify(relative_path="entry.ivy", fan_out=True)
+        )
+
+    entries = {e["name"]: e for e in data["check_results"]["isolate_summary"]}
+    assert entries["iso_b"]["passed"] == 0
+    assert entries["iso_b"]["failed"] == 0
+    assert data["check_results"]["passed"] == 1
+
+
+# ---------------------------------------------------------------------------
+# Budget
+# ---------------------------------------------------------------------------
+
+
+async def test_the_budget_is_shared_between_isolates(tmp_path):
+    """Each isolate gets its fair share of the caller's own timeout."""
+    ivy_verify, _ = registered_verify_listing(tmp_path, ["iso_a", "iso_b"])
+    clock = SubRunClock()
+    stub = checks_by_isolate(
+        {"iso_a": check_run("iso_a"), "iso_b": check_run("iso_b")},
+        clock=clock,
+        spend=10.0,
+    )
+    with (
+        patch.object(IvyRunner, "check", stub),
+        patch.object(verification, "time", clock),
+        patch.object(ServerInterpreter, "importable", return_value=True),
+    ):
+        data = payload_or_header(
+            await ivy_verify(relative_path="entry.ivy", fan_out=True, timeout=100.0)
+        )
+
+    budgets = [c.kwargs["timeout"] for c in stub.await_args_list]
+    assert budgets[0] == pytest.approx(50.0)
+    assert budgets[1] == pytest.approx(90.0)
+    assert data["isolate_budgets"]["iso_a"] == pytest.approx(50.0)
+
+
+async def test_an_exhausted_budget_stops_the_fan_out(tmp_path):
+    """A stalling isolate cannot cost the rest their verdicts silently."""
+    ivy_verify, _ = registered_verify_listing(tmp_path, ["iso_a", "iso_b", "iso_c"])
+    clock = SubRunClock()
+    stub = checks_by_isolate(
+        {
+            "iso_a": timeout_run("iso_a"),
+            "iso_b": check_run("iso_b"),
+            "iso_c": check_run("iso_c"),
+        },
+        clock=clock,
+        spend=100.0,
+    )
+    with (
+        patch.object(IvyRunner, "check", stub),
+        patch.object(verification, "time", clock),
+        patch.object(ServerInterpreter, "importable", return_value=True),
+    ):
+        data = payload_or_header(
+            await ivy_verify(relative_path="entry.ivy", fan_out=True, timeout=100.0)
+        )
+
+    assert stub.await_count == 1
+    unevaluated = data["outcome"]["evidence"]["unevaluated"]
+    assert "iso_b" in unevaluated
+    assert "iso_c" in unevaluated
+    assert data["isolates_skipped"] == ["iso_b", "iso_c"]
+
+
+async def test_a_skipped_isolate_denies_the_fan_out_a_pass(tmp_path):
+    """Isolates nobody checked cannot ride an earlier isolate's PASS."""
+    ivy_verify, _ = registered_verify_listing(tmp_path, ["iso_a", "iso_b", "iso_c"])
+    clock = SubRunClock()
+    stub = checks_by_isolate(
+        {
+            "iso_a": check_run("iso_a"),
+            "iso_b": check_run("iso_b"),
+            "iso_c": check_run("iso_c"),
+        },
+        clock=clock,
+        spend=100.0,
+    )
+    with (
+        patch.object(IvyRunner, "check", stub),
+        patch.object(verification, "time", clock),
+        patch.object(ServerInterpreter, "importable", return_value=True),
+    ):
+        data = payload_or_header(
+            await ivy_verify(relative_path="entry.ivy", fan_out=True, timeout=100.0)
+        )
+
+    assert stub.await_count == 1
+    assert data["outcome"]["status"] == _outcome.INCOMPLETE
+    assert data["outcome"]["reason"] == "timeout"
+    assert data["success"] is False, "a PASS covered two unchecked isolates"
+    assert "iso_a" in data["outcome"]["evidence"]["subjects"]
+
+
+# ---------------------------------------------------------------------------
+# Journalling and caching
+# ---------------------------------------------------------------------------
+
+
+async def test_each_isolate_is_journalled_on_its_own(tmp_path):
+    """Journalling the merged dict would drop every completed verdict."""
+    from ivy_lsp.mcp.tools import verify_journal
+
+    ivy_verify, _ = registered_verify_listing(tmp_path, ["iso_a", "iso_b"])
+    stub = checks_by_isolate(
+        {"iso_a": check_run("iso_a"), "iso_b": timeout_run("iso_b")}
+    )
+    with (
+        patch.object(IvyRunner, "check", stub),
+        patch.object(
+            verify_journal, "journal_verify_result", return_value=[]
+        ) as journal,
+        patch.object(ServerInterpreter, "importable", return_value=True),
+    ):
+        await ivy_verify(relative_path="entry.ivy", fan_out=True)
+
+    journalled = [c.args[2] for c in journal.call_args_list]
+    assert journalled == ["iso_a", "iso_b"]
+
+
+async def test_each_isolate_result_is_cached_under_its_own_key(tmp_path):
+    """Per-isolate granularity is what makes a later single-isolate call cheap."""
+    ivy_verify, ctx = registered_verify_listing(tmp_path, ["iso_a", "iso_b"])
+    stub = checks_by_isolate({"iso_a": check_run("iso_a"), "iso_b": check_run("iso_b")})
+    with (
+        patch.object(IvyRunner, "check", stub),
+        patch.object(ServerInterpreter, "importable", return_value=True),
+    ):
+        await ivy_verify(relative_path="entry.ivy", fan_out=True, use_cache=True)
+        stub.reset_mock()
+        data = payload_or_header(
+            await ivy_verify(relative_path="entry.ivy", isolate="iso_a", use_cache=True)
+        )
+
+    assert stub.await_count == 0, "a cached per-isolate result was re-verified"
+    assert data["cached"] is True
+
+
+# ---------------------------------------------------------------------------
+# A fan-out result and a whole-file result are different verifications
+# ---------------------------------------------------------------------------
+
+
+async def test_a_fan_out_verdict_is_never_served_to_a_plain_request(tmp_path):
+    """A fan-out never attempts the top-level scope the plain caller asked for."""
+    ivy_verify, _ = registered_verify_listing(tmp_path, ["iso_a", "iso_b"])
+    stub = checks_by_isolate(
+        {
+            "iso_a": check_run("iso_a"),
+            "iso_b": check_run("iso_b"),
+            None: check_run("this"),
+        }
+    )
+    with (
+        patch.object(IvyRunner, "check", stub),
+        patch.object(ServerInterpreter, "importable", return_value=True),
+    ):
+        await ivy_verify(relative_path="entry.ivy", fan_out=True, use_cache=True)
+        assert stub.await_count == 2
+        data = payload_or_header(
+            await ivy_verify(relative_path="entry.ivy", use_cache=True)
+        )
+
+    assert stub.await_count == 3, "the plain request was answered from the fan-out"
+    assert stub.await_args_list[-1].kwargs["isolate"] is None
+    assert data.get("fan_out") is None
+    assert data["cached"] is False
+
+
+async def test_a_whole_file_verdict_is_never_served_to_a_fan_out_request(tmp_path):
+    """The reverse direction of the same key collision."""
+    ivy_verify, _ = registered_verify_listing(tmp_path, ["iso_a", "iso_b"])
+    stub = checks_by_isolate(
+        {
+            None: check_run("this"),
+            "iso_a": check_run("iso_a"),
+            "iso_b": check_run("iso_b"),
+        }
+    )
+    with (
+        patch.object(IvyRunner, "check", stub),
+        patch.object(ServerInterpreter, "importable", return_value=True),
+    ):
+        await ivy_verify(relative_path="entry.ivy", use_cache=True)
+        assert stub.await_count == 1
+        data = payload_or_header(
+            await ivy_verify(relative_path="entry.ivy", fan_out=True, use_cache=True)
+        )
+
+    assert stub.await_count == 3, "the fan-out was answered from the whole-file run"
+    assert data["fan_out"] is True
+    assert data["cached"] is False
+
+
+async def test_a_repeated_fan_out_hits_its_own_cache_entry(tmp_path):
+    """Separating the keys must not cost the fan-out its own cache."""
+    ivy_verify, _ = registered_verify_listing(tmp_path, ["iso_a", "iso_b"])
+    stub = checks_by_isolate({"iso_a": check_run("iso_a"), "iso_b": check_run("iso_b")})
+    with (
+        patch.object(IvyRunner, "check", stub),
+        patch.object(ServerInterpreter, "importable", return_value=True),
+    ):
+        await ivy_verify(relative_path="entry.ivy", fan_out=True, use_cache=True)
+        # The first run's record ages out (progress_retention), so the repeat
+        # reaches the verify cache, which this test pins, and is not answered
+        # from the record.
+        progress.clear()
+        data = payload_or_header(
+            await ivy_verify(relative_path="entry.ivy", fan_out=True, use_cache=True)
+        )
+
+    assert stub.await_count == 2
+    assert data["cached"] is True
+    assert data["fan_out"] is True
+
+
+# ---------------------------------------------------------------------------
+# An include closure that could not be fully resolved
+# ---------------------------------------------------------------------------
+
+
+async def test_an_unresolvable_include_is_named_in_the_result(tmp_path):
+    """Otherwise a file that can never cache reports no reason why."""
+    ivy_verify, _ = registered_verify_listing(
+        tmp_path, [], source="#lang ivy1.7\ninclude ghost\n"
+    )
+    stub = checks_by_isolate({None: check_run("this")})
+    with (
+        patch.object(IvyRunner, "check", stub),
+        patch.object(ServerInterpreter, "importable", return_value=True),
+    ):
+        data = payload_or_header(
+            await ivy_verify(relative_path="entry.ivy", use_cache=True)
+        )
+
+    assert data["include_closure_complete"] is False
+    assert data["unresolved_includes"] == ["ghost"]
+
+
+def test_an_unresolvable_include_marks_the_closure_incomplete(tmp_path):
+    from ivy_lsp.mcp.tools.verification_cache import resolve_include_closure
+
+    src = tmp_path / "a.ivy"
+    src.write_text("#lang ivy1.7\ninclude ghost\n")
+
+    class _Resolver:
+        def resolve(self, name, from_file):
+            return None
+
+    closure = resolve_include_closure(str(src), _Resolver())
+    assert closure.complete is False
+    assert closure.unresolved == ("ghost",)
+    assert closure.mtimes == {}
+
+
+def test_a_truncated_closure_is_incomplete(tmp_path):
+    from ivy_lsp.mcp.tools.verification_cache import resolve_include_closure
+
+    (tmp_path / "b.ivy").write_text("#lang ivy1.7\n")
+    (tmp_path / "c.ivy").write_text("#lang ivy1.7\n")
+    src = tmp_path / "a.ivy"
+    src.write_text("#lang ivy1.7\ninclude b\ninclude c\n")
+
+    class _Resolver:
+        def resolve(self, name, from_file):
+            return str(tmp_path / f"{name}.ivy")
+
+    assert resolve_include_closure(str(src), _Resolver()).complete is True
+    truncated = resolve_include_closure(str(src), _Resolver(), max_files=1)
+    assert truncated.complete is False
+
+
+def test_an_incomplete_closure_is_never_fresh(tmp_path):
+    """An entry that cannot name its dependencies cannot claim they are unchanged."""
+    from ivy_lsp.mcp.tools.verification_cache import (
+        CacheEntry,
+        cache_is_fresh,
+        content_sha_for,
+        get_file_mtime,
+    )
+
+    src = tmp_path / "a.ivy"
+    src.write_text("#lang ivy1.7\n")
+    entry = CacheEntry(
+        result={"success": True},
+        file_mtime=get_file_mtime(str(src)),
+        include_mtimes={},
+        content_sha=content_sha_for(str(src)),
+    )
+    assert cache_is_fresh(entry, str(src))
+
+    entry.closure_complete = False
+    assert not cache_is_fresh(entry, str(src)), "an unwatched include served a verdict"
+
+
+async def test_an_incomplete_closure_is_not_served_across_a_verify(tmp_path):
+    """The end-to-end consequence: no cache hit while an include is unwatched."""
+    ivy_verify, _ = registered_verify_listing(
+        tmp_path, [], source="#lang ivy1.7\ninclude ghost\n"
+    )
+    stub = checks_by_isolate({None: check_run("this")})
+    with (
+        patch.object(IvyRunner, "check", stub),
+        patch.object(ServerInterpreter, "importable", return_value=True),
+    ):
+        await ivy_verify(relative_path="entry.ivy", use_cache=True)
+        data = payload_or_header(
+            await ivy_verify(relative_path="entry.ivy", use_cache=True)
+        )
+
+    assert stub.await_count == 2, "a stale-risk entry was served from cache"
+    assert data["cached"] is False
+
+
+# ---------------------------------------------------------------------------
+# The in-flight slot the closure walk and the detector now run inside
+# ---------------------------------------------------------------------------
+
+
+async def test_a_raise_before_the_run_releases_the_in_flight_slot(tmp_path):
+    """A leaked slot costs the next caller the whole 60-second dedup poll."""
+    import asyncio
+
+    ivy_verify, _ = registered_verify_listing(tmp_path, ["iso_a"])
+    stub = checks_by_isolate({None: check_run("this")})
+    with (
+        patch.object(IvyRunner, "check", stub),
+        patch.object(ServerInterpreter, "importable", return_value=True),
+    ):
+        with patch.object(
+            verification,
+            "resolve_include_closure",
+            side_effect=OSError("closure walk exploded"),
+        ):
+            failed = payload_or_header(await ivy_verify(relative_path="entry.ivy"))
+        assert failed["success"] is False
+        # Five seconds is far under the ~60s a leaked slot would cost and far
+        # over what this mocked run needs.
+        data = payload_or_header(
+            await asyncio.wait_for(ivy_verify(relative_path="entry.ivy"), timeout=5)
+        )
+
+    assert data["success"] is True
+    assert stub.await_count == 1

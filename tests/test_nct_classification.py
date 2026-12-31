@@ -1,7 +1,5 @@
 """Tests for NCT classification enums and functions."""
 
-import pytest
-
 from ivy_lsp.core.analysis.requirement_graph import RequirementNode
 from ivy_lsp.core.analysis.test_scope import (
     ActionClassification,
@@ -19,7 +17,7 @@ def _req(kind="require", mixin_kind="before", formula="true"):
         kind=kind,
         formula_text=formula,
         line=1,
-        col=0,
+        start_col=0,
         file="/test",
         monitor_action="act",
         mixin_kind=mixin_kind,
@@ -98,11 +96,12 @@ class TestActionClassification:
 
     def test_exported_is_generated(self):
         scope = TestScope(
-            test_file="/test.ivy",
+            test_file="/quic/quic_tests/quic_test.ivy",
             include_closure=frozenset(),
             exported_actions=frozenset({"quic.send"}),
             imported_actions=frozenset(),
             tester_role="client",
+            kind="entry_point",
         )
         assert (
             classify_action_direction("quic.send", scope)
@@ -111,11 +110,12 @@ class TestActionClassification:
 
     def test_imported_is_received(self):
         scope = TestScope(
-            test_file="/test.ivy",
+            test_file="/quic/quic_tests/quic_test.ivy",
             include_closure=frozenset(),
             exported_actions=frozenset(),
             imported_actions=frozenset({"tls.handshake"}),
             tester_role="client",
+            kind="entry_point",
         )
         assert (
             classify_action_direction("tls.handshake", scope)
@@ -124,11 +124,12 @@ class TestActionClassification:
 
     def test_neither_is_internal(self):
         scope = TestScope(
-            test_file="/test.ivy",
+            test_file="/quic/quic_tests/quic_test.ivy",
             include_closure=frozenset(),
             exported_actions=frozenset({"quic.send"}),
             imported_actions=frozenset(),
             tester_role="client",
+            kind="entry_point",
         )
         assert (
             classify_action_direction("helper.compute", scope)

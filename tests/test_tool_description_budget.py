@@ -1,0 +1,173 @@
+"""Tests for dedented MCP tool description registration (map #14 ticket 03).
+
+FastMCP registers each tool's ``description`` from the raw handler docstring
+(``mcp/server/fastmcp/tools/base.py``: ``func_doc = description or fn.__doc__
+or ""``). Every handler docstring in ``ivy_lsp/mcp/tools/*.py`` is indented
+eight spaces deep, so the client's 2,048-char description budget is spent on
+indentation rather than content. Ticket 03 wraps the real FastMCP app in a
+thin proxy that registers ``inspect.cleandoc(fn.__doc__)`` instead, and this
+module is the budget/regression suite for that proxy:
+
+1. every registered description equals the dedented handler docstring;
+2. every registered description stays under ``DESCRIPTION_BUDGET`` (the five
+   tools still over after dedenting alone were cut by engine-landing 04);
+3. every ``@safe_tool``-decorated handler is still also spelled
+   ``@mcp.tool(...)`` (the plugin's parity check parses the source for
+   exactly this shape).
+
+``DESCRIPTION_BUDGET``/``CLIENT_DESCRIPTION_LIMIT`` are imported lazily,
+inside the tests that need them, rather than at module scope: they do not
+exist until this ticket's implementation lands, and importing them at module
+scope would fail collection for the whole file, hiding the independent
+pass/fail signal of checks 1 and 3.
+"""
+
+from __future__ import annotations
+
+import ast
+import inspect
+from pathlib import Path
+
+import pytest
+
+from ivy_lsp.mcp.context import ToolContext
+from ivy_lsp.mcp.server import create_mcp_app
+
+# ---------------------------------------------------------------------------
+# The tools registered today (register_all_tools -> create_mcp_app).
+# Static so parametrize() can run at collection time -- it can't await.
+# ---------------------------------------------------------------------------
+
+_EXPECTED_TOOL_NAMES = (
+    "ivy_analysis",
+    "ivy_assumptions",
+    "ivy_compile",
+    "ivy_coverage",
+    "ivy_diagnostics",
+    "ivy_extract_requirements",
+    "ivy_index",
+    "ivy_iut_test",
+    "ivy_manifest",
+    "ivy_model_info",
+    "ivy_patterns",
+    "ivy_propagation",
+    "ivy_quality",
+    "ivy_readback",
+    "ivy_rfc",
+    "ivy_search",
+    "ivy_status",
+    "ivy_verify",
+    "ivy_visualize",
+    "ivy_workflow_state",
+    "ivy_workspace",
+)
+
+
+def _budget_constants() -> tuple[int, int]:
+    """Import the budget constants lazily.
+
+    Deferred so an unimplemented ``DESCRIPTION_BUDGET`` /
+    ``CLIENT_DESCRIPTION_LIMIT`` only fails the tests that need them,
+    instead of erroring collection for the whole module.
+
+    Returns:
+        A ``(description_budget, client_description_limit)`` tuple.
+    """
+    from ivy_lsp.mcp.tools import CLIENT_DESCRIPTION_LIMIT, DESCRIPTION_BUDGET
+
+    return DESCRIPTION_BUDGET, CLIENT_DESCRIPTION_LIMIT
+
+
+@pytest.fixture(scope="module")
+def app():
+    """Build the real FastMCP app once via the module's own tool registration.
+
+    ``create_mcp_app`` is pure registration (no prewarm, no I/O), so a
+    module-scoped instance is safe to share across every test below.
+    """
+    ctx = ToolContext(root="/tmp/test-tool-description-budget")
+    return create_mcp_app(ctx)
+
+
+# ---------------------------------------------------------------------------
+# 1. Registration: every description is the dedented handler docstring.
+# ---------------------------------------------------------------------------
+
+
+class TestRegistrationUsesCleandoc:
+    @pytest.mark.asyncio
+    async def test_registered_tool_count_is_the_expected_lists(self, app):
+        """The app registers as many tools as the static list (guards an empty list)."""
+        tools = await app.list_tools()
+        assert len(tools) == len(_EXPECTED_TOOL_NAMES)
+
+    @pytest.mark.asyncio
+    async def test_every_description_equals_cleandoc_of_handler_doc(self, app):
+        """Every registered description equals ``inspect.cleandoc(handler.__doc__)``."""
+        tools = await app.list_tools()
+        assert tools, "list_tools() returned nothing to check"
+        mismatches = []
+        for tool in tools:
+            handler = app._tool_manager.get_tool(tool.name).fn
+            expected = inspect.cleandoc(handler.__doc__ or "")
+            if tool.description != expected:
+                mismatches.append(tool.name)
+        assert mismatches == []
+
+
+# ---------------------------------------------------------------------------
+# 2. Budget: every registered description <= DESCRIPTION_BUDGET.
+# ---------------------------------------------------------------------------
+
+
+class TestDescriptionBudget:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("tool_name", _EXPECTED_TOOL_NAMES)
+    async def test_description_within_budget(self, app, tool_name):
+        """Every registered tool's description stays within DESCRIPTION_BUDGET."""
+        description_budget, _client_limit = _budget_constants()
+        tools = {t.name: t for t in await app.list_tools()}
+        assert tool_name in tools
+        assert len(tools[tool_name].description) <= description_budget
+
+    def test_budget_is_below_the_client_limit(self):
+        """DESCRIPTION_BUDGET leaves headroom under CLIENT_DESCRIPTION_LIMIT."""
+        description_budget, client_limit = _budget_constants()
+        assert description_budget < client_limit
+
+    @pytest.mark.asyncio
+    async def test_static_name_list_matches_the_registered_set(self, app):
+        """The static list parametrize() runs over matches the registered set."""
+        tools = await app.list_tools()
+        assert {t.name for t in tools} == set(_EXPECTED_TOOL_NAMES)
+
+
+# ---------------------------------------------------------------------------
+# 3. Decorator spelling: every @safe_tool handler also carries @mcp.tool().
+# ---------------------------------------------------------------------------
+
+
+class TestDecoratorSpelling:
+    def test_every_safe_tool_handler_has_mcp_tool_decorator(self):
+        """Every ``@safe_tool`` handler is also spelled ``@mcp.tool(...)``.
+
+        The plugin's ``tests/test_mcp_unknown_params.py`` parity check
+        recognises engine tools the same way: an ``ivy_*``-named function
+        whose decorators, unparsed, contain ``mcp.tool``. The dedenting
+        proxy this ticket adds must not change that shape.
+        """
+        tools_dir = Path(__file__).resolve().parent.parent / "ivy_lsp" / "mcp" / "tools"
+        found = 0
+        for path in sorted(tools_dir.glob("*.py")):
+            tree = ast.parse(path.read_text())
+            for node in ast.walk(tree):
+                if not isinstance(node, (ast.AsyncFunctionDef, ast.FunctionDef)):
+                    continue
+                decorator_srcs = [ast.unparse(d) for d in node.decorator_list]
+                if not any("safe_tool" in d for d in decorator_srcs):
+                    continue
+                found += 1
+                assert any(
+                    "mcp.tool" in d for d in decorator_srcs
+                ), f"{path.name}:{node.name} has @safe_tool but no @mcp.tool()"
+        assert found == len(_EXPECTED_TOOL_NAMES)

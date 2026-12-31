@@ -3,29 +3,15 @@
 Exercises the fallback scanner, include resolution correctness, and
 requirement/monitor extraction across the multi-directory workspace.
 
-Requires the ``ivy`` package for tokenization — tests skip when unavailable.
+Requires the ``ivy`` package for tokenization.
 """
 
 import os
-import sys
 from pathlib import Path
 
-import pytest
-
-IVY_ROOT = Path(__file__).resolve().parent.parent
-if str(IVY_ROOT) not in sys.path:
-    sys.path.insert(0, str(IVY_ROOT))
+import ivy  # noqa: F401
 
 from tests.conftest import MINIP_DIR, MINIP_STACK_DIR
-
-try:
-    import ivy  # noqa: F401
-
-    IVY_AVAILABLE = True
-except ImportError:
-    IVY_AVAILABLE = False
-
-requires_ivy = pytest.mark.skipif(not IVY_AVAILABLE, reason="ivy package not installed")
 
 # Stdlib modules that may not be available in the test environment.
 STDLIB_MODULES = frozenset(
@@ -45,7 +31,6 @@ STDLIB_MODULES = frozenset(
 # ---------------------------------------------------------------------------
 
 
-@requires_ivy
 class TestFallbackScannerMinip:
     """Verify the fallback scanner handles minip's diverse Ivy constructs."""
 
@@ -118,8 +103,8 @@ class TestIncludeResolutionMinip:
     def test_staging_directory_has_all_files(self, minip_indexer):
         """The staging directory should contain symlinks for all workspace files."""
         resolver = minip_indexer.resolver
-        assert resolver._staging_dir is not None, "Staging should be active"
-        staged_count = len(resolver._staged_files)
+        assert resolver.staging_dir is not None, "Staging should be active"
+        staged_count = len(resolver.staged_files)
         # Should have staged all 19 .ivy files (or close to it, depending on
         # which files are discovered — test/ exclusion may reduce count)
         assert staged_count >= 15, f"Expected >=15 staged files, got {staged_count}"
@@ -130,7 +115,6 @@ class TestIncludeResolutionMinip:
 # ---------------------------------------------------------------------------
 
 
-@requires_ivy
 class TestRequirementExtractionMinip:
     """Verify requirement and monitor extraction from minip sources."""
 

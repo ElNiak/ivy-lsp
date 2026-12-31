@@ -11,8 +11,6 @@ from __future__ import annotations
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
 
-import pytest
-
 from ivy_lsp.core.compilation.ir import (
     ActionIR,
     CompiledModuleIR,
@@ -80,7 +78,11 @@ def _make_mock_sort(
 
 
 class _MockSymbolSort:
-    """Mimics a symbol sort with .dom and .rng attributes."""
+    """Mimics a symbol sort with .dom and .rng attributes.
+
+    Like Ivy's own sorts it answers ``is_relational()``: true when its range
+    is the boolean sort, which prints as ``Boolean``.
+    """
 
     def __init__(
         self,
@@ -96,6 +98,9 @@ class _MockSymbolSort:
         if dom_strs:
             return f"{' * '.join(dom_strs)} -> {rng_str}"
         return rng_str
+
+    def is_relational(self) -> bool:
+        return str(self.rng) == "Boolean"
 
 
 class _MockSymbol:
@@ -143,11 +148,20 @@ def _make_requirement_action(kind: str, formula: str = "true") -> Any:
 
 
 class _MockMixin:
-    """Mimics an Ivy mixin (generic / around)."""
+    """Mimics an Ivy mixin (generic / around).
+
+    As on Ivy's ``MixinDef``, ``args`` holds the mixer's and the mixee's atoms,
+    and ``mixer()`` and ``mixee()`` are methods returning their names.
+    """
 
     def __init__(self, mixer: str, mixee: str):
-        self.args = [_ns(relname=mixer)]
-        self.mixee = _ns(relname=mixee)
+        self.args = [_ns(relname=mixer), _ns(relname=mixee)]
+
+    def mixer(self) -> str:
+        return self.args[0].relname
+
+    def mixee(self) -> str:
+        return self.args[1].relname
 
 
 class MixinBeforeDef(_MockMixin):
@@ -362,7 +376,7 @@ class TestExtractSymbols:
 
         dom_sort_a = _NamedObj("cid")
         dom_sort_b = _NamedObj("pkt_type")
-        rng_sort = _NamedObj("bool")
+        rng_sort = _NamedObj("Boolean")
         sym = _MockSymbol(
             name="conn_seen",
             sort=_MockSymbolSort(dom=[dom_sort_a, dom_sort_b], rng=rng_sort),
@@ -377,8 +391,74 @@ class TestExtractSymbols:
         assert isinstance(s, SymbolIR)
         assert s.name == "conn_seen"
         assert s.domain_sorts == ("cid", "pkt_type")
-        assert s.range_sort == "bool"
+        assert s.range_sort == "Boolean"
         assert s.is_relation is True
+
+    def test_function_symbol_is_not_a_relation(self):
+        from ivy_lsp.core.compilation.extractor import extract_compiled_module_ir
+
+        sym = _MockSymbol(
+            name="owner",
+            sort=_MockSymbolSort(dom=[_NamedObj("pkt_type")], rng=_NamedObj("cid")),
+        )
+        sig = _make_mock_sig(symbols={"owner": sym})
+        mod = _make_mock_module(sig=sig)
+
+        ir = extract_compiled_module_ir(mod, sig, "test.ivy", 0.1)
+
+        assert ir.symbols["owner"].range_sort == "cid"
+        assert ir.symbols["owner"].is_relation is False
+
+    def test_sort_that_cannot_say_is_not_a_relation(self):
+        """The flag is the sort's own answer, never a guess from a printed name."""
+        from ivy_lsp.core.compilation.extractor import extract_compiled_module_ir
+
+        def _raise() -> bool:
+            raise RuntimeError("no answer")
+
+        silent = _ns(dom=[_NamedObj("cid")], rng=_NamedObj("Boolean"))
+        failing = _ns(
+            dom=[_NamedObj("cid")], rng=_NamedObj("Boolean"), is_relational=_raise
+        )
+        sig = _make_mock_sig(
+            symbols={
+                "silent": _MockSymbol(name="silent", sort=silent),
+                "failing": _MockSymbol(name="failing", sort=failing),
+            }
+        )
+        mod = _make_mock_module(sig=sig)
+
+        ir = extract_compiled_module_ir(mod, sig, "test.ivy", 0.1)
+
+        assert ir.symbols["silent"].range_sort == "Boolean"
+        assert ir.symbols["silent"].is_relation is False
+        assert ir.symbols["failing"].is_relation is False
+
+    def test_flag_follows_ivys_own_sort_objects(self):
+        """Read the flag on Ivy's own sort and symbol objects, not on doubles."""
+        from ivy import ivy_logic as il
+
+        from ivy_lsp.core.compilation.extractor import extract_compiled_module_ir
+
+        node = il.UninterpretedSort("node")
+        symbols = {
+            "linked": il.Symbol("linked", il.RelationSort([node, node])),
+            "up": il.Symbol("up", il.RelationSort([])),
+            "successor": il.Symbol("successor", il.FunctionSort(node, node)),
+            "root": il.Symbol("root", node),
+        }
+        sig = _make_mock_sig(symbols=symbols)
+        mod = _make_mock_module(sig=sig)
+
+        ir = extract_compiled_module_ir(mod, sig, "test.ivy", 0.1)
+
+        assert {name: s.is_relation for name, s in ir.symbols.items()} == {
+            "linked": True,
+            "up": True,
+            "successor": False,
+            "root": False,
+        }
+        assert ir.symbols["linked"].range_sort == "Boolean"
 
     def test_extracts_destructor_symbol(self):
         from ivy_lsp.core.compilation.extractor import extract_compiled_module_ir
@@ -598,6 +678,36 @@ class TestExtractMixins:
         mixins = ir.mixins["server.step"]
         assert len(mixins) == 1
         assert mixins[0].kind == "around"
+
+    def test_a_real_ivy_mixin_names_its_target(self):
+        """Ivy's own MixinDef gives the target's declared name, not a method's repr."""
+        from ivy import ivy_ast as ia
+
+        from ivy_lsp.core.compilation.extractor import extract_compiled_module_ir
+        from ivy_lsp.core.parsing.parser_session import IvyParserWrapper
+
+        source = (
+            "#lang ivy1.7\n\ntype t\n\nobject foo = {\n    action step(x:t)\n}\n\n"
+            "before foo.step {\n    require x ~= x;\n}\n\n"
+            "after foo.step {\n    ensure true;\n}\n"
+        )
+        result = IvyParserWrapper().parse(source, "real_mixin.ivy")
+        assert result.success, f"Parse failed: {result.errors}"
+        # Ivy's compiler files each mixin under its mixee atom's name.
+        filed: Dict[str, List[Any]] = {}
+        for decl in result.ast.decls:
+            if isinstance(decl, ia.MixinDecl):
+                mixin = decl.args[0]
+                filed.setdefault(mixin.args[1].relname, []).append(mixin)
+        sig = _make_mock_sig()
+        mod = _make_mock_module(sig=sig, mixins=filed)
+
+        ir = extract_compiled_module_ir(mod, sig, "real_mixin.ivy", 0.1)
+
+        assert [(m.mixee, m.kind) for m in ir.mixins["foo.step"]] == [
+            ("foo.step", "before"),
+            ("foo.step", "after"),
+        ]
 
 
 class TestExtractIsolates:
@@ -836,7 +946,7 @@ class TestMixinKindPropagation:
         assert mixer_reqs[0].mixin_kind == "after"
 
     def test_non_mixer_requirements_tagged_direct(self):
-        """Requirements in a regular action body (not a mixer) get mixin_kind='direct'."""
+        """Requirements in an action body (not a mixer) get mixin_kind='direct'."""
         from ivy_lsp.core.compilation.extractor import extract_compiled_module_ir
 
         req = _make_requirement_action("RequiresAction", "valid(x)")

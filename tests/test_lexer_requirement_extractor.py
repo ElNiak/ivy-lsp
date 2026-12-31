@@ -3,9 +3,13 @@
 Mirrors test_light_mode_extractor.py test cases to verify parity.
 """
 
+import ivy  # noqa: F401
 import pytest
 
-from ivy_lsp.core.analysis.lexer_requirement_extractor import extract_requirements_lexer
+from ivy_lsp.core.analysis.lexer_requirement_extractor import (
+    extract_exports_imports_lexer,
+    extract_requirements_lexer,
+)
 from ivy_lsp.core.analysis.requirement_graph import RequirementNode
 
 FILEPATH = "test_monitor.ivy"
@@ -188,20 +192,25 @@ class TestMultipleRequirementsLexer:
 
 
 class TestBracketTagParsingLexer:
-    def test_simple_numeric_tag(self):
+    def test_a_bare_number_is_not_kept(self):
         source = "before foo.step {\n    require x > 0; # [4]\n}\n"
         reqs, _ = extract_requirements_lexer(source, FILEPATH)
-        assert reqs[0].bracket_tags == ["4"]
+        assert reqs[0].bracket_tags == []
+
+    def test_simple_rfc_tag(self):
+        source = "before foo.step {\n    require x > 0; # [rfc9000:4.1]\n}\n"
+        reqs, _ = extract_requirements_lexer(source, FILEPATH)
+        assert reqs[0].bracket_tags == ["rfc9000:4.1"]
 
     def test_no_tag_yields_empty_list(self):
         source = "before foo.step {\n    require x > 0;\n}\n"
         reqs, _ = extract_requirements_lexer(source, FILEPATH)
         assert reqs[0].bracket_tags == []
 
-    def test_compound_tag(self):
+    def test_a_label_with_no_document_id_is_not_kept(self):
         source = "before foo.step {\n    require x > 0; # [frame:ack.sent]\n}\n"
         reqs, _ = extract_requirements_lexer(source, FILEPATH)
-        assert reqs[0].bracket_tags == ["frame:ack.sent"]
+        assert reqs[0].bracket_tags == []
 
     def test_multi_tag(self):
         source = (
@@ -211,7 +220,7 @@ class TestBracketTagParsingLexer:
         assert reqs[0].bracket_tags == ["rfc9000:4.1", "rfc9000:8.1"]
 
     def test_tag_with_formula_preserved(self):
-        source = "before foo.step {\n    require x > 0; # [4]\n}\n"
+        source = "before foo.step {\n    require x > 0; # [rfc9000:4.1]\n}\n"
         reqs, _ = extract_requirements_lexer(source, FILEPATH)
         assert reqs[0].formula_text == "x > 0"
 
@@ -221,14 +230,14 @@ class TestAssignmentTrackingLexer:
         source = "before foo.step {\n    sent_pkt(C, N) := true;\n}\n"
         _, writes = extract_requirements_lexer(source, FILEPATH)
         assert len(writes) == 1
-        assert writes[0][0] == "sent_pkt"
-        assert writes[0][1] == FILEPATH
+        assert writes[0].var == "sent_pkt"
+        assert writes[0].file == FILEPATH
 
     def test_dotted_lhs_assignment(self):
         source = "before foo.step {\n    conn.state := established;\n}\n"
         _, writes = extract_requirements_lexer(source, FILEPATH)
         assert len(writes) == 1
-        assert writes[0][0] == "conn.state"
+        assert writes[0].var == "conn.state"
 
     def test_mixed_reqs_and_writes(self):
         source = (
@@ -331,7 +340,7 @@ class TestMixedMonitorsAndActionsLexer:
         )
         _, writes = extract_requirements_lexer(source, FILEPATH)
         assert len(writes) == 2
-        var_names = {w[0] for w in writes}
+        var_names = {w.var for w in writes}
         assert "sent_pkt" in var_names
         assert "counter" in var_names
 
@@ -381,7 +390,7 @@ class TestFilepathPropagationLexer:
         source = "before foo.step {\n    sent_pkt(C, N) := true;\n}\n"
         custom = "/some/path/model.ivy"
         _, writes = extract_requirements_lexer(source, custom)
-        assert writes[0][1] == custom
+        assert writes[0].file == custom
 
 
 class TestLineNumberOrderingLexer:
@@ -457,3 +466,202 @@ class TestExportsImportsLexer:
         info = extract_exports_imports_lexer("", FILEPATH)
         assert info.exports == []
         assert info.imports == []
+
+    def test_export_action_spelling_records_the_action(self):
+        source = "#lang ivy1.7\ntype t\nexport action send(x:t)\n"
+        info = extract_exports_imports_lexer(source, FILEPATH)
+        assert info.exports == ["send"]
+        assert info.export_lines == {"send": 2}
+
+    def test_import_action_spelling_records_the_action(self):
+        source = "#lang ivy1.7\ntype t\nimport action recv(x:t)\n"
+        info = extract_exports_imports_lexer(source, FILEPATH)
+        assert info.imports == ["recv"]
+        assert info.import_lines == {"recv": 2}
+
+    def test_export_action_with_a_body_records_the_action(self):
+        source = "#lang ivy1.7\nexport action _finalize = {\n}\n"
+        info = extract_exports_imports_lexer(source, FILEPATH)
+        assert info.exports == ["_finalize"]
+        assert info.export_lines == {"_finalize": 1}
+
+    def test_import_action_keeps_a_dotted_name_whole(self):
+        source = "#lang ivy1.7\ntype t\nimport action frame.ack.handle(f:t)\n"
+        info = extract_exports_imports_lexer(source, FILEPATH)
+        assert info.imports == ["frame.ack.handle"]
+        assert info.import_lines == {"frame.ack.handle": 2}
+
+    def test_several_export_action_lines_keep_every_name_and_line(self):
+        source = (
+            "#lang ivy1.7\ntype t\n"
+            "export action a(x:t)\n"
+            "export action b(x:t)\n"
+            "export action c(x:t)\n"
+        )
+        info = extract_exports_imports_lexer(source, FILEPATH)
+        assert info.exports == ["a", "b", "c"]
+        assert info.export_lines == {"a": 2, "b": 3, "c": 4}
+
+
+_HEADER = "#lang ivy1.7\ntype t\n"
+
+# Each snippet with the export and import rows the parser itself gives it
+# (``extract_exports_imports_full`` on the parsed file); the parity test below
+# checks the parser still says so.
+_SCOPE_CASES = {
+    "top level": (
+        "export action a(x:t)\nimport action b(x:t)\naction c(x:t)\nexport c\n",
+        {"a": 2, "c": 5},
+        {"b": 3},
+    ),
+    "object": (
+        "object o = {\n  import action c(x:t)\n  export action d(x:t) = {}\n}\n",
+        {"o.d": 4},
+        {"o.c": 3},
+    ),
+    "nested objects": (
+        "object p = {\n  object q = {\n    import action e(x:t)\n  }\n}\n",
+        {},
+        {"p.q.e": 4},
+    ),
+    "continuations": (
+        "object p = {\n  object q = {\n  }\n}\n"
+        "object p = {\n  ...\n  object q = {\n    ...\n"
+        "    import action f(x:t)\n  }\n}\n",
+        {},
+        {"p.q.f": 10},
+    ),
+    "a variant object in a continuation": (
+        "object packet = {\n  type this\n}\n"
+        "object packet = {\n  ...\n  object q = {\n"
+        "    variant this of packet = struct {\n      a : bool\n    }\n"
+        "    import action f2(x:t)\n  }\n}\n",
+        {},
+        {"packet.q.f2": 11},
+    ),
+    "isolate": (
+        "isolate i = {\n  import action h(x:t)\n}\n",
+        {},
+        {"i.h": 3},
+    ),
+    "trusted isolate": (
+        "trusted isolate ti = {\n  import action m5(x:t)\n}\n",
+        {},
+        {"ti.m5": 3},
+    ),
+    "specification block": (
+        "isolate si = {\n  specification {\n    import action m6(x:t)\n  }\n}\n",
+        {},
+        {"si.m6": 4},
+    ),
+    "class": (
+        "class c = {\n  import action m(x:t)\n}\n",
+        {},
+        {"c.m": 3},
+    ),
+    "extract": (
+        "extract e = {\n  import action m4(x:t)\n}\n",
+        {},
+        {"e.m4": 3},
+    ),
+    "parameterised object": (
+        "object o(y:t) = {\n  import action c3(x:t)\n}\n",
+        {},
+        {"o.c3": 3},
+    ),
+    "module": (
+        "module m = {\n  import action k(x:t)\n  export action k1(x:t)\n}\n",
+        {},
+        {},
+    ),
+    "object inside a module": (
+        "module m = {\n  object o = {\n    import action k2(x:t)\n  }\n}\n",
+        {},
+        {},
+    ),
+    "module of category object": (
+        "module object m = {\n  import action k3(x:t)\n}\n",
+        {},
+        {},
+    ),
+    "braces of an action body and a struct": (
+        "type s = struct {\n  f : t\n}\n"
+        "action a(x:t) = {\n  if x = x {\n  }\n}\n"
+        "export action b(x:t)\n",
+        {"b": 9},
+        {},
+    ),
+    "brace-less isolate": (
+        "object a = {\n}\nisolate iso = a\nexport action w(x:t)\n",
+        {"w": 5},
+        {},
+    ),
+    "bare export of an action declared outside": (
+        "action z(x:t)\nobject o = {\n  export z\n}\n",
+        {"z": 4},
+        {},
+    ),
+    "bare export of an action the body declares": (
+        "object o = {\n  action c7(x:t)\n  export c7\n}\n",
+        {"o.c7": 4},
+        {},
+    ),
+    "bare export before the body declares it": (
+        "object o = {\n  export c8\n  action c8(x:t)\n}\n",
+        {"o.c8": 3},
+        {},
+    ),
+}
+
+
+class TestExportsImportsLexerScopes:
+    @pytest.mark.parametrize("case", sorted(_SCOPE_CASES))
+    def test_rows_follow_the_enclosing_blocks(self, case):
+        body, exports, imports = _SCOPE_CASES[case]
+        info = extract_exports_imports_lexer(_HEADER + body, FILEPATH)
+        assert info.export_lines == exports
+        assert info.import_lines == imports
+        assert sorted(info.exports) == sorted(exports)
+        assert sorted(info.imports) == sorted(imports)
+
+    def test_names_keep_source_order_across_scopes(self):
+        source = _HEADER + (
+            "object o = {\n  export c1\n  action c1(x:t)\n}\n"
+            "export action top(x:t)\n"
+        )
+        info = extract_exports_imports_lexer(source, FILEPATH)
+        assert info.exports == ["o.c1", "top"]
+
+    def test_an_outer_redeclaration_keeps_the_outer_prefix(self):
+        """The lexer reads ``p.q.g2`` where the parser gives ``q.g2``.
+
+        The second ``object p`` block has no ``...`` and its ``object q``
+        has one. The lexer reads every body the same way, so this case is
+        pinned here rather than in the parity set.
+        """
+        source = _HEADER + (
+            "object p = {\n  object q = {\n  }\n}\n"
+            "object p = {\n  object q = {\n    ...\n"
+            "    import action g2(x:t)\n  }\n}\n"
+        )
+        info = extract_exports_imports_lexer(source, FILEPATH)
+        assert info.import_lines == {"p.q.g2": 9}
+
+
+class TestExportsImportsLexerParserParity:
+    """The parser gives each snippet the rows the lexer is expected to give."""
+
+    @pytest.mark.parametrize("case", sorted(_SCOPE_CASES))
+    def test_parser_rows_match(self, case):
+        from ivy_lsp.core.analysis.requirement_extractor import (
+            extract_exports_imports_full,
+        )
+        from ivy_lsp.core.parsing.tiered_extractor import TieredExtractor
+
+        body, exports, imports = _SCOPE_CASES[case]
+        source = _HEADER + body
+        result = TieredExtractor().extract(source, FILEPATH)
+        assert result.tier_used == 1, [e.message for e in result.errors]
+        info = extract_exports_imports_full(result.ast, FILEPATH, source)
+        assert info.export_lines == exports
+        assert info.import_lines == imports

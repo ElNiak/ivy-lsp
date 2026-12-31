@@ -13,7 +13,7 @@ class TestRfcConfig:
 
     def test_default_values(self):
         with patch.dict(os.environ, {}, clear=False):
-            cfg = ServerConfig.from_env()
+            cfg = ServerConfig.load()
         assert cfg.rfc_cache_ttl == 3600
         assert cfg.rfc_offline is False
         assert cfg.rfc_cache_dir is None
@@ -27,7 +27,7 @@ class TestRfcConfig:
             "IVY_LSP_RFC_LOCAL_DIR": "/tmp/rfc-local",
         }
         with patch.dict(os.environ, env, clear=False):
-            cfg = ServerConfig.from_env()
+            cfg = ServerConfig.load()
         assert cfg.rfc_cache_ttl == 7200
         assert cfg.rfc_offline is True
         assert cfg.rfc_cache_dir == "/tmp/rfc-cache"

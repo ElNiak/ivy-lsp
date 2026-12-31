@@ -163,8 +163,13 @@ class TestGoToImplementation:
         ws = _make_workspace(
             tmp_path,
             {
-                "types.ivy": "#lang ivy1.7\n\ntype cid\n\naction connect(src:cid, dst:cid)\n",
-                "monitor.ivy": "#lang ivy1.7\n\ninclude types\n\nbefore connect {\n    require src ~= dst;\n}\n",
+                "types.ivy": (
+                    "#lang ivy1.7\n\ntype cid\n\naction connect(src:cid, dst:cid)\n"
+                ),
+                "monitor.ivy": (
+                    "#lang ivy1.7\n\ninclude types\n\n"
+                    "before connect {\n    require src ~= dst;\n}\n"
+                ),
             },
         )
         indexer = _index(ws)
@@ -184,7 +189,7 @@ class TestGoToImplementation:
         assert any("monitor.ivy" in uri for uri in uris)
 
     @pytest.mark.unit
-    def test_nonexistent_action_returns_none_or_fallback(self, tmp_path):
+    def test_type_falls_back_to_its_definition(self, tmp_path):
         ws = _make_workspace(
             tmp_path,
             {
@@ -194,13 +199,17 @@ class TestGoToImplementation:
         indexer = _index(ws)
         filepath = str(tmp_path / "proto.ivy")
         lines = Path(filepath).read_text().split("\n")
-        # Cursor on "cid" — a type, not an action
+        # Cursor on "cid" — a type, not an action, so no monitor names it and
+        # goToImplementation falls back to goToDefinition: "type cid" on line 2
         result = goto_implementation(
             indexer, filepath, lsp.Position(line=2, character=5), lines
         )
-        # Should either return None or fall back to definition
-        # (goToDefinition for types returns the type declaration)
-        # Both are acceptable.
+        assert isinstance(result, lsp.Location)
+        assert result.uri == Path(filepath).resolve().as_uri()
+        assert result.range == lsp.Range(
+            start=lsp.Position(line=2, character=0),
+            end=lsp.Position(line=2, character=8),
+        )
 
     @pytest.mark.unit
     def test_empty_word_returns_none(self, tmp_path):

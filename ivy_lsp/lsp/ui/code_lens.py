@@ -5,14 +5,13 @@ Provides six lens types:
 2. State variable lenses -- reader counts above relation/function/individual
 3. Property lenses -- shared-state analysis above invariant/axiom/conjecture
 4. Include lenses -- uniquely-scoped requirement counts above include directives
-5. RFC tag lenses -- bracket-tag annotations on annotated source lines
+5. RFC tag lenses -- the RFC tags of annotated source lines
 6. Coverage summary -- workspace-wide RFC coverage at line 0
 """
 
 from __future__ import annotations
 
 import asyncio
-import logging
 import os
 import re
 from typing import Any, List
@@ -21,19 +20,25 @@ from lsprotocol import types as lsp
 
 from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel
 from ivy_lsp.core.parsing.fallback_scanner import fallback_scan
+from ivy_lsp.core.patterns import FUNCTION_RE, INDIVIDUAL_RE, MONITOR_RE, RELATION_RE
 from ivy_lsp.core.semantic.nodes import RfcAnnotation, RfcRequirement
+from ivy_lsp.infra.observability import get_logger
 from ivy_lsp.infra.utils import uri_to_path
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
-# Patterns for detecting monitor/declaration lines in source
-_MONITOR_LINE_RE = re.compile(r"^\s*(before|after|around)\s+([\w.]+)", re.MULTILINE)
-_RELATION_LINE_RE = re.compile(r"^\s*relation\s+([\w.]+)", re.MULTILINE)
-_FUNCTION_LINE_RE = re.compile(r"^\s*function\s+([\w.]+)", re.MULTILINE)
-_INDIVIDUAL_LINE_RE = re.compile(r"^\s*individual\s+([\w.]+)", re.MULTILINE)
+# Declaration lines come from the canonical grammar; the state-var trio is
+# composed here rather than taken from canonical STATE_VAR_RE, which also
+# covers `var`. `var` is Ivy's *local* binding inside an action body -- 3,385 of
+# them in the corpus against 174 individuals -- so using the union would put a
+# "read by N requirements" lens on thousands of local variables.
+#
+# `invariant|property|axiom|conjecture` are statements, not declarations, and
+# stay local by charter (ticket 02 D12) rather than by exemption.
 _PROPERTY_LINE_RE = re.compile(
-    r"^\s*(invariant|property|axiom|conjecture)\s+", re.MULTILINE
+    r"^[^\S\n]*(invariant|property|axiom|conjecture)\s+", re.MULTILINE
 )
+_STATE_DECL_PATTERNS = (RELATION_RE, FUNCTION_RE, INDIVIDUAL_RE)
 
 
 def _make_lens(
@@ -73,21 +78,24 @@ def compute_code_lenses(
     lines = source.split("\n")
 
     if graph is not None:
+        # The lenses that read the graph's tables read one copy of it.
+        snap = graph.snapshot()
+
         # 1. Monitor block lenses (before/after/around)
-        lenses.extend(_monitor_lenses(lines, abs_path, graph))
+        lenses.extend(_monitor_lenses(lines, abs_path, graph, snap))
 
         # 2. State variable lenses (relation/function/individual)
-        lenses.extend(_state_var_lenses(lines, abs_path, graph))
+        lenses.extend(_state_var_lenses(lines, abs_path, graph, snap))
 
         # 3. Property/axiom/conjecture lenses
-        lenses.extend(_property_lenses(lines, abs_path, graph))
+        lenses.extend(_property_lenses(lines, abs_path, snap))
 
         # 4. Include directive lenses
         include_graph = indexer.include_graph
         if include_graph:
             resolver = indexer.resolver
             lenses.extend(
-                _include_lenses(lines, abs_path, graph, include_graph, resolver)
+                _include_lenses(lines, abs_path, snap, include_graph, resolver)
             )
 
     # 5. Semantic model lenses (RFC tags, coverage summary)
@@ -102,6 +110,7 @@ def _monitor_lenses(
     lines: List[str],
     filepath: str,
     graph: Any,
+    snap: Any,
 ) -> List[lsp.CodeLens]:
     """Code lenses above before/after/around monitor lines.
 
@@ -110,7 +119,9 @@ def _monitor_lenses(
     2. Scoped (non-NCT): kind-based counts for exported actions only
     3. Unscoped: graph-wide requirement counts
 
-    Each lens also reports the number of state variables read.
+    Each lens also reports the number of state variables read. The scope
+    methods and ``node_id_for`` are the live graph's; every requirement and
+    edge comes from *snap*, the call's one copy of it.
     """
     lenses = []
     source = "\n".join(lines)
@@ -120,8 +131,10 @@ def _monitor_lenses(
     if isinstance(graph, ScopedRequirementModel):
         active_scope = graph.get_active_scope()
 
-    for m in _MONITOR_LINE_RE.finditer(source):
-        action_name = m.group(2)
+    for m in MONITOR_RE.finditer(source):
+        # Canonical MONITOR_RE leaves the keyword non-capturing, so the action
+        # name is group(1) where the local pattern put it in group(2).
+        action_name = m.group(1)
         line = source[: m.start()].count("\n")
 
         # --- NCT-aware count retrieval ---
@@ -132,7 +145,8 @@ def _monitor_lenses(
             )
 
         if nct_entries:
-            # NCT path: per-requirement classification (GUARANTEE/ASSUMPTION/TESTER_ONLY)
+            # NCT path: per-requirement classification
+            # (GUARANTEE/ASSUMPTION/TESTER_ONLY)
             counts = {e["kind"]: e["count"] for e in nct_entries}
             reqs = [
                 r
@@ -150,19 +164,20 @@ def _monitor_lenses(
                 if r.monitor_action == action_name
             ]
         else:
-            # Unscoped: original behavior
-            reqs = graph.get_requirements_for_action(action_name)
+            # Unscoped: the open document's protocol's action
+            action_id = graph.node_id_for(filepath, action_name)
+            reqs = snap.get_requirements_for_action(action_id)
             if not reqs:
                 continue
-            counts = graph.get_requirement_counts_for_action(action_name)
+            counts = snap.get_requirement_counts_for_action(action_id)
 
         if not counts:
             continue
 
-        # Count state vars read (uses lock-protected public API)
+        # Count state vars read, from the copy
         var_ids: set = set()
         for req in reqs:
-            for sv in graph.get_state_vars_read_by(req.id):
+            for sv in snap.get_state_vars_read_by(req.id):
                 var_ids.add(sv.id)
 
         # --- Title building ---
@@ -190,17 +205,24 @@ def _state_var_lenses(
     lines: List[str],
     filepath: str,
     graph: Any,
+    snap: Any,
 ) -> List[lsp.CodeLens]:
-    """Code lenses above relation/function/individual declarations."""
+    """Code lenses above relation/function/individual declarations.
+
+    The node id is the live graph's; the requirements reading it come from
+    *snap*, the call's one copy of the graph.
+    """
     lenses = []
     source = "\n".join(lines)
 
-    for pattern in (_RELATION_LINE_RE, _FUNCTION_LINE_RE, _INDIVIDUAL_LINE_RE):
+    for pattern in _STATE_DECL_PATTERNS:
         for m in pattern.finditer(source):
             var_name = m.group(1)
             line = source[: m.start()].count("\n")
 
-            readers = graph.get_requirements_sharing_state_var(var_name)
+            readers = snap.get_requirements_sharing_state_var(
+                graph.node_id_for(filepath, var_name)
+            )
             if not readers:
                 continue
 
@@ -219,7 +241,10 @@ def _property_lenses(
     filepath: str,
     graph: Any,
 ) -> List[lsp.CodeLens]:
-    """Code lenses above invariant/property/axiom/conjecture declarations."""
+    """Code lenses above invariant/property/axiom/conjecture declarations.
+
+    *graph* is the copy of the requirement graph the caller reads (``snapshot()``).
+    """
     lenses = []
     source = "\n".join(lines)
 
@@ -227,8 +252,6 @@ def _property_lenses(
         line = source[: m.start()].count("\n")
 
         # Find property node at this line
-        # NOTE: graph.properties is accessed without lock.
-        # Property lens tolerates stale data; worst case is a missing lens.
         prop_node = None
         for p in graph.properties.values():
             if p.file == filepath and p.line == line:
@@ -238,7 +261,7 @@ def _property_lenses(
         if prop_node is None:
             continue
 
-        # Find shared state vars with requirements (lock-protected API)
+        # Find shared state vars with requirements
         var_ids = {sv.id for sv in graph.get_state_vars_read_by(prop_node.id)}
 
         shared_reqs: set = set()
@@ -281,7 +304,8 @@ def _include_lenses(
 
     Each include shows the number of requirements it *uniquely* brings into
     scope.  When two includes share a transitive dependency, the first one
-    (in source order) claims the shared files' requirements.
+    (in source order) claims the shared files' requirements. *graph* is the
+    copy of the requirement graph the caller reads (``snapshot()``).
     """
     lenses = []
 
@@ -313,8 +337,6 @@ def _include_lenses(
         new_files = transitive_files - seen_files
         seen_files |= new_files
 
-        # NOTE: graph.requirements dict access is not lock-protected here.
-        # Acceptable because include lenses tolerate stale data.
         inherited_count = sum(
             1 for r in graph.requirements.values() if r.file in new_files
         )
@@ -336,7 +358,7 @@ def _rfc_tag_lenses(
     filepath: str,
     semantic_model: Any,
 ) -> List[lsp.CodeLens]:
-    """Code lenses showing RFC bracket tags on annotated source lines."""
+    """Code lenses showing RFC tags on annotated source lines."""
     lenses = []
     # filepath is already absolute from compute_code_lenses
     annotations = [
@@ -422,7 +444,7 @@ def register(server) -> None:
 
     @server.feature(lsp.TEXT_DOCUMENT_CODE_LENS)
     async def code_lens(params: lsp.CodeLensParams) -> List[lsp.CodeLens]:
-        if not getattr(server, "_code_lens_enabled", True):
+        if not getattr(server, "code_lens_enabled", True):
             return []
 
         uri = params.text_document.uri
@@ -433,7 +455,7 @@ def register(server) -> None:
         if not server.indexer:
             return []
 
-        rfc_coverage = getattr(server, "_rfc_coverage_enabled", True)
+        rfc_coverage = getattr(server, "rfc_coverage_enabled", True)
         model = server.semantic_model
         if not rfc_coverage:
             model = None
