@@ -10,6 +10,7 @@ from typing import Any, Dict, List
 from ivy_lsp.core.workspace.context import read_manifest
 from ivy_lsp.infra.observability import get_logger
 from ivy_lsp.infra.utils.hashing import file_sha256 as _file_sha256
+from ivy_lsp.infra.utils.protocol_store import in_its_protocol
 from ivy_lsp.lsp.library_index import (
     LIBRARY_CONTRIBUTIONS,
     LIBRARY_DECLARATIONS,
@@ -35,7 +36,7 @@ class CachedIndex:
 def _load_json(path: str) -> Any:
     """Load JSON from *path*, returning ``None`` on any error."""
     try:
-        with open(path, encoding="utf-8") as f:
+        with open(in_its_protocol(path), encoding="utf-8") as f:
             return json.load(f)
     except (OSError, ValueError, RecursionError):
         return None

@@ -15,10 +15,13 @@ drowned the 113 real warnings.
 
 from __future__ import annotations
 
+import contextlib
+import functools
 import hashlib
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -28,7 +31,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from ivy_lsp.infra.utils.brought_links import brought_link_out
 from ivy_lsp.infra.utils.private_files import make_private_folder, private_opener
+from ivy_lsp.infra.utils.shared_folder import is_planted, read_own_text
 
 # --- Session identity (journal map ticket 11, landed by 19 on 2026-09-22) ---
 #
@@ -57,6 +62,10 @@ def workspace_hash(workspace_root: str) -> str:
     return hashlib.sha256(workspace_root.encode()).hexdigest()[:12]
 
 
+#: The characters of a session id in the session file: it becomes a folder's name.
+_FILED_SESSION_ID = re.compile(r"[A-Za-z0-9._-]+")
+
+
 def _read_session_file(
     workspace_root: str,
     *,
@@ -71,21 +80,31 @@ def _read_session_file(
     cache that used to sit here served a per-event re-resolution that
     ruling 3 retired.
 
+    Any user can put a file of that name into ``/tmp``, so only this user's own
+    file is read, and only a plain name in it is an id.
+
     Returns:
-        The id, or ``None`` when the file is missing, empty, unreadable or
-        holds the retired ``unknown`` sentinel.
+        The id, or ``None`` when the file is missing, empty, unreadable, a link
+        or another user's, or holds the retired ``unknown`` sentinel or anything
+        but letters, digits, ``.``, ``_`` and ``-``.
     """
     path = (
         Path(session_dir or _runtime_dir())
         / f"ivy-session-{workspace_hash(workspace_root)}.id"
     )
     try:
-        value = path.read_text().strip()
+        value = read_own_text(path).strip()
     except OSError:
         return None
-    if value and value != "unknown":
-        return value
-    return None
+    if value in {".", "..", "unknown"} or not _FILED_SESSION_ID.fullmatch(value):
+        return None
+    return value
+
+
+def _claude_config_dir() -> Path:
+    """Claude Code's folder: ``$CLAUDE_CONFIG_DIR`` when set, else ``~/.claude``."""
+    base = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
+    return Path(base) if base else Path.home() / ".claude"
 
 
 def claude_sessions_dir() -> Path:
@@ -95,8 +114,7 @@ def claude_sessions_dir() -> Path:
     plugin's ``lib.hook_utils.session.claude_sessions_dir`` (hooks never import the
     engine).
     """
-    base = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
-    return (Path(base) if base else Path.home() / ".claude") / "sessions"
+    return _claude_config_dir() / "sessions"
 
 
 #: The three answers of :func:`claude_process_state`.
@@ -376,8 +394,19 @@ def resolve_session_log_dir(
       2. ``$IVY_WORKSPACE_ROOT/.observability/sessions/<session_id>/``
       3. ``<runtime_dir>/ivy-observability-<user id>/sessions/<session_id>/``
 
+    The second place is passed over when a link that the repository holds leads
+    it out of the workspace: its author chose where to. One that the user made
+    is followed.
+
     The user's id is in the last name because the runtime directory can be
-    shared, and one user cannot write in the folder another made there.
+    shared, and one user cannot write in the folder another made there. That
+    name can be foreseen, so the folder is made here, for the user alone, and
+    looked at afterwards. Where it is a link or another user's, the third place
+    is ``<Claude Code's folder>/panther-ivy-plugin/observability/`` instead,
+    which nobody else can write to. The plugin's hooks take the same folder when
+    they meet a planted name.
+
+    One line on standard error says it when a place is passed over.
     """
     # Lazy import: config's loader logs, and a log record can reach this module.
     from ivy_lsp.infra.config import get_config
@@ -388,14 +417,33 @@ def resolve_session_log_dir(
 
     workspace = (workspace_root or os.environ.get("IVY_WORKSPACE_ROOT", "")).strip()
     if workspace:
-        return Path(workspace) / ".observability" / "sessions" / session_id
+        place = os.path.join(".observability", "sessions", session_id)
+        found = brought_link_out(workspace, place)
+        if found is None:
+            return Path(workspace) / place
+        link, what = found
+        _tell_once(
+            f"{link}, {what}, leads out of the workspace, so this session's records "
+            "go elsewhere. IVY_OBSERVABILITY_DIR names a folder for them."
+        )
 
-    return (
-        Path(get_config().runtime_dir)
-        / f"ivy-observability-{os.getuid()}"
-        / "sessions"
-        / session_id
-    )
+    folder = Path(get_config().runtime_dir) / f"ivy-observability-{os.getuid()}"
+    with contextlib.suppress(OSError):
+        folder.mkdir(mode=0o700)
+    if is_planted(folder):
+        _tell_once(
+            f"{folder} is a link or another user's, so this session's records go to "
+            "Claude Code's folder. IVY_OBSERVABILITY_DIR names a folder for them."
+        )
+        folder = _claude_config_dir() / "panther-ivy-plugin" / "observability"
+    return folder / "sessions" / session_id
+
+
+@functools.lru_cache(maxsize=None)
+def _tell_once(line: str) -> None:
+    # Not logged: a log record can reach this module before it knows its folder.
+    with contextlib.suppress(OSError, ValueError, AttributeError):
+        sys.stderr.write(f"[ivy-lsp-logging] {line}\n")
 
 
 # --- Error reporting helper ---

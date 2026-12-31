@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from typing import Dict, List, Mapping, Optional, Set, Tuple
 
 from ivy_lsp.infra.observability import get_logger
+from ivy_lsp.infra.utils.shared_folder import is_planted
 
 logger = get_logger(__name__)
 
@@ -380,6 +381,9 @@ class FlatStagingStrategy:
         creates its staging directory once at startup and never rewrites it,
         so an hour later a live server's directory looks exactly like a
         leaked one. Deleting it breaks every subsequent include resolution.
+
+        Another user's directory is passed over: only its owner may remove it, and
+        its marker can be a pipe that nobody writes to.
         """
         tmpdir = tempfile.gettempdir()
         now = time.time()
@@ -389,6 +393,8 @@ class FlatStagingStrategy:
             if not entry.name.startswith("ivy-lsp-stage-") or not entry.is_dir(
                 follow_symlinks=False
             ):
+                continue
+            if is_planted(entry.path):
                 continue
             if own is not None and os.path.realpath(entry.path) == own:
                 continue

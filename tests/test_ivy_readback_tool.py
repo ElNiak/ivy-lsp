@@ -1,5 +1,6 @@
 """ivy_readback prepares blind input, records renderings, and reports pairs."""
 
+import errno
 import json
 import os
 import threading
@@ -11,7 +12,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from ivy_lsp.core.semantic.readback import load_readbacks, witness_hash
+from ivy_lsp.core.semantic.readback import read_stored_readbacks, witness_hash
 from ivy_lsp.core.workspace.context import WorkspaceContext
 from ivy_lsp.mcp.context import ToolContext
 from ivy_lsp.mcp.server import create_mcp_app
@@ -110,7 +111,7 @@ def test_record_persists_the_rendering(tmp_path):
         model="claude-opus-5",
         req_ids=["rfc4271:4.2.2"],
     )
-    stored = load_readbacks(str(tmp_path))
+    stored = read_stored_readbacks(str(tmp_path))[0]
     assert stored[KEY].rendering.startswith("Asserts h is zero")
     assert stored[KEY].req_ids == ["rfc4271:4.2.2"]
 
@@ -486,7 +487,7 @@ async def test_index_dir_comes_from_the_loaded_protocol_index(tmp_path):
 
     result = await _register_and_capture(ctx)(protocol="bgp", **_ONE_RENDERING)
 
-    assert list(load_readbacks(str(index_dir))) == [result["recorded"]]
+    assert list(read_stored_readbacks(str(index_dir))[0]) == [result["recorded"]]
     assert not (tmp_path / "protocol-testing").exists()
 
 
@@ -497,7 +498,7 @@ async def test_index_dir_is_inferred_when_exactly_one_protocol_is_indexed(tmp_pa
 
     result = await _register_and_capture(ctx)(**_ONE_RENDERING)
 
-    assert list(load_readbacks(index_dir)) == [result["recorded"]]
+    assert list(read_stored_readbacks(index_dir)[0]) == [result["recorded"]]
 
 
 @pytest.mark.mcp
@@ -588,7 +589,7 @@ async def test_record_refuses_a_rendering_that_names_no_witness(tmp_path):
 
     assert result["success"] is False
     assert "witness_hash" in result["message"]
-    assert load_readbacks(str(tmp_path)) == {}
+    assert read_stored_readbacks(str(tmp_path))[0] == {}
 
 
 @pytest.mark.mcp
@@ -712,7 +713,7 @@ async def test_a_rendering_of_what_was_edited_since_prepare_is_refused(
     assert result["outcome"]["reason"] == "invalid_argument"
     said = "its words, its event, the tests around it or its tag changed since"
     assert said in result["message"]
-    assert load_readbacks(index_dir) == {}
+    assert read_stored_readbacks(index_dir)[0] == {}
 
 
 @pytest.mark.mcp
@@ -729,7 +730,7 @@ async def test_a_rendering_goes_to_no_other_protocols_index(tmp_path):
     assert result["outcome"]["reason"] == "invalid_argument"
     assert "No tagged statement of 'quic'" in result["message"]
     assert "Ivy source not read: protocol-testing/quic/gone.ivy" in result["message"]
-    assert load_readbacks(quic) == {}
+    assert read_stored_readbacks(quic)[0] == {}
 
 
 @pytest.mark.mcp
@@ -769,7 +770,7 @@ async def test_a_record_without_requirement_ids_keeps_the_assertions_own_tags(tm
 
     result = await _register_and_capture(ctx)(**_ONE_RENDERING)
 
-    stored = load_readbacks(index_dir)[result["recorded"]]
+    stored = read_stored_readbacks(index_dir)[0][result["recorded"]]
     assert stored.req_ids == ["rfc4271:4.2.2"]
 
 
@@ -935,6 +936,22 @@ async def test_an_answer_to_nothing_is_refused(recorded, wrong, said):
 
 
 @pytest.mark.mcp
+async def test_an_answer_that_would_lose_another_entry_is_not_written(
+    recorded, tmp_path
+):
+    [path] = tmp_path.rglob("readbacks.json")
+    stored = json.loads(path.read_text())
+    stored["another"] = {"a_later_field": 1}
+    path.write_text(json.dumps(stored))
+    before = path.read_bytes()
+
+    result = await recorded(**_answer("matches"))
+
+    assert path.read_bytes() == before
+    assert result["success"] is False
+    assert result["message"].startswith(f"Cannot write the answer: {path} is left")
+
+
 async def test_an_answer_goes_to_no_rendering_recorded_while_it_was_checked(
     recorded, monkeypatch
 ):
@@ -974,7 +991,7 @@ def test_writers_that_run_at_once_lose_nothing_of_each_other(tmp_path):
     with ThreadPoolExecutor(4) as pool:
         list(pool.map(write, range(4)))
 
-    stored = load_readbacks(str(tmp_path))
+    stored = read_stored_readbacks(str(tmp_path))[0]
     assert len(stored) == 32
     answers = {record.answer_on("rfc4271:4.3")["answer"] for record in stored.values()}
     assert answers == {"matches"}
@@ -1285,3 +1302,101 @@ async def test_a_loaded_context_where_no_protocol_resolves_is_an_argument_error(
 
     assert data["message"].startswith("No protocol resolved; pass protocol=")
     assert data["outcome"]["reason"] == "invalid_argument"
+
+
+# ---------------------------------------------------------------------------
+# A stored file that this version cannot read is never written over
+# ---------------------------------------------------------------------------
+
+
+def _cut(text):
+    return text[:-3]
+
+
+def _newer(text):
+    stored = json.loads(text)
+    next(iter(stored.values()))["a_later_field"] = 1
+    return json.dumps(stored)
+
+
+def _another_answer(text):
+    stored = json.loads(text)
+    next(iter(stored.values()))["answers"] = {"rfc4271:4.2.2": {"answer": "partly"}}
+    return json.dumps(stored)
+
+
+#: What happened to the file, and what the refusal says of it.
+DAMAGE = {
+    "cut off": (_cut, "it is not valid JSON"),
+    "not text": (lambda text: "\udcff" + text, "it is not valid JSON"),
+    "another shape": (lambda text: f"[{text}]", "expected an object, got list"),
+    "a newer version's": (_newer, "has a missing or an unknown field"),
+    "an unknown answer": (_another_answer, "has an answer that is none of"),
+}
+
+
+@pytest.fixture
+def damaged(tmp_path, request):
+    """A protocol with two read-backs, one of them answered, in a damaged file."""
+    index_dir = _protocol(tmp_path)
+    record_readback(index_dir, KEY, "Asserts h is zero.", "m", ["rfc4271:4.2.2"])
+    answer_readback(index_dir, KEY, "Asserts h is zero.", ["rfc4271:4.2.2"], "matches")
+    record_readback(index_dir, "another", "Asserts more.", "m")
+    path = Path(index_dir) / "readbacks.json"
+    damage, said = DAMAGE[request.param]
+    path.write_text(damage(path.read_text()), errors="surrogateescape")
+    return SimpleNamespace(root=tmp_path, index_dir=index_dir, path=path, said=said)
+
+
+@pytest.mark.mcp
+@pytest.mark.parametrize("damaged", DAMAGE, indirect=True)
+async def test_a_file_that_is_not_understood_is_never_written_over(damaged):
+    """The answers in it are the user's own, and a rendering is paid for."""
+    before = damaged.path.read_bytes()
+    ctx = _StubCtx({"bgp": _StubIndex(damaged.index_dir)}, root=str(damaged.root))
+    tool_fn = _register_and_capture(ctx)
+
+    result = await tool_fn(**{**_ONE_RENDERING, "witness_hash": KEY})
+
+    assert damaged.path.read_bytes() == before
+    assert result["success"] is False
+    for part in (str(damaged.path), damaged.said, "is left as it is", "Repair the"):
+        assert part in result["message"]
+
+
+@pytest.mark.parametrize("damaged", DAMAGE, indirect=True)
+def test_nor_does_an_answer_write_over_it(damaged):
+    before = damaged.path.read_bytes()
+
+    with pytest.raises(ValueError, match="is left as it is"):
+        answer_readback(
+            damaged.index_dir, KEY, "Asserts h is zero.", ["rfc4271:4.2.2"], "matches"
+        )
+
+    assert damaged.path.read_bytes() == before
+
+
+@pytest.mark.parametrize("damaged", DAMAGE, indirect=True)
+def test_a_report_says_what_it_could_not_read(damaged):
+    report = report_readbacks(damaged.index_dir, str(damaged.root), "bgp", [])
+
+    [told] = report["warnings"]
+    assert "protocol-testing/bgp/.ivy-index/readbacks.json" in told
+    assert damaged.said in told
+
+
+def test_a_file_that_the_system_does_not_give_is_kept(tmp_path, monkeypatch):
+    index_dir = _protocol(tmp_path)
+    record_readback(index_dir, KEY, "Asserts h is zero.", "m")
+
+    def _refused(path, *args, **kwargs):
+        if os.path.basename(path) == "readbacks.json":
+            raise PermissionError(errno.EACCES, "Permission denied", path)
+        return open(path, *args, **kwargs)
+
+    with monkeypatch.context() as patched:
+        patched.setattr("ivy_lsp.core.semantic.readback.open", _refused, raising=False)
+        with pytest.raises(ValueError, match=r"cannot be read \(Permission denied\)"):
+            record_readback(index_dir, "another", "Asserts more.", "m")
+
+    assert list(read_stored_readbacks(index_dir)[0]) == [KEY]

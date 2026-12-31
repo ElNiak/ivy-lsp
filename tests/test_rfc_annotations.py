@@ -22,10 +22,8 @@ from ivy_lsp.core.semantic.rfc_annotations import (
     parse_file_rfc_annotations,
     parse_rfc_tags,
 )
-from ivy_lsp.mcp.tools._helpers import (
-    infer_protocol_from_path,
-    resolve_effective_protocol,
-)
+from ivy_lsp.infra.utils.protocol_names import infer_protocol_from_path
+from ivy_lsp.mcp.tools._helpers import resolve_effective_protocol
 from tests.helpers.access_denied import deny_listing
 from tests.helpers.diagnostics_tool import standalone_context
 from tests.helpers.unreadable_yaml import UNREADABLE_VALUES, kind_said

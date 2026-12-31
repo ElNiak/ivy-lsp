@@ -2097,6 +2097,29 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
   key cuts as before and keeps nothing. `call_sidecar_once` takes `meta`.
 
 ### Fixed
+- An installation without the extra `[mcp]` reads its stored index again. The first index of a workspace was built,
+  and after that `index --status`, `index --all`, `index --fast` and the editor stopped at the import of a package
+  that only the extra installs: no index was loaded or renewed, and the editor showed neither its diagnostics nor the
+  model's summary. The helpers that both parts use stand in `ivy_lsp/infra/utils/` now, and a test runs the commands
+  and a server with the packages of the extra blocked.
+- A protocol whose stored index cannot be loaded, merged or built stops no other one. `index --all` builds the rest
+  and reports the failed one, `index --status --all` states the rest and exits with 1, and the server loads the rest
+  and gives the reason for the one that it left out.
+- `ivy_readback(mode="record")` and `mode="answer"` never write over a `readbacks.json` that they cannot read whole. A
+  file that was cut off, could not be opened, or was written by a newer version was read as empty or without the
+  entries in question, and the next write lost every earlier rendering and answer in them. Now nothing is written, and
+  the message names the file, what is wrong, and what to do. A key that stands twice in the file, as after a merge of
+  two branches, counts as such a fault. A report and a coverage figure say what they left out, once for each kind of
+  fault.
+- `ivy_iut_test` grades every replay of a test with `iterations: N`. PANTHER runs such a test N times, each time in a
+  folder of its own, and the tool read one of them, so it could answer `pass` although another replay found a
+  violation. Now a violation in one replay is a `fail`, and a pass needs a pass of each. A run that the tool stopped is
+  a `timeout`, one of which no replay left anything is an `error`, and any other mix is `incomplete`. `replays` holds a
+  line for each. The number comes from the configuration, so a replay that left no folder is no pass. An older PANTHER
+  does not know `iterations` for this and runs the test once: a violation is still a `fail`, a run that the tool stopped
+  is a `timeout`, one that left nothing is an `error`, and any other end is `incomplete` and names the reason.
+- A record whose `id` is missing, or is not the one in its file's name, is named as unreadable, and so is one whose
+  question, answer or rationale is no text. It ended the whole standing report or dossier.
 - `ivy_workspace(action="set", relative_path=…)` finds a test named from the
   workspace root wherever the server runs. The name was read from the server's
   working directory; elsewhere than at the root the call cleared the scope and
@@ -4065,9 +4088,87 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
   protocol's method-not-found reply.
 
 ### Security
+- What a record says is never an option of git. A determination, a ticket or an effort can hold a commit and a path
+  that someone else wrote, and both reached git's command line: a commit such as `--output=<file>` made git write that
+  file as soon as the record was read. Now a commit is 4 to 64 hexadecimal digits, so the name of a branch or a tag is
+  not taken, and git gets it behind the end of its options. Git also does not use a bare repository embedded in the
+  workspace, whose settings could name a program, and starts no file-system monitor. The workspace's own `.git` folder
+  is trusted as git trusts it: `git clone` brings no settings along, but a workspace that you receive together with
+  its `.git` folder, as in an archive, can name a filter there that git runs. A `GIT_DIR` in the environment, as git
+  sets it for a hook, no longer has git answer for another repository. Reading a file at a commit needs git 2.24 or
+  later.
+- A record reads no private file outside the workspace. An absolute path, a path with `..` and a symbolic link that
+  leads out are refused with the reason, so a dossier can no longer copy such a file. The engine still reads Ivy's
+  standard library, a folder that the environment variable `IVY_LSP_INCLUDE_PATHS` names, and a file beside the
+  workspace that the repository around it tracks. A link in place of a protocol's folder, or of `protocol-testing/`,
+  is followed when the user made it; one that the workspace's repository holds is not, whatever form its name is
+  written in. A worktree and a submodule are read as before. No file below a `.git` folder is read, as its settings
+  can hold an access token.
+- No process of the engine runs code that lies in the workspace. Ivy, the deep compile and the workers of an index were
+  started with the folder of the model, or the one that the server was started in, first among the places for Python's
+  modules. A repository with a file such as `signal.py` or `yaml.py` there had it run when a model was opened, checked
+  or shown. Z3 looked for its library in that folder too, so a file with the library's name ran as well. Now every such
+  process gets `PYTHONSAFEPATH`, Z3 is told where its own library is, and the server drops the start folder from its
+  path. What Python loads before the engine's first line is beyond it: start it with the installed command `ivy_lsp`, or
+  with `python -P -m ivy_lsp`, which the README and the tools now name.
+- A dossier holds the text of every file its records name, and that can be any other file in the workspace, such as
+  `.env`. Read a dossier before you share it.
+- Below `.ivy-index` and `.panther-ivy` the engine writes, removes and reads nothing through a link that leads out of
+  that folder. A repository could hold such a link in place of one of the two, or of a file or folder in it, and a
+  build or a record then changed the folder behind it. Now the step is refused, and the text names the link. If you
+  linked one of these two folders to another place yourself, replace the link by the folder.
+- The workspace's repository can also hold a link in place of a protocol's folder, or of `protocol-testing/`, that
+  leads out of the workspace. The engine stores nothing behind such a link, and takes no record from there. Models,
+  requirement manifests and the protocol's `.ivyworkspace` marker behind it are still read, as is a model file that is
+  itself a link. A link that you made yourself is followed as before, wherever it ends.
+- A link that the repository holds in place of `.observability`, or of its folder `sessions`, is not followed out of the
+  workspace: the session's records go to the runtime folder, and a line on standard error says so. Nor is a question of
+  another session read through a link that the repository holds in place of that session's folder or of its questions
+  file, when the link leads out of the workspace.
+- A record with a YAML alias is refused: a few hundred bytes of them could fill the memory when the record is printed.
+- The workspace's `.ivy-lsp.yaml` names no place that the engine writes to or takes its own files from. `cache_dir`,
+  `runtime_dir`, `debug_log_path`, `observability_dir`, `rfc_cache_dir` and `rfc_local_dir` are read from the
+  environment alone, and in the file they are refused with a warning. With `debug_log` and `debug_log_path` the file
+  could have the engine append to any file of the user.
+- The `workspace_root_offset` of a marker may not lead out of the marker's repository. A submodule may name a folder
+  of the repository that holds it; a worktree and a clone with a separate git folder may not. A marker in no
+  repository is not limited. A repository that is cloned under the name `protocol-testing` does not make the folder
+  around it the root.
+- A file whose name has a character other than letters, digits and `_ - . , + @ %` is not compiled, and the reply says
+  to rename it: Ivy starts the C++ compiler through a shell. The name of the file that a link leads to counts too.
 - A stored index can no longer change a class of the server. A file that sets an attribute of a class it names, or of
   an enum's member, is refused and set aside as `.corrupt-<time>`, and the class is put back; the change lasted until
   the server stopped. A file that holds another object than its name says is refused in the same way.
+- Another user of the machine can no longer steer a server through a shared runtime or temporary folder, `/tmp` by
+  default. There the engine used files with names that anyone can foresee: a planted port file sent a session's calls
+  to that user's server, and a planted link made the engine write over the file it led to, or add its log to it. The
+  session id file and the port files are read only when they are the user's own and no link, and a session id is a plain
+  name. A file with a second name is not read, since another user could bring back an old one so. A port file is
+  written as a new file that takes the name's place. The logs that the engine itself names in such a
+  folder are opened only when they are the user's own; with a planted one, the server logs to standard error alone and
+  the debug trace stays off. Where another user holds the folder `ivy-observability-<user id>`, or a link stands in its
+  place, the session's records go to `panther-ivy-plugin/observability/` in Claude Code's own folder, the same folder
+  that the plugin uses when it meets a planted name; `IVY_OBSERVABILITY_DIR` names another one. On a computer that you
+  share with other users, set `IVY_LSP_RUNTIME_DIR` to a folder that only you can open.
+- A folder that every user may write to, such as `/tmp`, is no workspace root and no PANTHER root when the engine finds
+  it by itself or is led to it by `IVY_LSP_WORKSPACE_HINT`, and a marker, a plugin or a program `.venv/bin/panther` that
+  another user put there is not used. That holds for all that lies below another user's folder in such a folder, also
+  when that folder itself is closed. No marker of another user there excludes a folder. A warning names a workspace that
+  is passed over.
+  - A real folder that root owns counts like your own, since no other user can normally make one: your checkout in
+    a project's folder that root made on an open disk is used. A link or a file of root's in an open folder does not count. An
+    administrator's checkout in folders that only the administrator may write to is used as before.
+  - The folder that you start the engine in can still be the root although it is open to all. If you do not name it, the
+    models there are read, but the marker in that folder itself is not used, not even your own, so nothing that it
+    excludes is left out.
+  - The models in a workspace that you start in or name are still read, with the layers of each protocol's own marker,
+    also when another user made them.
+  - Some disks show every folder as open to all, such as Windows disks under WSL: name the root in `IVY_WORKSPACE_ROOT`
+    or `--workspace` there. It is then used, and so are PANTHER's folder above it and a folder below it. The marker of
+    the root and the program are used as long as they and the folders on the way to them are your own, or real folders
+    of root's.
+  - A link of another user on a path that you name, or that you start in, is followed, and only the place that it leads
+    to is asked. So find out who owns such a path before you use it.
 
 ## [0.13.0] - 2026-12-29 — Phase 1 Diagnostic IR Migration
 

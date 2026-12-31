@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Dict, List, Optional
 
 from ivy_lsp.core.environment import canonical_root_for_workers
 from ivy_lsp.infra.observability import get_logger
+from ivy_lsp.infra.utils.child_python import before_workers_start
 from ivy_lsp.infra.utils.process import (
     POOL_REFUSALS,
     no_worker_left,
@@ -237,6 +238,7 @@ class ParallelDeepIndexer:
             return {f: worker_parse_file(f, cfg) for f in filepaths}
 
         results: Dict[str, WorkerResult] = {}
+        before_workers_start()
         parent_path = list(sys.path)
         # Each worker records its Ivy install against this process's
         # canonical root, so a child importing another copy is reported.

@@ -14,6 +14,8 @@ Language Server Protocol (LSP) implementation for the [Ivy](https://github.com/k
 
 ## Installation
 
+Native Windows is not supported in this version: the server does not start there, because it needs Python's `fcntl` and `resource` modules. The Windows Subsystem for Linux (WSL) should work as Linux does; it is not tested. On a disk that shows every folder as open to all users, as a Windows disk can under WSL, name the workspace in `IVY_WORKSPACE_ROOT` or `--workspace`: a folder that is open to all is not used when the engine finds it by itself, but the one that you name is, and so is PANTHER's folder above it. On every computer: below another user's folder in a folder that is open to all, the engine uses no marker of a workspace root and does not run PANTHER from there, also when you name the workspace. A real folder that root owns counts like your own.
+
 ```bash
 pip install ivy-lsp
 ```
@@ -33,19 +35,23 @@ export CMAKE_POLICY_VERSION_MINIMUM=3.5  # needed with CMake 4 or later
 pip install . ./submodules/ivy-lsp
 ```
 
+`pip install ivy-lsp` gives the editor's server and the index commands. The MCP tools need `pip install "ivy-lsp[mcp]"`, or `"./submodules/ivy-lsp[mcp]"` from a clone.
+
 ## Usage
 
 Start the language server over stdio:
 
 ```bash
-python -m ivy_lsp
-```
-
-Or via the installed console script:
-
-```bash
 ivy_lsp
 ```
+
+Or with the Python that has it installed:
+
+```bash
+python -P -m ivy_lsp
+```
+
+`-P` keeps Python from loading modules of the folder that you are in; see [Workspaces from others](#workspaces-from-others).
 
 ### With VS Code
 
@@ -91,11 +97,26 @@ When using the [VS Code extension](https://github.com/ElNiak/vscode-ivy), indexi
 Standalone example:
 
 ```bash
-IVY_LSP_EXCLUDE_PATHS=submodules,test python -m ivy_lsp
+IVY_LSP_EXCLUDE_PATHS=submodules,test ivy_lsp
 ```
+
+A `.ivy-lsp.yaml` in the workspace can hold settings too, but it names no place that the engine writes to or takes its own files from, because the file comes with the workspace. `cache_dir`, `runtime_dir`, `debug_log_path`, `observability_dir`, `rfc_cache_dir` and `rfc_local_dir` are refused there, with a warning that names the environment variable to use.
+
+## Workspaces from others
+
+The engine treats a cloned workspace as written by someone else. No record in it makes the engine copy a private file from outside the workspace. No setting, no record and no link that the repository holds chooses a place outside it that the engine writes to. No Python file in it is run when you open, check or compile a model. Some things stay with you:
+
+- Start the engine with the installed command `ivy_lsp`, or with `python -P -m ivy_lsp`. Without `-P`, Python looks for the package `ivy_lsp` in the current folder first, so a workspace could bring its own.
+- Compile a model, and test with it, only when you trust the workspace: a model can hold C++ code of its own, and `ivy_iut_test` runs the program `.venv/bin/panther` that it finds in the workspace or above it.
+- A repository can hold a link in place of a protocol's folder that leads out of the workspace. The engine stores nothing behind such a link, and takes no record from there. Models, requirement manifests and the protocol's `.ivyworkspace` marker behind it are still read, as is a model file that is itself a link. Names and texts from there can then stand in the index and in replies.
+- A dossier of `ivy_workflow_state` holds the text of every file its records name, and that can be any file in the workspace except those below `.git`. Read it before you share it.
+- A workspace that you receive together with its `.git` folder, as in an archive, is trusted as git trusts it. The settings in that folder can name programs that git runs. A clone brings no such settings along.
+
+On a computer that you share with other users, set `IVY_LSP_RUNTIME_DIR` to a folder that only you can open. The files by which the parts of the engine find each other are in `/tmp` otherwise. The folder has to exist.
 
 ## Requirements
 
+- macOS or Linux; native Windows is not supported (see [Installation](#installation))
 - Python 3.11+ (the engine exits at start on an older Python, naming the floor and the interpreter it found)
 - `panther_ms_ivy` (Ivy parser and compiler, from [PANTHER-Ivy](https://github.com/ElNiak/PANTHER-Ivy))
 - `pygls` (Python LSP framework)

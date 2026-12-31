@@ -65,6 +65,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 from ivy_lsp.core.compilation.ir import CompiledModuleIR
 from ivy_lsp.core.compilation.worker import scratch_path_for
 from ivy_lsp.infra.observability import LogCategory, get_logger, log_phase
+from ivy_lsp.infra.utils.child_python import before_workers_start
 
 logger = get_logger(__name__)
 
@@ -590,6 +591,7 @@ class CompilerManager:
             callback(replace(cached, submission_order=order, closure_changed=moved))
             return None
 
+        before_workers_start()
         ctx = multiprocessing.get_context("spawn")
         parent_conn, child_conn = ctx.Pipe(duplex=False)
         try:

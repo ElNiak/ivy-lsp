@@ -71,6 +71,10 @@ _DETAILS = ("summary", "full")
 _extractor = TieredExtractor(parser_timeout=0.0, skip_tier1=True)
 
 
+#: The command of an index build that a reply offers, to be run in the workspace. With
+#: ``-P`` Python takes no module from there.
+BUILD_IN_A_SHELL = (sys.executable, "-P", "-m", "ivy_lsp", "index")
+
 #: The key ``ivy_status`` reports each Ivy run's readiness under.
 _STATUS_TOOLS = {"check": "ivy_check", "compile": "ivyc", "show": "ivy_show"}
 
@@ -1237,7 +1241,7 @@ def _still_building(job: IndexJob, protocol: str | None, root: str) -> dict:
         root: The workspace root.
     """
     folder = () if protocol is None else (os.path.join("protocol-testing", protocol),)
-    command = [sys.executable, "-m", "ivy_lsp", "index", *(folder or ("--all",))]
+    command = [*BUILD_IN_A_SHELL, *(folder or ("--all",))]
     asked = f'protocol="{protocol or "all"}", action="stop"'
     message = (
         'Do not build again: ivy_status(mode="progress") shows how far the build is, '
@@ -1485,7 +1489,7 @@ def _naming_the_full_build(summaries: list[dict], root: str) -> list[dict]:
             folder = os.path.abspath(
                 os.path.join(root, "protocol-testing", summary["protocol"])
             )
-            command = shlex.join([sys.executable, "-m", "ivy_lsp", "index", folder])
+            command = shlex.join([*BUILD_IN_A_SHELL, folder])
             error = (
                 f"{summary['errors'][0]} If a full build does not finish within this "
                 f"tool call's timeout, run it in a shell, where no timeout applies: "

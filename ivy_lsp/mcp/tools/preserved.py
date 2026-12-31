@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from ivy_lsp.infra.utils.private_files import close_to_owner, make_private_folder
+from ivy_lsp.infra.utils.protocol_store import in_its_protocol
 from ivy_lsp.mcp.tools.record_schema import PRESERVED_DIR, PRESERVED_SUB_KINDS
 
 #: The result field carrying a preserved output's pointer, or why there is none.
@@ -79,9 +80,11 @@ def write_once(folder: Path, name: str, content: bytes) -> Path:
         The file's absolute path.
 
     Raises:
-        OSError: The folder could not be made or the file not written.
+        OSError: The folder could not be made or the file not written, or a link takes
+            it out of its protocol's folder.
     """
     path = folder / name
+    in_its_protocol(str(path))
     if path.exists():
         return path.resolve()
     folder.mkdir(parents=True, exist_ok=True)

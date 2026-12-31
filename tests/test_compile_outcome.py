@@ -394,10 +394,7 @@ async def test_a_staging_failure_reads_error_staging_failed(tmp_path):
 
     out = _outcome_of(data)
     assert (out["status"], out["reason"]) == (oc.ERROR, "staging_failed")
-    assert out["detail"] == (
-        "the compile folder could not be prepared, so nothing was compiled: "
-        f"{_STAGING_DETAIL}"
-    )
+    assert out["detail"] == ("nothing was compiled: " f"{_STAGING_DETAIL}")
     assert out["partial"] is False
 
 

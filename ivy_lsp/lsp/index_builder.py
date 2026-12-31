@@ -58,6 +58,7 @@ from ivy_lsp.core.workspace.context import (
     read_manifest,
     scan_for_ivy_sources,
     second_name_refusal,
+    stored_index_path,
     stored_index_refusal,
     vouched_files,
 )
@@ -70,6 +71,8 @@ from ivy_lsp.core.workspace.detection import (
 from ivy_lsp.infra.config import get_config
 from ivy_lsp.infra.observability import get_logger
 from ivy_lsp.infra.progress import progress
+from ivy_lsp.infra.utils.child_python import before_workers_start
+from ivy_lsp.infra.utils.closed_path import cannot_be_read
 from ivy_lsp.infra.utils.folder_exclusion import path_in_workspace, why_not_searched
 from ivy_lsp.infra.utils.hashing import file_sha256
 from ivy_lsp.infra.utils.linked_folders import linked_folder_of, linked_protocol_folders
@@ -80,6 +83,8 @@ from ivy_lsp.infra.utils.process import (
     wait_in_pool,
 )
 from ivy_lsp.infra.utils.process import worker_init as _worker_init
+from ivy_lsp.infra.utils.protocol_names import identifier_problem
+from ivy_lsp.infra.utils.protocol_store import way_out
 from ivy_lsp.lsp.library_index import LibraryRows
 
 logger = get_logger(__name__)
@@ -796,8 +801,6 @@ def rebuild_calls(protocol: str) -> str:
         for a name that ``ivy_index`` does not take as one protocol's: one that
         is no bare identifier, and ``all``.
     """
-    from ivy_lsp.mcp.tools._helpers import identifier_problem
-
     in_a_shell = "`ivy_lsp index <protocol dir>` in a shell"
     if protocol == "all" or identifier_problem("protocol", protocol) is not None:
         return in_a_shell
@@ -1777,16 +1780,7 @@ class IndexBuilder:
         if not unread:
             return None
         protocol = os.path.basename(protocol_dir)
-        try:
-            from ivy_lsp.mcp.model_builder import _cannot_be_read
-
-            told = _cannot_be_read(unread)
-        except ModuleNotFoundError:
-            # The words with the remedy come from a package that imports the mcp SDK,
-            # an optional extra that a build does without.
-            told = "; ".join(
-                f"{e.filename} cannot be read: {e.strerror}" for e in unread
-            )
+        told = cannot_be_read(unread)
         return self._not_written(protocol, told, t0, files_available=len(files))
 
     @staticmethod
@@ -1834,9 +1828,14 @@ class IndexBuilder:
         self._completed = False
         try:
             self._step(protocol, "looking at its files")
-            # Asked before the status: a fresh index says nothing of a folder that
-            # was closed when it was built.
-            summary = self._unread_summary(protocol_dir)
+            why = way_out(stored_index_path(protocol_dir))
+            if why is not None:
+                # The write refuses it too, but only once every file is read.
+                summary = self._not_written(protocol, why, t0)
+            else:
+                # Asked before the status: a fresh index says nothing of a folder that
+                # was closed when it was built.
+                summary = self._unread_summary(protocol_dir)
             if summary is None and skip_fresh:
                 summary = self._fresh_summary(protocol_dir)
             if summary is None:
@@ -2388,6 +2387,7 @@ class IndexBuilder:
                 ),
             )
 
+        before_workers_start()
         parent_path = list(sys.path)
         # Each worker records its Ivy install against this process's
         # canonical root, so a child importing another copy is reported.
@@ -2486,7 +2486,8 @@ class IndexBuilder:
                 index was written, and once at the end when the last one's was not.
 
         Returns:
-            List of summary dicts (one per protocol).
+            List of summary dicts (one per protocol). A protocol whose build raises
+            gets a ``failed`` one, and the next protocol is built.
         """
         return self._under_build_lock(
             lambda: self._build_all_unlocked(on_complete), on_complete, "all protocols"
@@ -2513,9 +2514,30 @@ class IndexBuilder:
                 )
                 continue
 
-            summary = self._build_unless_stopped(
-                candidate, on_complete, skip_fresh=not self.force
-            )
+            t0 = time.monotonic()
+            try:
+                summary = self._build_unless_stopped(
+                    candidate, on_complete, skip_fresh=not self.force
+                )
+            except Exception as exc:
+                # One protocol's fault takes no other protocol's build away.
+                protocol = os.path.basename(candidate)
+                logger.error(
+                    "[%s] The build of its index failed; the build of the other "
+                    "protocols goes on",
+                    protocol,
+                    exc_info=True,
+                )
+                summary = {
+                    "protocol": protocol,
+                    "files": 0,
+                    "tests": 0,
+                    "elapsed_ms": round((time.monotonic() - t0) * 1000, 1),
+                    "status": _FAILED,
+                    "errors": [f"The build failed. {type(exc).__name__}: {exc}"],
+                }
+                if self.job is not None:
+                    self.job.finish(summary)
             summaries.append(summary)
 
         return summaries
@@ -2551,7 +2573,8 @@ class IndexBuilder:
             ``rebuild_with``, the calls that build it again, left out when a build
             finds no file to index (:meth:`finds_sources`). Without ``rebuild_with``,
             as no build helps before the cause is gone: the ``refusal`` of a second
-            name, :func:`second_name_refusal`'s text, and the ``reason`` of an index
+            name, :func:`second_name_refusal`'s text, the one of an index folder that
+            is a link out of the protocol, and the ``reason`` of an index
             that is missing or lists no file while a folder of the protocol is
             closed, :func:`closed_folders`' text.
         """
@@ -2570,14 +2593,16 @@ class IndexBuilder:
                 "total_files": 0,
             }
 
-        second_name = second_name_refusal(protocol_dir, self.workspace_root)
-        if second_name is not None:
+        unusable = second_name_refusal(protocol_dir, self.workspace_root) or way_out(
+            index_dir
+        )
+        if unusable is not None:
             return {
                 "protocol": protocol,
                 "status": "stale_major",
                 "changed_files": 0,
                 "total_files": 0,
-                "refusal": second_name,
+                "refusal": unusable,
             }
 
         if not os.path.isfile(os.path.join(index_dir, "manifest.json")):
@@ -2699,9 +2724,9 @@ def cli_index(args: list) -> int:
     another protocol's folder is not built either.
 
     Returns:
-        0 on success, 1 on error, as when an index could not be written or a folder
-        not be read, and when the folder is not searched, not there or asked for by a
-        second name.
+        0 on success, 1 on error, as when an index could not be written, a status not
+        be told or a folder not be read, and when the folder is not searched, not
+        there or asked for by a second name.
     """
     parser = argparse.ArgumentParser(
         prog="ivy-lsp index",
@@ -2806,10 +2831,18 @@ def cli_index(args: list) -> int:
 
     try:
         if parsed.status:
+            code = 0
             for candidate in (
                 [protocol_dir] if not parsed.build_all else protocol_directories(root)
             ):
-                result = builder.check_status(candidate)
+                try:
+                    result = builder.check_status(candidate)
+                except Exception as exc:
+                    # One protocol's fault takes no other protocol's status away.
+                    logger.error("The status of %s failed", candidate, exc_info=True)
+                    print(f"Error: {candidate}: {exc}", file=sys.stderr)
+                    code = 1
+                    continue
                 left_out = _not_searched(candidate, root)
                 if left_out is not None:
                     # The status holds for what is stored, and names no build to run.
@@ -2819,7 +2852,7 @@ def cli_index(args: list) -> int:
                         file=sys.stderr,
                     )
                 print(json.dumps(result, indent=2))
-            return 0
+            return code
 
         if parsed.build_all:
             summaries = builder.build_all()

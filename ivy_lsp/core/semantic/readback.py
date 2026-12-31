@@ -12,11 +12,12 @@ words at another event, or under other tests, are another witness, with a
 read-back of their own.
 
 Reading and writing are deliberately asymmetric, and that asymmetry is not a
-bug to "harmonize": an absent or corrupt ``readbacks.json`` legitimately
-means no read-back has been recorded yet, so `load_readbacks` is
-best-effort and never raises. A `ReadbackRecord.rendering` is an
-LLM-generated audit artifact, not derived data, so `save_readbacks` must
-never silently drop one — it raises on failure instead.
+bug to "harmonize": `read_stored_readbacks` never raises and says what it could not
+read, since a report or a coverage figure is worth having without what cannot be read. A
+`ReadbackRecord.rendering` is an LLM-generated audit artifact, and an answer is
+the user's own, not derived data, so nothing may silently drop one:
+`save_readbacks` raises on failure, and a writer starts from
+`load_readbacks_to_change`, which refuses a file that it cannot read whole.
 """
 
 from __future__ import annotations
@@ -27,7 +28,7 @@ import json
 import os
 import re
 import tempfile
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, field, replace
 from typing import (
     Any,
@@ -61,10 +62,8 @@ from ivy_lsp.core.semantic.rfc_annotations import (
     annotated_code_index,
     parse_file_rfc_annotations,
 )
-from ivy_lsp.infra.observability import get_logger
+from ivy_lsp.infra.utils.protocol_store import in_its_protocol
 from ivy_lsp.infra.utils.source_masking import mask_non_code
-
-logger = get_logger(__name__)
 
 READBACK_FILENAME = "readbacks.json"
 
@@ -335,33 +334,82 @@ def readbacks_version(index_dir: str) -> Optional[Tuple[int, int, int]]:
     return stat.st_ino, stat.st_mtime_ns, stat.st_size
 
 
-def load_readbacks(index_dir: str) -> Dict[str, ReadbackRecord]:
-    """Read stored read-backs, or an empty mapping when there are none.
+class ReadbacksNotUnderstood(ValueError):
+    """The stored read-backs are there, and not all of them can be read."""
+
+
+def load_readbacks_to_change(index_dir: str) -> Dict[str, ReadbackRecord]:
+    """Read every stored read-back, for a caller that writes the file back.
 
     Args:
         index_dir: Directory containing ``readbacks.json``.
 
     Returns:
-        A mapping from witness hash to its `ReadbackRecord`. Empty when the
-        file is absent, unreadable, or not valid JSON. Every returned record
-        has a list ``req_ids``, so consumers may iterate it without guarding,
-        and ``answers`` that are each one of `ANSWERS`.
+        The records of `read_stored_readbacks`; empty when the file is absent.
+
+    Raises:
+        ReadbacksNotUnderstood: If the file cannot be read, or holds anything that a
+            write of the returned records would lose. The text names the file, what
+            is wrong and what to do.
+    """
+    records, faults = read_stored_readbacks(index_dir)
+    if faults:
+        path = os.path.join(index_dir, READBACK_FILENAME)
+        raise ReadbacksNotUnderstood(
+            f"{path} is left as it is, because writing it again would lose what this "
+            f"version cannot read: {'; '.join(faults)}. Repair the file, or move it "
+            "to another name to start a new one, and call again."
+        )
+    return records
+
+
+def read_stored_readbacks(
+    index_dir: str,
+) -> Tuple[Dict[str, ReadbackRecord], List[str]]:
+    """Read the stored read-backs, and say what of the file was not understood.
+
+    It is for a reader. A caller that writes the file back takes
+    `load_readbacks_to_change`, which leaves nothing out.
+
+    Args:
+        index_dir: Directory containing ``readbacks.json``.
+
+    Returns:
+        A mapping from witness hash to its `ReadbackRecord`, and one text for each kind
+        of fault: the file as a whole, a key that stands twice, an entry left out, or a
+        field read as empty. Every record has a list ``req_ids``, so consumers may
+        iterate it without guarding, and ``answers`` that are each one of `ANSWERS`.
+        Both are empty when the file is absent.
     """
     path = os.path.join(index_dir, READBACK_FILENAME)
+    #: The entries with each kind of fault, as a newer version leaves it in all of them.
+    faulty: Dict[str, List[str]] = defaultdict(list)
+
+    def _object(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+        # JSON keeps the last of two equal keys, as a merge of two branches can leave.
+        for key, count in Counter(key for key, _ in pairs).items():
+            if count > 1:
+                what = "stands more than once, and only the last one is read"
+                faulty[what].append(f"the key {key}")
+        return dict(pairs)
+
     try:
-        with open(path, "r", encoding="utf-8") as handle:
-            raw = json.load(handle)
-    except (OSError, ValueError):
-        return {}
+        with open(in_its_protocol(path), "r", encoding="utf-8") as handle:
+            raw = json.load(handle, object_pairs_hook=_object)
+    except FileNotFoundError:
+        return {}, []
+    except OSError as exc:
+        return {}, [f"it cannot be read ({exc.strerror})"]
+    except (ValueError, RecursionError) as exc:
+        return {}, [f"it is not valid JSON ({exc})"]
     if not isinstance(raw, dict):
-        logger.warning("readbacks.json: expected an object, got %s", type(raw).__name__)
-        return {}
+        return {}, [f"expected an object, got {type(raw).__name__}"]
     out: Dict[str, ReadbackRecord] = {}
     for key, value in raw.items():
         try:
             record = ReadbackRecord(**value)
         except TypeError:
-            logger.warning("readbacks.json: skipping malformed entry %s", key)
+            faulty["has a missing or an unknown field"].append(f"entry {key}")
             continue
         # ``"req_ids": null`` survives construction: a ``default_factory``
         # does not fire for a key that is present and null, and the
@@ -372,30 +420,31 @@ def load_readbacks(index_dir: str) -> Dict[str, ReadbackRecord]:
         # ``@safe_tool`` as an error response and cost the caller its whole
         # tag-coverage result. The check is by type rather than against None
         # so a string or a number lands here too, instead of being unioned
-        # character by character.
+        # character by character. A null holds nothing, so it is no fault.
         if not isinstance(record.req_ids, list):
-            logger.warning(
-                "readbacks.json: entry %s has req_ids of type %s, not a list; "
-                "reading it as no requirement ids",
-                key,
-                type(record.req_ids).__name__,
-            )
+            if record.req_ids is not None:
+                faulty[
+                    f"has req_ids of type {type(record.req_ids).__name__}, not a list, "
+                    "read as no requirement ids"
+                ].append(f"entry {key}")
             record.req_ids = []
-        given = record.answers if isinstance(record.answers, dict) else {}
+        stored = record.answers
+        given = stored if isinstance(stored, dict) else {}
         record.answers = {
             req_id: entry
             for req_id, entry in given.items()
             if isinstance(entry, dict) and entry.get("answer") in ANSWERS
         }
-        if record.answers != value.get("answers", {}):
-            logger.warning(
-                "readbacks.json: entry %s has an answer that is none of %s; "
-                "reading it as no answer",
-                key,
-                ", ".join(ANSWERS),
-            )
+        if stored is not None and record.answers != stored:
+            faulty[
+                f"has an answer that is none of {', '.join(ANSWERS)}, read as no answer"
+            ].append(f"entry {key}")
         out[key] = record
-    return out
+    return out, [
+        f"{named[0]} {what}"
+        + (f" (and {len(named) - 1} more)" if len(named) > 1 else "")
+        for what, named in faulty.items()
+    ]
 
 
 @dataclass(frozen=True)
@@ -471,7 +520,7 @@ def hold_readbacks(
     """Hold stored read-backs against the text of the sources.
 
     Args:
-        records: The stored records, as `load_readbacks` returns them.
+        records: The stored records, as `read_stored_readbacks` returns them.
         sources: The path and the text of each source.
 
     Returns:
@@ -498,19 +547,17 @@ def hold_readbacks(
 def save_readbacks(index_dir: str, records: Dict[str, ReadbackRecord]) -> None:
     """Write read-backs to *index_dir*, creating it if needed.
 
-    Unlike `load_readbacks`, this never swallows a failure: a
+    Unlike `read_stored_readbacks`, this raises on a failure: a
     `ReadbackRecord.rendering` is an LLM-generated audit artifact, so a
     caller must be able to tell "recorded" from "silently dropped" rather
     than lose one to an unreported disk error.
 
     The write goes to a temp file in *index_dir* and is then `os.replace`-d
     into place, so a reader never observes a half-written file. A plain
-    ``open(path, "w")`` truncates first, and `load_readbacks` answers a
-    truncated file with ``{}`` -- so a crash mid-write, or two of the up-to-4
-    concurrent tool calls (or the sidecar, a second process) racing, would
-    silently discard every rendering recorded so far. That is the same loss
-    this function's raise-on-failure contract exists to prevent, arriving by
-    a different route.
+    ``open(path, "w")`` truncates first, so a crash mid-write would leave a file
+    that nobody can read, and with it every rendering recorded so far would be
+    lost. That is the same loss this function's raise-on-failure contract exists
+    to prevent, arriving by a different route.
 
     Args:
         index_dir: Directory to write ``readbacks.json`` into.
@@ -520,7 +567,7 @@ def save_readbacks(index_dir: str, records: Dict[str, ReadbackRecord]) -> None:
         OSError: If *index_dir* cannot be created, or ``readbacks.json``
             cannot be written. The existing file is left intact in that case.
     """
-    os.makedirs(index_dir, exist_ok=True)
+    os.makedirs(in_its_protocol(index_dir), exist_ok=True)
     path = os.path.join(index_dir, READBACK_FILENAME)
     # Serialize before opening anything: a serialization failure must not
     # cost the caller the file that is already on disk.

@@ -29,6 +29,7 @@ import pytest
 from ivy_lsp.core.ivy_run import IvyRunner, RunWorkspace, ServerInterpreter
 from ivy_lsp.core.public_action_probe import RESULT_MARKER, SKIP_REASONS
 from ivy_lsp.infra.utils.async_subprocess import SubprocessResult, ending_with_server
+from ivy_lsp.infra.utils.child_python import with_the_library_of_z3s_package
 
 pytestmark = pytest.mark.unit
 
@@ -121,7 +122,8 @@ async def test_probe_runs_the_child_module_under_sys_executable():
         _ok_result(_marker({"status": "ok", "isolates": {}})), timeout=42.0
     )
     cmd = mock_run.call_args[0][0]
-    assert cmd == ending_with_server([sys.executable, "-c", _PRELUDE, "model.ivy"])
+    program = with_the_library_of_z3s_package(_PRELUDE)
+    assert cmd == ending_with_server([sys.executable, "-c", program, "model.ivy"])
     assert "-m" not in cmd
     assert mock_run.call_args.kwargs["cwd"] == "/tmp"
     assert mock_run.call_args.kwargs["timeout"] == 42.0

@@ -335,7 +335,16 @@ _BOOTSTRAP = [
     # A profiled run's switch (ivy-lsp-performance ticket 13, ruling P2): a
     # file line would profile, or under R12 refuse, every server it reaches.
     ("profile", "IVY_LSP_PROFILE", "yappi"),
+    # Where the engine writes and looks for files of its own: the file comes with the
+    # workspace, whose author does not choose a place on the user's disk.
+    ("runtime_dir", "IVY_LSP_RUNTIME_DIR", "/elsewhere/rt"),
+    ("cache_dir", "IVY_LSP_CACHE_DIR", "/elsewhere/cache"),
+    ("debug_log_path", "IVY_LSP_DEBUG_LOG_PATH", "../../.profile"),
+    ("observability_dir", "IVY_OBSERVABILITY_DIR", "/elsewhere/obs"),
+    ("rfc_cache_dir", "IVY_LSP_RFC_CACHE_DIR", "/elsewhere/rfc-cache"),
+    ("rfc_local_dir", "IVY_LSP_RFC_LOCAL_DIR", "/elsewhere/rfc"),
 ]
+_PLACES = _BOOTSTRAP[-6:]
 
 
 @pytest.mark.parametrize(
@@ -596,15 +605,6 @@ _NEW_KEYS = [
         8,
     ),
     (
-        "runtime_dir",
-        "/tmp",
-        "IVY_LSP_RUNTIME_DIR",
-        "/var/rt",
-        "/var/rt",
-        "runtime_dir: /var/file\n",
-        "/var/file",
-    ),
-    (
         "progress_retention",
         900.0,
         "IVY_LSP_PROGRESS_RETENTION",
@@ -706,15 +706,6 @@ _NEW_KEYS = [
         "persistent_cache: true\n",
         True,
     ),
-    (
-        "cache_dir",
-        None,
-        "IVY_LSP_CACHE_DIR",
-        "/var/env-cache",
-        "/var/env-cache",
-        "cache_dir: /var/file-cache\n",
-        "/var/file-cache",
-    ),
 ]
 _NEW_KEY_IDS = [row[0] for row in _NEW_KEYS]
 
@@ -812,21 +803,6 @@ class TestKeyFloorsAndDerivedDefaults:
         assert len(lines) == 1, lines
         assert repr(bad) in lines[0]
 
-    def test_a_relative_file_runtime_dir_falls_back_with_a_warning(
-        self, cfg_root, caplog
-    ):
-        caplog.set_level(logging.INFO, logger=_CFG_LOGGER)
-        _write(cfg_root, "runtime_dir: rel/dir\n")
-        cfg = _fresh()
-        assert cfg.runtime_dir == "/tmp"
-        lines = [
-            r.getMessage()
-            for r in _cfg_records(caplog, logging.WARNING)
-            if "runtime_dir" in r.getMessage() and "config file" in r.getMessage()
-        ]
-        assert len(lines) == 1, lines
-        assert "'rel/dir'" in lines[0]
-
     def test_an_absolute_dir_is_honoured_without_a_warning(
         self, cfg_root, monkeypatch, caplog
     ):
@@ -836,18 +812,23 @@ class TestKeyFloorsAndDerivedDefaults:
         assert cfg.runtime_dir == "/var/rt-ok"
         assert not _cfg_records(caplog, logging.WARNING)
 
-    def test_a_relative_cache_dir_falls_back_with_a_warning(self, cfg_root, caplog):
+    def test_a_relative_cache_dir_falls_back_with_a_warning(
+        self, cfg_root, monkeypatch, caplog
+    ):
         caplog.set_level(logging.INFO, logger=_CFG_LOGGER)
-        _write(cfg_root, "cache_dir: rel/dir\n")
+        monkeypatch.setenv("IVY_LSP_CACHE_DIR", "rel/dir")
         assert _fresh().cache_dir is None
         lines = [r.getMessage() for r in _cfg_records(caplog, logging.WARNING)]
         assert len(lines) == 1, lines
-        assert "cache_dir from the config file is 'rel/dir'" in lines[0]
+        assert "cache_dir from the environment is 'rel/dir'" in lines[0]
 
-    def test_a_null_cache_dir_names_no_folder(self, cfg_root, caplog):
+    @pytest.mark.parametrize("key,env_var,value", _PLACES, ids=[b[0] for b in _PLACES])
+    def test_the_environment_names_a_place(
+        self, cfg_root, monkeypatch, caplog, key, env_var, value
+    ):
         caplog.set_level(logging.INFO, logger=_CFG_LOGGER)
-        _write(cfg_root, "cache_dir: null\n")
-        assert _fresh().cache_dir is None
+        monkeypatch.setenv(env_var, value)
+        assert getattr(_fresh(), key) == value
         assert not _cfg_records(caplog, logging.WARNING)
 
     @pytest.mark.parametrize("bad", ["4", "-1"])
@@ -1139,10 +1120,30 @@ class TestReadersHonourTheFile:
         finally:
             state._tool_executor.shutdown(wait=False)
 
-    def test_observability_dir_reaches_resolve_session_log_dir(self, cfg_root):
+    def test_the_files_debug_log_goes_to_no_place_of_the_files_choice(
+        self, cfg_root, tmp_path, monkeypatch
+    ):
+        """As a server start passes the two keys: the user's own file stays as it is."""
+        from ivy_lsp.infra.observability import handlers
+
+        victim = tmp_path / "shellrc"
+        victim.write_text("the user's own\n")
+        monkeypatch.setenv("IVY_OBSERVABILITY_DIR", str(tmp_path / "obs"))
+        monkeypatch.setenv("IVY_SESSION_ID", "a-session")
+        _write(cfg_root, f"debug_log: true\ndebug_log_path: {victim}\n")
+        cfg = _fresh()
+        assert cfg.debug_log is True
+        tracer = handlers.init_tracer(str(cfg_root), cfg.debug_log_path)
+        handlers.reset_tracer()
+        assert Path(tracer.log_path).is_relative_to(tmp_path / "obs")
+        assert victim.read_text() == "the user's own\n"
+
+    def test_observability_dir_reaches_resolve_session_log_dir(
+        self, cfg_root, monkeypatch
+    ):
         from ivy_lsp.infra.observability.session import resolve_session_log_dir
 
-        _write(cfg_root, "observability_dir: /file/obs\n")
+        monkeypatch.setenv("IVY_OBSERVABILITY_DIR", "/file/obs")
         _fresh()
         resolved = resolve_session_log_dir("sess", observability_dir=None)
         assert resolved == Path("/file/obs/sessions/sess")

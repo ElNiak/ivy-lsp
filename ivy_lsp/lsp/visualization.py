@@ -28,6 +28,7 @@ from ivy_lsp.infra.observability import (
     StructuredLogAdapter,
     get_logger,
 )
+from ivy_lsp.infra.utils.protocol_names import infer_protocol_from_path
 from ivy_lsp.infra.utils.response_cap import cap_response
 
 logger = get_logger(__name__)
@@ -400,9 +401,6 @@ def _summary_protocol(params: dict) -> Optional[str]:
     ``testFile``. An APT-layout path infers ``apt`` (the helper's documented
     limitation).
     """
-    # Lazy: lsp/ takes no module-level ivy_lsp.mcp import.
-    from ivy_lsp.mcp.tools._helpers import infer_protocol_from_path
-
     named: Optional[str] = params.get("protocol")
     if named:
         return named

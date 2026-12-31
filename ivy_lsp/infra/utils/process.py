@@ -15,6 +15,7 @@ from concurrent.futures import Future, wait
 from typing import TYPE_CHECKING, Any, Callable, Iterator, Optional
 
 from ivy_lsp.infra.observability import get_logger
+from ivy_lsp.infra.utils.child_python import use_the_library_of_z3s_package
 
 if TYPE_CHECKING:
     from concurrent.futures import ProcessPoolExecutor
@@ -250,6 +251,7 @@ def worker_init(parent_sys_path: list[str], canonical_root: str | None = None) -
     """
     new_paths = [p for p in parent_sys_path if p not in sys.path]
     sys.path[0:0] = new_paths
+    use_the_library_of_z3s_package()
 
     try:
         exit_when_parent_dies()

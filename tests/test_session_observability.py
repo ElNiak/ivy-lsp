@@ -211,7 +211,7 @@ def test_a_trace_without_a_session_folder_goes_to_one_file_per_workspace(
         opened.append(path)
         return RotatingFileHandler(tmp_path / "trace.log", **options)
 
-    monkeypatch.setattr(handlers, "PrivateRotatingFileHandler", _open_here)
+    monkeypatch.setattr(handlers, "OwnRotatingFileHandler", _open_here)
 
     roots = ["/w/one", "/w/one", "/w/two"]
     paths = [init_tracer(workspace_root=root).log_path for root in roots]

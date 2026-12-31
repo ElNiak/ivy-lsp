@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 import pytest
 
-from ivy_lsp.lsp.index_builder import cli_index
+from ivy_lsp.lsp.index_builder import IndexBuilder, cli_index
 from tests.helpers.mcp_helpers import get_mcp_app
 from tests.helpers.reply import app_payload
 
@@ -257,3 +257,62 @@ class TestTheIndexCommandBuildsWhatTheToolBuilds:
         capsys.readouterr()
         assert cli_index(["--status", str(place)]) == 0
         assert json.loads(capsys.readouterr().out)["status"] == "fresh"
+
+
+class TestOneProtocolsFaultStopsNoOther:
+    """A command for every protocol tells the fault and goes on with the next one."""
+
+    @pytest.fixture
+    def failing_on_quic(self, tmp_path, monkeypatch):
+        """Three protocols, and a way to make a step of the builder fail on ``quic``."""
+        for name in ("bgp", "quic", "tls"):
+            folder = tmp_path / "protocol-testing" / name
+            folder.mkdir(parents=True)
+            (folder / f"{name}.ivy").write_text("#lang ivy1.7\ntype t\n")
+        monkeypatch.chdir(tmp_path)
+
+        def fail(step: str) -> None:
+            real = getattr(IndexBuilder, step)
+
+            def _step(self, protocol_dir):
+                if os.path.basename(protocol_dir) == "quic":
+                    raise RuntimeError("no such reader")
+                return real(self, protocol_dir)
+
+            monkeypatch.setattr(IndexBuilder, step, _step)
+
+        return fail
+
+    @staticmethod
+    def _printed(capsys) -> dict[str, dict]:
+        """What the command printed, by protocol."""
+        text, found = capsys.readouterr().out, {}
+        while text := text.lstrip():
+            told, end = json.JSONDecoder().raw_decode(text)
+            found[told["protocol"]] = told
+            text = text[end:]
+        return found
+
+    def test_a_build(self, failing_on_quic, capsys):
+        failing_on_quic("_build_protocol_unlocked")
+
+        assert cli_index(["--all"]) == 1
+
+        built = self._printed(capsys)
+        assert {name: told["status"] for name, told in built.items()} == {
+            "bgp": "ok",
+            "quic": "failed",
+            "tls": "ok",
+        }
+        assert built["quic"]["errors"] == [
+            "The build failed. RuntimeError: no such reader"
+        ]
+
+    def test_a_status(self, failing_on_quic, capsys):
+        failing_on_quic("check_status")
+
+        assert cli_index(["--status", "--all"]) == 1
+
+        printed = capsys.readouterr()
+        assert '"bgp"' in printed.out and '"tls"' in printed.out
+        assert "protocol-testing/quic: no such reader" in printed.err

@@ -17,6 +17,7 @@ from ivy_lsp.infra.config import get_config
 from ivy_lsp.infra.observability import get_logger, trace_tool
 from ivy_lsp.infra.progress import set_detail
 from ivy_lsp.infra.utils.ivy_output import parse_ivy_output
+from ivy_lsp.infra.utils.protocol_names import identifier_problem
 from ivy_lsp.infra.utils.validation import validate_ivy_param as _validate_ivy_param
 from ivy_lsp.mcp import outcome as _outcome
 from ivy_lsp.mcp.tools import (
@@ -31,7 +32,6 @@ from ivy_lsp.mcp.tools._helpers import (
     _typed,
     deep_index_ended_early,
     graph_still_building,
-    identifier_problem,
     read_req_graph,
     req_graph_state,
     resolve_effective_protocol,
@@ -2019,10 +2019,7 @@ def _compile_outcome(
     evidence: dict | None = None
     if result.get("staging_failed"):
         status, reason = _outcome.ERROR, "staging_failed"
-        detail = (
-            "the compile folder could not be prepared, so nothing was compiled: "
-            f"{result['staging_failed']}"
-        )
+        detail = f"nothing was compiled: {result['staging_failed']}"
     elif result.get("timed_out"):
         status, reason = _outcome.INCOMPLETE, "timeout"
         detail = _compile_stop_detail(result, "the compile did not finish")
@@ -2971,8 +2968,9 @@ and C++ generation passed and the host's C++ build failed.
         Outcomes: PASS. FAIL diagnostic_error: an error diagnostic, the errors as its \
 evidence. ERROR environment_missing: every error is a cpp_compiler report of a header \
 this host lacks, or Ivy is not installed in this interpreter. ERROR ivy_crashed: Ivy \
-itself failed. ERROR staging_failed (the cause): a layered file with no layer folder \
-here yet; nothing was compiled. INCOMPLETE timeout: the run was cut. INCOMPLETE \
+itself failed. ERROR staging_failed (the cause): nothing was compiled, as for a \
+layered file with no layer folder here yet, or a file name with a character that a \
+shell may read. INCOMPLETE timeout: the run was cut. INCOMPLETE \
 aborted: any other failed run.
 
         A run is cut at compile_timeout, 300 s by default.

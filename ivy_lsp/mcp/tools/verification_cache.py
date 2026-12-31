@@ -17,6 +17,7 @@ from ivy_lsp.core.ivy_run import IvyRunner
 from ivy_lsp.core.patterns import INCLUDE_RE
 from ivy_lsp.infra.observability import get_logger
 from ivy_lsp.infra.utils.hashing import file_sha256
+from ivy_lsp.infra.utils.protocol_store import in_its_protocol, no_link_opener
 from ivy_lsp.mcp import outcome as _outcome
 
 logger = get_logger(__name__)
@@ -467,9 +468,10 @@ def append_fingerprint(
         "include_mtimes": dict(entry.include_mtimes),
         "closure_complete": entry.closure_complete,
     }
-    os.makedirs(index_dir, exist_ok=True)
+    os.makedirs(in_its_protocol(index_dir), exist_ok=True)
     path = os.path.join(index_dir, RESULT_FINGERPRINTS_FILENAME)
-    with open(path, "a", encoding="utf-8") as handle:
+    # An append goes through a link, and one can have come with the workspace.
+    with open(path, "a", encoding="utf-8", opener=no_link_opener) as handle:
         handle.write(json.dumps(record, sort_keys=True) + "\n")
         handle.flush()
         os.fsync(handle.fileno())
@@ -530,7 +532,7 @@ def load_fingerprints(index_dir: str) -> dict[VerifyKey, dict]:
     """Read the result-fingerprint ledger, keeping the latest record per key.
 
     Best-effort by design, and asymmetric with `append_fingerprint` for the
-    same reason `load_readbacks` is: an absent or damaged ledger legitimately
+    same reason `read_stored_readbacks` is: an absent or damaged ledger legitimately
     means nothing has been recorded yet, and a verification is always
     reproducible by re-running it.
 
@@ -552,7 +554,7 @@ def load_fingerprints(index_dir: str) -> dict[VerifyKey, dict]:
     path = os.path.join(index_dir, RESULT_FINGERPRINTS_FILENAME)
     out: dict[VerifyKey, dict] = {}
     try:
-        with open(path, encoding="utf-8") as handle:
+        with open(in_its_protocol(path), encoding="utf-8") as handle:
             for lineno, line in enumerate(handle, 1):
                 line = line.strip()
                 if not line:

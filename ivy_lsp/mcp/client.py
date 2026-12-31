@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from typing import Any, NamedTuple
 
 from ivy_lsp.infra.observability import get_logger
+from ivy_lsp.infra.utils.shared_folder import is_planted, read_own_text
 
 logger = get_logger(__name__)
 
@@ -378,7 +379,8 @@ def list_session_slots(
             omitted.
 
     Returns:
-        ``(path, claude_pid)`` pairs; empty when the directory cannot be read.
+        ``(path, claude_pid)`` pairs; empty when the directory cannot be read. A
+        link or another user's file is not listed: no host of this user wrote it.
     """
     directory = port_dir or _runtime_dir()
     try:
@@ -388,16 +390,20 @@ def list_session_slots(
     slots = []
     for name in names:
         match = _SESSION_SLOT_RE.match(name)
-        if match and match.group("ws_hash") == ws_hash:
-            slots.append((os.path.join(directory, name), int(match.group("pid"))))
+        path = os.path.join(directory, name)
+        if match and match.group("ws_hash") == ws_hash and not is_planted(path):
+            slots.append((path, int(match.group("pid"))))
     return slots
 
 
 def _read_port(path: str) -> int | None:
-    """The port a port file holds, or ``None`` when it is missing or corrupt."""
+    """The port a port file holds, or ``None``.
+
+    ``None`` when the file is missing or corrupt, a link, or another user's: that
+    port would send this session's calls to a server of theirs.
+    """
     try:
-        with open(path) as f:
-            return int(f.read().strip())
+        return int(read_own_text(path).strip())
     except (OSError, ValueError):
         return None
 

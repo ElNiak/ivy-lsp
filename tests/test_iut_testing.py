@@ -22,6 +22,7 @@ import yaml
 
 from ivy_lsp.infra.utils.async_subprocess import register_pid, unregister_pid
 from ivy_lsp.mcp import outcome as oc
+from ivy_lsp.mcp.tools.formatters import format_tool_body
 from tests.helpers.iut_tool import iut_test_tool, panther_root
 from tests.helpers.stand_in_runs import TIDY
 
@@ -500,10 +501,208 @@ class TestConfigErrorLeaksNoFileBytes:
         assert "Config file not found" in result["error"]
         assert str(root / "gone.yaml") in result["error"]
 
+    @pytest.mark.parametrize("value", ["many", -1, 1001, [3], "${oc.env:N}"])
+    def test_a_config_whose_number_of_replays_is_unknown_is_refused(
+        self, tmp_path, value
+    ):
+        """Else one replay of an unknown number would be graded for them all."""
+        root, submodule = panther_root(tmp_path, _FAKE_PANTHER_WRITER)
+        tests = [{"name": "t", "iterations": value, "services": {}}]
+        (root / "cfg.yaml").write_text(yaml.dump({"tests": tests}))
+        tool = iut_test_tool(str(submodule))
+        result = _run_tool(tool, protocol="bgp", config_path=str(root / "cfg.yaml"))
+        assert result["error"] == (
+            "'iterations' of the first test is no whole number from 1 to 1000 in "
+            f"config at {root / 'cfg.yaml'}"
+        )
+        assert result["outcome"]["reason"] == "invalid_argument"
+
 
 _GUARD = 'assumption_failed("m.ivy: line 3")\n'
 _VIOLATION = 'assertion_failed("m.ivy: line 9")\n'
 _TESTER = {"name": "panther_ivy", "type": "testers"}
+
+
+#: How a replay can end: its grade and what the tester printed.
+_ENDS = {
+    "pass": (_grade("NO_VIOLATION_FOUND"), "test_completed\n"),
+    "fail": (_grade("NON_COMPLIANT", "Assertion failed"), _VIOLATION),
+    "unfinished": (_grade("NO_VIOLATION_FOUND"), "> open\n"),
+    "nothing": (None, None),
+}
+
+
+def _replays_script(ends: tuple[str, ...], of: int, ending: str = "exit 1") -> str:
+    """A fake ``panther`` that leaves a folder per replay, as PANTHER names them.
+
+    Args:
+        ends: The key of ``_ENDS`` for each replay, in order.
+        of: The configured number, which can be more than *ends* has.
+        ending: The script's last command.
+
+    Returns:
+        The script's text.
+    """
+    lines = [
+        "#!/bin/sh",
+        # Linux gives a new folder a time that can lie a clock tick, some milliseconds,
+        # before the moment at which the tool started this script.
+        "sleep 0.1",
+        "exp=outputs/2000-01-01_08-00-00",
+    ]
+    for number, end in enumerate(ends, start=1):
+        run = f'"$exp/0_My_Test_replay_{number:0{len(str(of))}d}_of_{of}"'
+        lines.append(f"mkdir -p {run}/analysis {run}/logs/ivy_tester")
+        grade, stdout = _ENDS[end]
+        if grade is not None:
+            text = shlex.quote(json.dumps(grade))
+            lines.append(f"printf %s {text} > {run}/analysis/analysis_results.json")
+        if stdout is not None:
+            text = shlex.quote(stdout)
+            lines.append(f"printf %s {text} > {run}/logs/ivy_tester/stdout.log")
+    return "\n".join([*lines, ending, ""])
+
+
+class TestVerdictOfAllReplays:
+    """A first test with ``iterations: N`` runs N times, and each run counts."""
+
+    def _run(self, tmp_path, ends, of, ending="exit 1", script=None, **kwargs):
+        script = script or _replays_script(ends, of, ending)
+        root, submodule = panther_root(tmp_path, script)
+        services = {"ivy_tester": {"implementation": _TESTER}}
+        tests = [{"name": "My Test", "iterations": of, "services": services}]
+        (root / "cfg.yaml").write_text(json.dumps({"tests": tests}))
+        tool = iut_test_tool(str(submodule))
+        return _run_tool(
+            tool, protocol="bgp", config_path=str(root / "cfg.yaml"), **kwargs
+        )
+
+    @pytest.mark.parametrize(
+        ("ends", "verdict", "decides"),
+        [
+            (("pass", "pass", "pass"), "pass", None),
+            (("pass", "fail", "pass"), "fail", "replay 2 of 3: fail"),
+            (("unfinished", "nothing", "fail"), "fail", "replay 3 of 3: fail"),
+            (("pass", "pass", "unfinished"), "incomplete", "replay 3 of 3: incomplete"),
+            (("pass", "nothing", "pass"), "incomplete", "replay 2 of 3: error (no "),
+            (("pass", "pass"), "incomplete", "replay 3 of 3: error (no grade"),
+            (
+                ("nothing", "unfinished", "pass"),
+                "incomplete",
+                "replay 2 of 3: incomplete",
+            ),
+            (("nothing",) * 3, "error", "replay 1 of 3: error (no grade"),
+        ],
+    )
+    def test_the_worst_replay_decides(self, tmp_path, ends, verdict, decides):
+        """Whatever the last one is; one that left no folder is no pass."""
+        result = self._run(tmp_path, ends, of=3)
+
+        assert result["verdict"] == verdict
+        assert (result["error"] or "").startswith(decides or "")
+        assert (result["error"] is None) is (decides is None)
+        assert len(result["replays"]) == 3
+
+    def test_the_number_in_a_folders_name_is_padded(self, tmp_path):
+        result = self._run(tmp_path, ("pass",) * 9 + ("fail", "pass"), of=11)
+
+        assert (result["verdict"], len(result["replays"])) == ("fail", 11)
+        assert result["replays"][8:] == [
+            "replay 9 of 11: pass",
+            "replay 10 of 11: fail",
+            "replay 11 of 11: pass",
+        ]
+
+    @pytest.mark.parametrize(
+        ("ends", "verdict"),
+        [
+            (("pass",), "timeout"),
+            (("pass", "fail"), "fail"),
+            (("pass", "unfinished"), "timeout"),
+        ],
+    )
+    def test_a_stopped_run_is_no_pass_of_the_replays_it_did_not_reach(
+        self, tmp_path, ends, verdict
+    ):
+        result = self._run(tmp_path, ends, 3, "exec sleep 30", timeout=2)
+
+        assert result["verdict"] == verdict
+        assert result["replays"][0] == "replay 1 of 3: pass"
+        assert result["replays"][2] == "replay 3 of 3: timeout"
+
+    @pytest.mark.parametrize(
+        ("end", "verdict", "cause"),
+        [
+            ("pass", "incomplete", "That run: pass"),
+            ("unfinished", "incomplete", "That run: incomplete"),
+            ("nothing", "incomplete", "That run: error (no grade"),
+            ("fail", "fail", None),
+        ],
+    )
+    def test_an_older_panther_runs_the_test_once(self, tmp_path, end, verdict, cause):
+        """It does not know the field, and names the folder as for a single run."""
+        script = _replays_script((end,), of=3).replace("_replay_1_of_3", "")
+
+        result = self._run(tmp_path, (), of=3, script=script)
+
+        assert result["verdict"] == verdict
+        if cause is None:
+            assert "newer PANTHER" not in (result["error"] or "")
+        else:
+            assert result["error"].startswith(
+                "this PANTHER ran the test once, not 3 times: iterations needs a "
+                "newer PANTHER"
+            )
+            assert cause in result["error"] or end == "pass"
+        assert "replays" not in result
+
+    def test_one_that_was_stopped_is_a_timeout(self, tmp_path):
+        script = _replays_script(("nothing",), 3, "exec sleep 30")
+        script = script.replace("_replay_1_of_3", "")
+
+        result = self._run(tmp_path, (), of=3, script=script, timeout=2)
+
+        assert result["verdict"] == "timeout"
+
+    def test_replays_that_ended_alike_share_a_line(self, tmp_path):
+        """A thousand lines would push the rest of the reply out of it."""
+        ends = ("pass",) * 4 + ("fail", "pass", "pass")
+        body = format_tool_body("ivy_iut_test", self._run(tmp_path, ends, of=7))
+
+        assert (
+            "- replays 1 to 4 of 7: pass\n- replay 5 of 7: fail\n"
+            "- replays 6 to 7 of 7: pass\n"
+        ) in body
+
+    def test_a_long_list_leaves_room_for_the_rest(self):
+        replays = [
+            f"replay {n} of 60: {'pass' if n % 2 else 'incomplete'}"
+            for n in range(1, 61)
+        ]
+        body = format_tool_body(
+            "ivy_iut_test", {"verdict": "incomplete", "replays": replays}
+        )
+
+        assert body.count("\n- replay ") == 20
+        assert "- and 40 more lines like these" in body
+
+    def test_the_reply_shows_a_line_for_each(self, tmp_path):
+        result = self._run(tmp_path, ("pass", "fail"), of=2)
+
+        body = format_tool_body("ivy_iut_test", result)
+
+        assert "- replay 1 of 2: pass\n- replay 2 of 2: fail\n" in body
+
+    def test_a_test_that_runs_once_has_no_lines(self, tmp_path):
+        """Its folder's name has no replay in it, whatever the test is called."""
+        root, submodule = panther_root(tmp_path, _FAKE_PANTHER_WRITER)
+        services = {"ivy_tester": {"implementation": _TESTER}}
+        tests = [{"name": "My Test", "iterations": 1, "services": services}]
+        (root / "cfg.yaml").write_text(json.dumps({"tests": tests}))
+        tool = iut_test_tool(str(submodule))
+        result = _run_tool(tool, protocol="bgp", config_path=str(root / "cfg.yaml"))
+        assert result["verdict"] == "pass"
+        assert "replays" not in result
 
 
 class TestVerdictOfAFinishedRun:

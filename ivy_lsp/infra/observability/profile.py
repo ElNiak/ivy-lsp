@@ -39,9 +39,11 @@ installed in the engine's own environment (R8).
 from __future__ import annotations
 
 import atexit
+import contextlib
 import importlib
 import logging
 import os
+import tempfile
 import threading
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -186,12 +188,20 @@ def _save_stats_atomically(yappi: Any, path: str) -> None:
     """Write yappi's stats to *path* through a temporary file in its folder.
 
     ``os.replace`` makes the new file appear whole, so a process killed in the
-    middle of a save keeps the profile it saved before.
+    middle of a save keeps the profile it saved before. The folder can be one that
+    every user writes to, so the temporary file is new and has a name nobody can
+    foresee; it is made with mode 0600.
     """
-    temporary = f"{path}.tmp-{os.getpid()}"
-    yappi.get_func_stats().save(temporary, type="pstat")
-    close_to_owner(temporary)
-    os.replace(temporary, path)
+    folder, name = os.path.split(os.path.abspath(path))
+    descriptor, temporary = tempfile.mkstemp(dir=folder, prefix=f"{name}.tmp-")
+    os.close(descriptor)
+    try:
+        yappi.get_func_stats().save(temporary, type="pstat")
+        os.replace(temporary, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(temporary)
+        raise
 
 
 class _ActiveProfile:

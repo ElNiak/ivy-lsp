@@ -291,3 +291,24 @@ def test_a_matching_hash_does_not_excuse_an_edited_include(tmp_path):
 @pytest.mark.unit
 def test_a_missing_file_has_no_hash(tmp_path):
     assert content_sha_for(str(tmp_path / "nope.ivy")) == ""
+
+
+@pytest.mark.unit
+def test_a_ledger_that_is_a_link_is_not_written_through(tmp_path):
+    """A link in the folder can have come with the workspace."""
+    own = tmp_path / "of-the-user"
+    own.write_text("keep me\n")
+    index_dir = tmp_path / ".ivy-index"
+    index_dir.mkdir()
+    (index_dir / RESULT_FINGERPRINTS_FILENAME).symlink_to(own)
+
+    with pytest.raises(OSError):
+        append_fingerprint(
+            str(index_dir),
+            ("/a/f.ivy", None, None, 0),
+            _fingerprint(),
+            tool="ivy_verify",
+            status="PASS",
+        )
+
+    assert own.read_text() == "keep me\n"

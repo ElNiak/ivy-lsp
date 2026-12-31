@@ -14,7 +14,9 @@ was made is never silently trusted and never silently dropped.
 - A file, ``{path[, commit, lines, dirty, digest]}``: the path relative to the
   workspace root, at its commit when it names one, else as it is today; a
   dirty file resolves only while its bytes still match its digest. ``lines``
-  is ``N`` or ``N-M``, counted from 1.
+  is ``N`` or ``N-M``, counted from 1. What a stored citation may name
+  :mod:`ivy_lsp.infra.utils.workspace_bounds` says; the call that names a file
+  itself reads any.
 - A question row, ``{row_id, log}`` in the Question record of the session
   ``log`` names, a sibling of this process's Session folder; or
   ``{row_id, home}`` in that home's Question history. Its bytes are the row as
@@ -37,7 +39,19 @@ from typing import Any
 
 import yaml
 
-from ivy_lsp.mcp.tools.record_reader import closed_fault
+from ivy_lsp.infra.utils.brought_links import brought_link_out
+from ivy_lsp.infra.utils.closed_path import closed_fault
+from ivy_lsp.infra.utils.git_reads import (
+    GitFailed,
+    commit_fault,
+    file_at_commit,
+    repository_of,
+)
+from ivy_lsp.infra.utils.protocol_store import LeadsOut, in_its_protocol
+from ivy_lsp.infra.utils.workspace_bounds import (
+    read_in_workspace,
+    real_path_in_workspace,
+)
 from ivy_lsp.mcp.tools.record_schema import (
     PRESERVED_DIR,
     PRESERVED_SUB_KINDS,
@@ -53,7 +67,6 @@ from ivy_lsp.mcp.tools.workflow_state import (
     _state_dir,
 )
 
-_GIT_TIMEOUT_S = 2.0
 _DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
 _LINES_RE = re.compile(r"^(\d+)(?:-(\d+))?$")
 _SESSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
@@ -93,6 +106,7 @@ def resolve(
     *,
     home: str,
     session_folder: Any = OWN_SESSION,
+    named_by_the_caller: bool = False,
 ) -> bytes | Unresolvable:
     """Read what ``pointer`` names.
 
@@ -105,6 +119,9 @@ def resolve(
         session_folder: This process's Session folder, whose siblings are
             other sessions' folders; None when none is visible. Omitted, it
             is looked up.
+        named_by_the_caller: Whether the pointer came with the call. Its file may
+            then lie anywhere. One that a stored record holds may not: someone else
+            can have written the record.
 
     Returns:
         The bytes the pointer names, or why it does not resolve now.
@@ -119,7 +136,7 @@ def resolve(
         if kind == "determination":
             return _determination(ctx, pointer)
         if kind == "file":
-            return _file(ctx, pointer)
+            return _file(ctx, pointer, named_by_the_caller=named_by_the_caller)
         if kind == "question_record":
             if session_folder is OWN_SESSION:
                 session_folder = _own_session_folder()
@@ -191,7 +208,8 @@ def _journal_payload(ctx: Any, pointer: dict) -> Any:
     files = [_journal_file(state)]
     archive = os.path.join(state, _JOURNAL_ARCHIVE_DIR)
     if os.path.isdir(archive):
-        files += [os.path.join(archive, n) for n in sorted(os.listdir(archive))]
+        names = sorted(os.listdir(in_its_protocol(archive)))
+        files += [os.path.join(archive, name) for name in names]
     problems = []
     for path in files:
         try:
@@ -220,7 +238,7 @@ def _preserved_output(ctx: Any, pointer: dict, home: str) -> bytes | Unresolvabl
         return state
     path = os.path.join(state, PRESERVED_DIR, sub_kind, digest)
     try:
-        with open(path, "rb") as f:
+        with open(in_its_protocol(path), "rb") as f:
             content = f.read()
     except FileNotFoundError:
         return Unresolvable(f"no preserved {sub_kind} {digest} in home {home}")
@@ -247,38 +265,44 @@ def _determination(ctx: Any, pointer: dict) -> bytes | Unresolvable:
         return state
     path = os.path.join(state, RECORD_KINDS["determination"][1], f"{did}.yaml")
     try:
-        with open(path, "rb") as f:
+        with open(in_its_protocol(path), "rb") as f:
             return f.read()
     except FileNotFoundError:
         return Unresolvable(f"no determination {did} in home {pointer['home']}")
 
 
-def _git_bytes(cwd: str, *args: str) -> bytes:
-    return subprocess.run(
-        ["git", *args], cwd=cwd, capture_output=True, check=True, timeout=_GIT_TIMEOUT_S
-    ).stdout
-
-
-def _file(ctx: Any, pointer: dict) -> bytes | Unresolvable:
+def _file(
+    ctx: Any, pointer: dict, *, named_by_the_caller: bool
+) -> bytes | Unresolvable:
     rel = pointer.get("path")
     if not isinstance(rel, str) or not rel.strip():
         return Unresolvable("the file pointer names no path")
-    target = os.path.join(getattr(ctx, "root", None) or "", rel)
+    root = getattr(ctx, "root", None) or ""
     commit = pointer.get("commit")
     if commit:
-        folder = os.path.dirname(target)
-        while folder and not os.path.isdir(folder):
-            folder = os.path.dirname(folder)
-        top = _git_bytes(folder or ".", "rev-parse", "--show-toplevel").decode().strip()
-        in_repo = os.path.relpath(os.path.realpath(target), os.path.realpath(top))
+        target = os.path.realpath(os.path.join(root, rel))
+        if not named_by_the_caller:
+            try:
+                target = real_path_in_workspace(rel, root)
+            except LeadsOut as exc:
+                return Unresolvable(f"{rel} is not read: {exc}")
+        fault = commit_fault(commit)
+        if fault is not None:
+            return Unresolvable(fault)
+        top = repository_of(target)
+        in_repo = os.path.relpath(target, os.path.realpath(top))
         try:
-            content = _git_bytes(top, "show", f"{commit}:{in_repo}")
-        except subprocess.CalledProcessError:
-            return Unresolvable(f"no {in_repo} at commit {commit}")
+            content = file_at_commit(top, commit, in_repo)
+        except GitFailed as exc:
+            return Unresolvable(f"no {in_repo} at commit {commit} ({exc})")
     else:
         try:
-            with open(target, "rb") as f:
-                content = f.read()
+            if named_by_the_caller:
+                content = Path(root, rel).read_bytes()
+            else:
+                content = read_in_workspace(rel, root)
+        except LeadsOut as exc:
+            return Unresolvable(f"{rel} is not read: {exc}")
         except FileNotFoundError:
             return Unresolvable(f"no file {rel}")
         if pointer.get("dirty") and pointer.get("digest"):
@@ -300,6 +324,25 @@ def _file(ctx: Any, pointer: dict) -> bytes | Unresolvable:
     return b"".join(every[first - 1 : last])
 
 
+def _led_out_by_the_repository(path: Path, root: str) -> str | None:
+    """Say how a link that the repository holds leads a path out of the workspace.
+
+    None when no such link does, and for a path that does not lie in the workspace.
+    """
+    if not root:
+        return None
+    real = os.path.realpath(root)
+    # The path can name the workspace in another way than *root* does.
+    top = next((up for up in path.parents if os.path.realpath(up) == real), None)
+    if top is None:
+        return None
+    found = brought_link_out(str(top), str(path.relative_to(top)))
+    if found is None:
+        return None
+    link, what = found
+    return f"it leads out of the workspace through {os.path.relpath(link, top)}, {what}"
+
+
 def _question_row(
     ctx: Any, pointer: dict, session_folder: Path | None
 ) -> bytes | Unresolvable:
@@ -310,8 +353,15 @@ def _question_row(
             return Unresolvable(f"{log!r} is not a session id")
         if session_folder is None:
             return Unresolvable("no Session folder is visible to the engine")
-        files = sorted(Path(session_folder).parent.joinpath(log).glob(_RECORD_GLOB))
+        folder = Path(session_folder).parent / log
         where = f"the Question record of session {log}"
+        root = getattr(ctx, "root", None) or ""
+        why = _led_out_by_the_repository(folder, root)
+        files = [] if why else sorted(folder.glob(_RECORD_GLOB))
+        for path in files:
+            why = why or _led_out_by_the_repository(path, root)
+        if why is not None:
+            return Unresolvable(f"{where} is not read: {why}")
     else:
         state = _home_state(ctx, pointer.get("home"))
         if isinstance(state, Unresolvable):
@@ -319,7 +369,8 @@ def _question_row(
         files = sorted(Path(state).glob(_HISTORY_GLOB))
         where = f"the Question history of home {pointer['home']}"
     for path in files:
-        for line in path.read_text(encoding="utf-8").splitlines():
+        text = Path(in_its_protocol(str(path))).read_text(encoding="utf-8")
+        for line in text.splitlines():
             try:
                 row = json.loads(line)
             except json.JSONDecodeError:

@@ -24,6 +24,7 @@ WHITELISTED: dict[str, tuple[tuple[str, str, str], ...]] = {
         ("ivy_lsp/core/rfc/fetcher.py", "variable", "http_error_303"),
         ("ivy_lsp/core/rfc/fetcher.py", "variable", "http_error_307"),
         ("ivy_lsp/core/rfc/fetcher.py", "variable", "http_error_308"),
+        ("ivy_lsp/infra/utils/serialization.py", "method", "ignore_aliases"),
         ("ivy_lsp/lsp/server.py", "attribute", "_thread_pool"),
         ("ivy_lsp/mcp/sidecar.py", "attribute", "should_exit"),
         ("tests/helpers/http_host.py", "attribute", "should_exit"),

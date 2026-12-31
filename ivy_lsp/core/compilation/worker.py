@@ -18,6 +18,7 @@ from typing import Optional
 
 from ivy_lsp.core.compilation.ir import CompiledModuleIR
 from ivy_lsp.infra.observability import get_logger
+from ivy_lsp.infra.utils.child_python import use_the_library_of_z3s_package
 
 logger = get_logger(__name__)
 
@@ -182,6 +183,8 @@ def compiler_worker(
         if cwd:
             os.chdir(cwd)
 
+        # The folder may come from someone else, and Z3 would look there first.
+        use_the_library_of_z3s_package()
         import ivy.ivy_compiler as ic
         import ivy.ivy_logic as il
         import ivy.ivy_module as im

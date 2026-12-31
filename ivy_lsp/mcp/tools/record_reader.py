@@ -20,14 +20,19 @@ import os
 import stat
 import subprocess
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
-import yaml
-
+from ivy_lsp.infra.utils.closed_path import closed_fault
+from ivy_lsp.infra.utils.git_reads import file_at_commit, repository_of
+from ivy_lsp.infra.utils.protocol_store import LeadsOut, in_its_protocol
 from ivy_lsp.infra.utils.serialization import (
     UNREADABLE_YAML_ERRORS,
+    load_record,
     unreadable_yaml_reason,
+)
+from ivy_lsp.infra.utils.workspace_bounds import (
+    read_in_workspace,
+    real_path_in_workspace,
 )
 from ivy_lsp.mcp.tools import error_response, invalid_argument
 from ivy_lsp.mcp.tools.record_schema import (
@@ -60,7 +65,6 @@ CANNOT_SEE: tuple[str, ...] = (
     "rulings and gate verdicts from before the record began",
 )
 
-_GIT_TIMEOUT_S = 2.0
 _GATE_VERDICT_KEY = "gate"
 #: What the system answers for a path with nothing behind it, a broken link included.
 _NOTHING_THERE = (errno.ENOENT, errno.ENOTDIR, errno.ELOOP)
@@ -122,10 +126,11 @@ def read_home(ctx: Any, home: str) -> HomeRecord:
         home: A protocol under ``protocol-testing/``, or ``plugin``.
 
     Returns:
-        The home's records. A record file that is not a YAML mapping is left
-        out and named in ``unreadable``. So are all the records of one kind
-        whose folder cannot be listed, a file or a link that leads nowhere in
-        its place included; a folder that is not there holds no record.
+        The home's records. A record file that is not a YAML mapping, or whose
+        ``id`` is not the one in its name, is left out and named in
+        ``unreadable``. So are all the records of one kind whose folder cannot be
+        listed, a file or a link that leads nowhere or out of the protocol in its
+        place included; a folder that is not there holds no record.
 
     Raises:
         NoHome: When ``home`` names no home.
@@ -160,12 +165,12 @@ def record_names(state_dir: str, kind: str) -> list[str]:
 
     Raises:
         OSError: The folder cannot be listed, a file or a link that leads
-            nowhere in its place included. A caller must not read that as a
-            home with no such record.
+            nowhere or out of the protocol in its place included. A caller must
+            not read that as a home with no such record.
     """
     directory = os.path.join(state_dir, RECORD_KINDS[kind][1])
     try:
-        names = os.listdir(directory)
+        names = os.listdir(in_its_protocol(directory))
     except FileNotFoundError:
         if _leads_nowhere(directory):
             raise
@@ -207,13 +212,36 @@ def read_records(state_dir: str, kind: str, unreadable: list[str]) -> dict[str, 
 def _load(path: str) -> dict | str:
     """A record file's mapping, or why it was not read and a closed one's remedy."""
     try:
-        with open(path, encoding="utf-8") as f:
-            record = yaml.safe_load(f)
+        with open(in_its_protocol(path), encoding="utf-8") as f:
+            record = load_record(f)
     except UNREADABLE_YAML_ERRORS as exc:
         fault = closed_fault(exc)
         why = f"{fault[0]}. {fault[1]}" if fault else unreadable_yaml_reason(exc)
         return f"unreadable: {why}".splitlines()[0]
-    return record if isinstance(record, dict) else "unreadable: not a mapping"
+    problem = not_the_record_of(path, record)
+    return record if problem is None else f"unreadable: {problem}"
+
+
+def not_the_record_of(path: str, held: Any) -> str | None:
+    """Say why what a record file holds is not the record that its name promises.
+
+    Args:
+        path: The file, ``<id>.yaml``.
+        held: What was read from it.
+
+    Returns:
+        The reason; None for a mapping whose ``id`` is the one in the file's name and
+        whose question, answer and rationale are text. Every reader takes a record's
+        ``id`` for granted, and the dossier prints the three.
+    """
+    if not isinstance(held, dict):
+        return "not a mapping"
+    if held.get("id") != os.path.splitext(os.path.basename(path))[0]:
+        return "its 'id' is missing or is not the one in the file's name"
+    for name in ("question", "answer", "rationale"):
+        if held.get(name) is not None and not isinstance(held[name], str):
+            return f"its {name!r} is not text"
+    return None
 
 
 def unreadable_folders(record: HomeRecord) -> list[str]:
@@ -625,16 +653,6 @@ def reopened_for(record: HomeRecord, did: str) -> list[str]:
 # ---------------------------------------------------------------------------
 
 
-def _git_bytes(cwd: str, *args: str) -> bytes:
-    return subprocess.run(
-        ["git", *args],
-        cwd=cwd,
-        capture_output=True,
-        check=True,
-        timeout=_GIT_TIMEOUT_S,
-    ).stdout
-
-
 def version_mark(ctx: Any, determination: dict) -> str | None:
     """Whether the file a determination settled on has changed since.
 
@@ -647,7 +665,7 @@ def version_mark(ctx: Any, determination: dict) -> str | None:
         (no stamp, or a subject that is not a file); :data:`OLDER_VERSION`
         when the bytes differ or the file is gone; :data:`DIRTY_NOT_COMPARED`
         for a stamp taken dirty; or ``not compared: <reason>`` when git cannot
-        read the commit.
+        read the commit, and when a path leads out of the workspace.
     """
     subject = determination.get("subject")
     stamp = determination.get("source_stamp")
@@ -657,18 +675,21 @@ def version_mark(ctx: Any, determination: dict) -> str | None:
         return None
     if stamp.get("dirty"):
         return DIRTY_NOT_COMPARED
-    target = os.path.join(getattr(ctx, "root", None) or "", subject["file"])
-    folder = os.path.dirname(target)
-    while folder and not os.path.isdir(folder):
-        folder = os.path.dirname(folder)
+    # Someone else can have written the record: nothing in it leads out of here.
+    root = getattr(ctx, "root", None) or ""
+    named = str(subject["file"])
+    path = str(stamp["path"])
     try:
-        top = _git_bytes(folder or ".", "rev-parse", "--show-toplevel").decode().strip()
-        then = _git_bytes(top, "show", f"{stamp['commit']}:{stamp['path']}")
-    except (OSError, subprocess.SubprocessError) as exc:
+        top = repository_of(real_path_in_workspace(named, root))
+        named = path
+        stamped = real_path_in_workspace(os.path.join(top, path), root)
+        then = file_at_commit(top, stamp["commit"], path)
+    except LeadsOut as exc:
+        return f"not compared: {named}: {exc}"
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
         return f"not compared: {str(exc).splitlines()[0]}"
     try:
-        with open(os.path.join(top, stamp["path"]), "rb") as f:
-            today = f.read()
+        today = read_in_workspace(stamped, root)
     except OSError:
         return OLDER_VERSION
     return None if today == then else OLDER_VERSION
@@ -682,13 +703,14 @@ def store_size(record: HomeRecord) -> int:
     place and a link that leads nowhere hold nothing.
 
     Raises:
-        OSError: A folder of the store may not be read, or may not be entered.
+        OSError: A folder of the store may not be read, or may not be entered, or a
+            link takes it out of the protocol.
     """
     total = 0
     for sub_kind in PRESERVED_SUB_KINDS:
         folder = os.path.join(record.state_dir, PRESERVED_DIR, sub_kind)
         try:
-            names = os.listdir(folder)
+            names = os.listdir(in_its_protocol(folder))
         except OSError as exc:
             if exc.errno not in _NOTHING_THERE:
                 raise
@@ -705,37 +727,6 @@ def store_size(record: HomeRecord) -> int:
             if stat.S_ISREG(status.st_mode):
                 total += status.st_size
     return total
-
-
-def _closed_folder(path: str) -> str:
-    """The folder to open before *path* can be reached, links followed.
-
-    The first folder on the way that may not be entered; when there is none, *path*
-    itself, a folder that may not be listed or a file that may not be read.
-    """
-    real = os.path.realpath(path)
-    for folder in reversed(Path(real).parents):
-        if not os.access(str(folder), os.X_OK):
-            return str(folder)
-    return real
-
-
-def closed_fault(exc: BaseException) -> tuple[str, str] | None:
-    """Why the system refused to open or list a path, and the remedy.
-
-    Args:
-        exc: What the read or the listing raised.
-
-    Returns:
-        What is closed, as a clause that names the folder or the file to open, and
-        the remedy, a sentence; None for an error of another kind.
-    """
-    if not isinstance(exc, PermissionError) or exc.errno != errno.EACCES:
-        return None
-    if not exc.filename:
-        return None
-    closed = _closed_folder(exc.filename)
-    return f"{closed} cannot be read or entered", "Change its permissions."
 
 
 def store_line(record: HomeRecord, warnings: list[str]) -> str:

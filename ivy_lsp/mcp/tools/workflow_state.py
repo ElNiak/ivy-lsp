@@ -10,13 +10,15 @@ import json
 import os
 import tempfile
 from datetime import datetime, timezone
-from typing import Annotated, Any, Literal, get_args
+from typing import IO, Annotated, Any, Callable, Literal, get_args
 from uuid import uuid4
 
 import yaml
 from pydantic import Field
 
 from ivy_lsp.infra.observability import get_logger
+from ivy_lsp.infra.utils.protocol_names import identifier_problem
+from ivy_lsp.infra.utils.protocol_store import in_its_protocol, way_out
 from ivy_lsp.infra.utils.serialization import (
     UNREADABLE_YAML_ERRORS,
     unreadable_yaml_reason,
@@ -24,12 +26,9 @@ from ivy_lsp.infra.utils.serialization import (
     write_atomic_stream,
 )
 from ivy_lsp.mcp.tools import error_response, invalid_argument, safe_tool
-from ivy_lsp.mcp.tools._helpers import (
-    identifier_problem,
-    least_or_error,
-    validated_identifier_or_error,
-)
+from ivy_lsp.mcp.tools._helpers import least_or_error, validated_identifier_or_error
 from ivy_lsp.mcp.tools.journal_locking import journal_lock
+from ivy_lsp.mcp.tools.record_schema import RECORD_LOCK_NAME
 
 logger = get_logger(__name__)
 
@@ -44,6 +43,8 @@ _JOURNAL_FILE = "workflow-journal.yaml"
 _JOURNAL_ARCHIVE_DIR = "journal-archive"
 #: The most rows the journal may hold before its older half is archived.
 _JOURNAL_ROWS_KEPT = 200
+#: The remedy for a link that takes one of the home's files out of its protocol.
+_REMOVE_THE_LINK = "Remove the link, or put in its place what it leads to."
 
 # The canonical workflow names. Mirrors `_KNOWN_WORKFLOWS` in the plugin's
 # `hooks/scripts/lib/workflow_state/context.py`; parity is enforced by the
@@ -605,7 +606,7 @@ def _write_destination(
                 "be filed in."
             )
         return None, refusal
-    fault = _write_fault(_state_dir(protocol_dir))
+    fault = _write_fault(_state_dir(protocol_dir)) or _linked_away(protocol_dir)
     if fault is not None:
         why, remedy = fault
         return None, error_response(
@@ -665,7 +666,7 @@ def _state_dir(protocol_dir: str) -> str:
 
 
 def _ensure_state_dir(protocol_dir: str) -> str:
-    path = _state_dir(protocol_dir)
+    path = in_its_protocol(_state_dir(protocol_dir))
     os.makedirs(path, exist_ok=True)
     return path
 
@@ -676,7 +677,7 @@ def _read_active_state(state_path: str) -> dict | None:
     if not os.path.exists(filepath):
         return None
     try:
-        with open(filepath, encoding="utf-8") as f:
+        with open(in_its_protocol(filepath), encoding="utf-8") as f:
             data = yaml.safe_load(f)
     except UNREADABLE_YAML_ERRORS:
         return None
@@ -720,6 +721,28 @@ def _folder_fault(path: str) -> tuple[str, str] | None:
         return f"{path} is a link that leads nowhere", "Repair or remove the link."
     if os.path.exists(path) and not os.path.isdir(path):
         return f"{path} is not a folder", "Move or remove it."
+    why = way_out(path)
+    return None if why is None else (why, _REMOVE_THE_LINK)
+
+
+def _linked_away(protocol_dir: str) -> tuple[str, str] | None:
+    """Name the first of a home's own files that a link takes out of the protocol.
+
+    Returned as :func:`_folder_fault` returns it. Whoever wrote the repository can have
+    put the link there, so no such file is read, written or locked.
+    """
+    state = _state_dir(protocol_dir)
+    for name in (
+        _JOURNAL_FILE,
+        f"{_JOURNAL_FILE}.lock",
+        _JOURNAL_ARCHIVE_DIR,
+        RECORD_LOCK_NAME,
+        _ACTIVE_WORKFLOW_FILE,
+        _BUILD_STATE_FILE,
+    ):
+        why = way_out(os.path.join(state, name))
+        if why is not None:
+            return why, _REMOVE_THE_LINK
     return None
 
 
@@ -743,14 +766,16 @@ def _write_fault(path: str) -> tuple[str, str] | None:
 def _unreadable_home(protocol_dir: str, home: str) -> dict | None:
     """The refusal of a read over a home or state folder that cannot be used, or None.
 
-    Either may be closed, and the state folder may be broken. A home with no state
-    folder is not refused: it holds nothing yet.
+    Either may be closed, the state folder may be broken, and a link can take it, or a
+    file in it, out of the protocol. A home with no state folder is not refused: it
+    holds nothing yet.
     """
     path = _state_dir(protocol_dir)
     fault = _folder_fault(path)
     for folder in (protocol_dir, path):
         if fault is None and os.path.isdir(folder) and not os.access(folder, os.X_OK):
             fault = f"{folder} cannot be entered", "Change its permissions."
+    fault = fault or _linked_away(protocol_dir)
     if fault is None:
         return None
     why, remedy = fault
@@ -770,12 +795,12 @@ def _load_entries(filepath: str) -> list[dict]:
 
     Raises:
         JournalUnreadableError: The file cannot be reached or read, a link on it
-            or on its folder leads nowhere, or the file is not UTF-8, is
-            unparseable, holds a value YAML cannot build (a date with month 99)
-            or parses to something other than a list.
+            or on its folder leads nowhere or out of the protocol, or the file is
+            not UTF-8, is unparseable, holds a value YAML cannot build (a date
+            with month 99) or parses to something other than a list.
     """
     try:
-        os.stat(filepath)
+        os.stat(in_its_protocol(filepath))
     except OSError as exc:
         if isinstance(exc, FileNotFoundError) and not _leads_nowhere(filepath):
             return []
@@ -801,18 +826,24 @@ def _read_journal(state_path: str) -> list[dict]:
     return _load_entries(_journal_file(state_path))
 
 
-def _dump_yaml_atomic(path: str, data: Any) -> None:
+def _dump_yaml(data: Any, stream: IO[str]) -> None:
+    yaml.safe_dump(data, stream, default_flow_style=False)
+
+
+def _dump_yaml_atomic(
+    path: str, data: Any, *, write: Callable[[Any, IO[str]], None] = _dump_yaml
+) -> None:
     """Serialise *data* to *path* through the shared atomic writer.
 
     ``open(path, "w")`` truncates before the bytes land, so a crash, a full
     disk, or a serialisation error left the journal empty. The writer places
     its temp file beside *path*, which keeps the rename on one filesystem.
-    ``yaml.safe_dump`` runs exactly once per write.
+    *write* turns the data into text and runs exactly once per write.
     """
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+    os.makedirs(in_its_protocol(os.path.dirname(path)), exist_ok=True)
     write_atomic_stream(
         path,
-        lambda f: yaml.safe_dump(data, f, default_flow_style=False),
+        lambda f: write(data, f),
         mode="w",
         encoding="utf-8",
     )
@@ -990,7 +1021,8 @@ def register_workflow_state_tools(mcp: Any, ctx: Any) -> None:
                 "research, work), `text`, optional `effort`, `blockers` "
                 "([{home, id}]), `subject` ({kind, value[, file]}, kind one of "
                 "requirement_tag, file_symbol, plugin_topic), "
-                "`citations` (the files it came from, each at a commit: "
+                "`citations` (the files it came from, each at a commit, "
+                "which is named by its id and never by a branch, a tag or HEAD: "
                 '[{kind: "file", pointer: {path, commit[, lines]}[, note]}]) '
                 "and, for the user only, `deferred`. claim "
                 "takes nothing more and is refused on a claimed, closed or "

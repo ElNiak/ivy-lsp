@@ -74,22 +74,26 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
-import yaml
-
+from ivy_lsp.infra.utils.closed_path import closed_fault
+from ivy_lsp.infra.utils.git_reads import git_text
+from ivy_lsp.infra.utils.protocol_names import identifier_problem
+from ivy_lsp.infra.utils.protocol_store import LeadsOut, in_its_protocol
 from ivy_lsp.infra.utils.serialization import (
     UNREADABLE_YAML_ERRORS,
+    dump_record,
+    load_record,
     unreadable_yaml_reason,
 )
+from ivy_lsp.infra.utils.workspace_bounds import real_path_in_workspace
 from ivy_lsp.mcp.tools import error_response, invalid_argument, pointer_resolver
-from ivy_lsp.mcp.tools._helpers import identifier_problem
 from ivy_lsp.mcp.tools.journal_locking import record_lock
 from ivy_lsp.mcp.tools.plugin_snapshot import BUNDLE, snapshot_identity
 from ivy_lsp.mcp.tools.preserved import preserve
 from ivy_lsp.mcp.tools.record_reader import (
-    closed_fault,
     is_claimed,
     is_closed,
     is_open_effort,
+    not_the_record_of,
     read_records,
     record_names,
 )
@@ -305,8 +309,8 @@ def _record_path(state_dir: str, kind: str, rid: Any) -> str:
 def _read(state_dir: str, kind: str, rid: Any) -> dict:
     path = _record_path(state_dir, kind, rid)
     try:
-        with open(path, encoding="utf-8") as f:
-            record = yaml.safe_load(f)
+        with open(in_its_protocol(path), encoding="utf-8") as f:
+            record = load_record(f)
     except UNREADABLE_YAML_ERRORS as exc:
         if isinstance(exc, FileNotFoundError) and not _leads_nowhere(path):
             raise _Refused(f"no {kind} {rid} in this home") from None
@@ -318,13 +322,16 @@ def _read(state_dir: str, kind: str, rid: Any) -> dict:
             ) from None
         reason = unreadable_yaml_reason(exc)
         raise _HomeFault(f"{kind} {rid} is unreadable: {reason}") from None
-    if not isinstance(record, dict):
-        raise _HomeFault(f"{kind} {rid} is unreadable: not a mapping")
+    problem = not_the_record_of(path, record)
+    if problem is not None:
+        raise _HomeFault(f"{kind} {rid} is unreadable: {problem}")
     return record
 
 
 def _write(state_dir: str, kind: str, record: dict) -> None:
-    _dump_yaml_atomic(_record_path(state_dir, kind, record["id"]), record)
+    _dump_yaml_atomic(
+        _record_path(state_dir, kind, record["id"]), record, write=dump_record
+    )
 
 
 def _is_locked(path: str) -> bool:
@@ -845,7 +852,6 @@ _NAMED_BY_CHECK = {
 #: The prompt citation beside an AI output this action cites: the engine never
 #: sees the prompt that produced the output.
 _NO_PROMPT = "not preserved: the record action holds no prompt"
-_GIT_TIMEOUT_S = 2.0
 
 
 def _not_for_user(a: _Act) -> None:
@@ -911,7 +917,11 @@ def _placed_path(a: _Act, pointer: dict, label: str) -> str:
 
     def resolves(full: str) -> bool:
         got = pointer_resolver.resolve(
-            a.ctx, "file", {**pointer, "path": full}, home=a.home
+            a.ctx,
+            "file",
+            {**pointer, "path": full},
+            home=a.home,
+            named_by_the_caller=True,
         )
         return not isinstance(got, pointer_resolver.Unresolvable)
 
@@ -1204,8 +1214,17 @@ def _resolved(a: _Act, citation: dict, position: int) -> dict:
             citation["payload_copy"] = got
             return citation
     else:
-        got = pointer_resolver.resolve(a.ctx, kind, pointer, home=a.home)
+        got = pointer_resolver.resolve(
+            a.ctx, kind, pointer, home=a.home, named_by_the_caller=True
+        )
         if not isinstance(got, pointer_resolver.Unresolvable):
+            if kind == "file":
+                fault = _not_for_a_later_reader(a, pointer["path"])
+                if fault is not None:
+                    a.warnings.append(
+                        f"citation {position}: {pointer['path']} is kept by name "
+                        f"alone, and a dossier does not copy the file: {fault}"
+                    )
             return citation
     citation["unresolved"] = prefix + got.reason
     a.warnings.append(
@@ -1213,6 +1232,15 @@ def _resolved(a: _Act, citation: dict, position: int) -> dict:
         f"{citation['unresolved']}"
     )
     return citation
+
+
+def _not_for_a_later_reader(a: _Act, path: str) -> str | None:
+    """Say why no reader of the record opens a file that this call may name."""
+    try:
+        real_path_in_workspace(path, getattr(a.ctx, "root", None) or "")
+    except LeadsOut as exc:
+        return str(exc)
+    return None
 
 
 def _gaps(value: Any) -> list[str]:
@@ -1226,17 +1254,6 @@ def _gaps(value: Any) -> list[str]:
     return list(value)
 
 
-def _git(cwd: str, *args: str) -> str:
-    return subprocess.run(
-        ["git", *args],
-        cwd=cwd,
-        capture_output=True,
-        text=True,
-        check=True,
-        timeout=_GIT_TIMEOUT_S,
-    ).stdout.strip()
-
-
 def _source_stamp(a: _Act, subject: dict | None) -> dict:
     """The commit and path of the subject's file, and whether it is dirty.
 
@@ -1248,6 +1265,7 @@ def _source_stamp(a: _Act, subject: dict | None) -> dict:
     engine cannot compute is written null, with a warning.
     """
     stamp: dict[str, Any] = {"commit": None, "path": None, "dirty": None}
+    fault = None
     if subject is None:
         a.warnings.append("source stamp not computed: the determination has no subject")
         return stamp
@@ -1276,18 +1294,25 @@ def _source_stamp(a: _Act, subject: dict | None) -> dict:
             return stamp
         target = os.path.join(getattr(a.ctx, "root", None) or "", name)
         cwd = os.path.dirname(target)
+        fault = _not_for_a_later_reader(a, name)
     try:
         if not os.path.exists(target):
             raise FileNotFoundError(f"no such file: {target}")
-        top = _git(cwd, "rev-parse", "--show-toplevel")
+        top = git_text(cwd, "rev-parse", "--show-toplevel")
         path = os.path.relpath(os.path.realpath(target), os.path.realpath(top))
         stamp = {
-            "commit": _git(top, "rev-parse", "HEAD"),
+            "commit": git_text(top, "rev-parse", "HEAD"),
             "path": path,
-            "dirty": bool(_git(top, "status", "--porcelain", "--", path)),
+            "dirty": bool(git_text(top, "status", "--porcelain", "--", path)),
         }
     except (OSError, subprocess.SubprocessError) as exc:
         a.warnings.append(f"source stamp not computed for {target}: {exc}")
+        return stamp
+    if fault is not None:
+        a.warnings.append(
+            f"the subject's file {target} is kept by name alone, and no report "
+            f"compares it with a later version: {fault}"
+        )
     return stamp
 
 

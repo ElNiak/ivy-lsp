@@ -25,6 +25,7 @@ from ivy_lsp.core.patterns import STATE_VAR_RE as _STATE_VAR_RE
 from ivy_lsp.infra.observability import get_logger
 from ivy_lsp.infra.utils.linked_folders import linked_folder_of
 from ivy_lsp.infra.utils.position_utils import offset_to_position
+from ivy_lsp.infra.utils.protocol_names import infer_protocol_from_path
 
 logger = get_logger(__name__)
 
@@ -315,15 +316,13 @@ def compute_requirement_diagnostics(
 def _protocol_from_path(filepath: str, workspace_root: str) -> str | None:
     """Extract protocol name from a file's real path.
 
-    Delegates to ``infer_protocol_from_path`` in ``_helpers.py``. A file whose
+    Delegates to :func:`infer_protocol_from_path`. A file whose
     protocol folder is a link is asked for by the link's place in the workspace.
 
     A system model, under ``protocol-testing/apt/apt_protocols/<name>/``,
     gives ``"apt"``: it belongs to the apt protocol (the glossary's
     **Protocol** and **System model**).
     """
-    from ivy_lsp.mcp.tools._helpers import infer_protocol_from_path
-
     linked = linked_folder_of(filepath, workspace_root)
     return infer_protocol_from_path(filepath if linked is None else linked[1])
 

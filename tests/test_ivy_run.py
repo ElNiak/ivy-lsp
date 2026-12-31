@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -580,3 +581,45 @@ async def test_a_run_gives_the_document_its_own_error(
     (found,) = document_diagnostics(result, model)
     assert (found["line"], found["severity"]) == (line, "error")
     assert result["error_summary"] == summary
+
+
+@pytest.mark.parametrize(
+    "name", ["a;touch run.ivy", "$(run).ivy", "a b.ivy", "-o.ivy", "target=x.ivy"]
+)
+async def test_a_file_name_that_a_shell_would_read_is_not_compiled(tmp_path, name):
+    """Ivy starts the C++ compiler through a shell, with the file's name in the line."""
+    interpreter = ScriptedInterpreter()
+    model = tmp_path / name
+    model.write_text("#lang ivy1.7\n")
+
+    result = await _runner(interpreter).compile(str(model))
+
+    assert interpreter.calls == []
+    assert repr(name) in result["staging_failed"]
+    assert "rename the file" in result["error_summary"]
+
+
+async def test_nor_is_a_file_that_a_link_with_a_plain_name_leads_to(tmp_path):
+    """With layers, a file of none is compiled by its own name, not by the link's."""
+    interpreter = ScriptedInterpreter()
+    layers = SimpleNamespace(file_to_layer={"/elsewhere.ivy": "bgp"})
+    runner = IvyRunner(interpreter, lambda: RunWorkspace(layers, None))
+    (tmp_path / "a;touch run.ivy").write_text("#lang ivy1.7\n")
+    model = tmp_path / "plain.ivy"
+    model.symlink_to("a;touch run.ivy")
+
+    result = await runner.compile(str(model))
+
+    assert interpreter.calls == []
+    assert "'a;touch run.ivy' has a character other" in result["staging_failed"]
+
+
+@pytest.mark.parametrize("name", ["quic_server_test-1.2.ivy", "_a+b.ivy"])
+async def test_a_plain_file_name_is_compiled(tmp_path, name):
+    interpreter = ScriptedInterpreter()
+    model = tmp_path / name
+    model.write_text("#lang ivy1.7\n")
+
+    result = await _runner(interpreter).compile(str(model))
+
+    assert result["staging_failed"] is None and len(interpreter.calls) == 1

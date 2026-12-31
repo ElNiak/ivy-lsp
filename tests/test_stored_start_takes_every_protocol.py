@@ -21,7 +21,7 @@ import os
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Dict, List, Optional, Set
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 from lsprotocol.types import SymbolKind
@@ -32,10 +32,12 @@ from ivy_lsp.core.indexer.include_resolver import IncludeResolver
 from ivy_lsp.core.parsing import tiered_extractor
 from ivy_lsp.core.parsing.fallback_parser import FallbackOnlyParser
 from ivy_lsp.core.parsing.symbols import IvySymbol
+from ivy_lsp.core.workspace import context as stored
 from ivy_lsp.core.workspace.context import StalenessInfo, WorkspaceContext
 from ivy_lsp.core.workspace.detection import WorkspaceLayer
 from ivy_lsp.lsp.index_builder import INDEX_FORMAT_VERSION
 from ivy_lsp.lsp.server import IvyLanguageServer
+from tests.helpers.mcp_child import build_toy_workspace
 
 pytestmark = pytest.mark.unit
 
@@ -180,6 +182,10 @@ def _not_taken_lines(caplog) -> List[str]:
     return [r.getMessage() for r in caplog.records if _NOT_TAKEN in r.getMessage()]
 
 
+def _raising(error: Exception) -> Mock:
+    return Mock(side_effect=error)
+
+
 class TestAStoredStartHoldsEveryProtocol:
     def test_every_protocols_rows_reach_the_indexers_graph(self, ws, caplog):
         caplog.set_level(logging.INFO)
@@ -318,29 +324,54 @@ class TestTheLoadOfTheStoredIndexesReturns:
 
         assert context.indexes_loaded() is True
 
-    def test_not_when_the_load_raised_midway(self, tmp_path, monkeypatch):
-        root = Path(os.path.realpath(tmp_path))
-        for proto in ("apt", "bgp"):
-            index_dir = root / "protocol-testing" / proto / ".ivy-index"
-            index_dir.mkdir(parents=True)
-            (index_dir / "manifest.json").write_text("{}")
-            (root / "protocol-testing" / proto / f"{proto}.ivy").write_text(
-                "#lang ivy1.7\n"
-            )
-        failing = str(
-            root / "protocol-testing" / "bgp" / ".ivy-index" / "manifest.json"
+    def test_not_when_the_load_raised(self, tmp_path, monkeypatch):
+        context = WorkspaceContext.detect_only(str(tmp_path))
+        monkeypatch.setattr(
+            "ivy_lsp.core.workspace.context.protocol_directories",
+            _raising(OSError("the disk went away")),
         )
-        isfile = os.path.isfile
-
-        def _isfile(path):
-            if os.path.realpath(path) == failing:
-                raise OSError("the disk went away")
-            return isfile(path)
-
-        context = WorkspaceContext.detect_only(str(root))
-        monkeypatch.setattr(os.path, "isfile", _isfile)
 
         with pytest.raises(OSError):
             context.load_indexes()
 
         assert context.indexes_loaded() is False
+
+    def test_a_protocol_whose_load_fails_takes_no_other_ones_index(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        root = build_toy_workspace(tmp_path / "ws", ("apt", "bgp", "quic"))
+        look = stored.scan_for_ivy_sources
+
+        def _look(folder):
+            if os.path.basename(folder) == "bgp":
+                raise RuntimeError("no such reader")
+            return look(folder)
+
+        context = WorkspaceContext.detect_only(str(root))
+        monkeypatch.setattr(stored, "scan_for_ivy_sources", _look)
+
+        with caplog.at_level(logging.WARNING, logger="ivy_lsp"):
+            context.load_indexes()
+
+        assert sorted(context.protocol_indexes) == ["apt", "quic"]
+        assert context.index_refusals == {
+            "bgp": "its load failed: RuntimeError: no such reader"
+        }
+        assert context.indexes_loaded() is True
+        assert "Loading the stored index of protocol bgp failed" in caplog.text
+
+
+class TestAMergeThatFails:
+    def test_leaves_the_start_to_the_scan(self, ws, monkeypatch, caplog):
+        """The scan needs nothing of what is stored."""
+        monkeypatch.setattr(
+            "ivy_lsp.mcp.model_builder.merge_stored_requirement_graphs",
+            _raising(RuntimeError("no such reader")),
+        )
+        caplog.set_level(logging.INFO)
+
+        server = ws.start(ws.loaded_context({}))
+
+        assert server._indexer.get_deep_index_progress()["file_statuses"]
+        [line] = _not_taken_lines(caplog)
+        assert "(their merge failed: RuntimeError: no such reader)" in line

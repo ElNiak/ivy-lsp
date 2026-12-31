@@ -35,6 +35,7 @@ import threading
 from contextlib import contextmanager
 from typing import Iterator
 
+from ivy_lsp.infra.utils.protocol_store import in_its_protocol, no_link_opener
 from ivy_lsp.mcp.tools.record_schema import RECORD_LOCK_NAME
 
 #: The journal's own sidecar; the record lock is never taken while it is held.
@@ -63,7 +64,8 @@ def _flock(lock_path: str) -> Iterator[None]:
         raise LockOrderError(
             f"lock is not re-entrant: this thread already holds {lock_path}"
         )
-    with open(lock_path, "a") as lockf:
+    # A link that came with the workspace would have the file made where it leads.
+    with open(lock_path, "a", opener=no_link_opener) as lockf:
         fcntl.flock(lockf.fileno(), fcntl.LOCK_EX)
         held.add(key)
         try:
@@ -92,8 +94,9 @@ def journal_lock(journal_path: str) -> Iterator[None]:
 
     Raises:
         LockOrderError: When this thread already holds this lock.
+        LeadsOut: When a link takes the file, or its folder, out of its protocol.
     """
-    os.makedirs(os.path.dirname(journal_path), exist_ok=True)
+    os.makedirs(os.path.dirname(in_its_protocol(journal_path)), exist_ok=True)
     with _flock(journal_path + ".lock"):
         yield
 
@@ -115,6 +118,7 @@ def record_lock(state_dir: str) -> Iterator[None]:
     Raises:
         LockOrderError: When this thread holds the journal's lock, or already
             holds this record lock.
+        LeadsOut: When a link takes the state directory out of its protocol.
     """
     for held in _held_paths():
         if os.path.basename(held) == _JOURNAL_SIDECAR:
@@ -122,6 +126,6 @@ def record_lock(state_dir: str) -> Iterator[None]:
                 "the record lock is taken before the journal lock, never inside "
                 f"it: this thread holds {held}"
             )
-    os.makedirs(state_dir, exist_ok=True)
+    os.makedirs(in_its_protocol(state_dir), exist_ok=True)
     with _flock(os.path.join(state_dir, RECORD_LOCK_NAME)):
         yield

@@ -47,10 +47,12 @@ from ivy_lsp.infra.utils.async_subprocess import (
     kill_multiprocessing_children,
     starts_a_command_here,
 )
+from ivy_lsp.infra.utils.child_python import leave_the_start_folder
 from ivy_lsp.infra.utils.private_files import (
     PrivateRotatingFileHandler,
     make_private_folder,
 )
+from ivy_lsp.infra.utils.shared_folder import OwnRotatingFileHandler
 from ivy_lsp.mcp.client import set_sidecar_port
 from ivy_lsp.mcp.sdk_requirement import UnusableMcpError
 from ivy_lsp.mcp.sidecar import _remove_port_file
@@ -89,7 +91,8 @@ def _setup_log_rotation() -> str | None:
     Writes to the session log directory when available, falling back to
     ``/tmp/ivy-lsp.log``.  Returns the resolved log path, or None when that file
     cannot be opened: one WARNING says so and the server logs to stderr alone.
-    Only the file's owner can read it.
+    Only the file's owner can read it. The two names in a temporary folder can be
+    foreseen by other users, so a link or another user's file there is not opened.
 
     The launcher (``start-ivy-server.sh``) normally names the file and hands
     it over as ``IVY_LSP_LOG_FILE``. A spawn that carries no environment --
@@ -108,6 +111,7 @@ def _setup_log_rotation() -> str | None:
     """
     log = logging.getLogger(__name__)
     log_path = os.environ.get("IVY_LSP_LOG_FILE", "")
+    handler_type = PrivateRotatingFileHandler
     if not log_path:
         try:
             from ivy_lsp.infra.observability.session import (
@@ -120,17 +124,17 @@ def _setup_log_rotation() -> str | None:
                 log_path = os.path.join(
                     tempfile.gettempdir(), f"ivy-lsp-{os.getpid()}.log"
                 )
+                handler_type = OwnRotatingFileHandler
             else:
                 session_dir = resolve_session_log_dir(session_id)
                 make_private_folder(session_dir)
                 log_path = str(session_dir / _launcher_style_log_name())
         except Exception as exc:
             # The last resort: the steps above failed, so the name depends on
-            # nothing. Others on the machine can foresee it, which is accepted:
-            # log lines go there, and the engine never reads the file back. A link
-            # planted there may be followed; the file it leads to is then closed to
-            # other users.
+            # nothing. Others on the machine can foresee it, so the file is opened
+            # only when it is this user's own.
             log_path = "/tmp/ivy-lsp.log"  # nosec B108
+            handler_type = OwnRotatingFileHandler
             log.warning(
                 "Session log path resolution failed (%s: %s); trying %s",
                 type(exc).__name__,
@@ -146,7 +150,7 @@ def _setup_log_rotation() -> str | None:
     except (ValueError, TypeError):
         backup_count = 3
     try:
-        handler = PrivateRotatingFileHandler(
+        handler = handler_type(
             log_path,
             maxBytes=max_bytes,
             backupCount=backup_count,
@@ -546,6 +550,7 @@ def stop_full_collections(log: logging.Logger) -> tuple[int, int, int]:
 def main():
     """Start the Ivy Language Server in LSP, MCP, or unified mode."""
     startup_t0 = time.perf_counter()
+    leave_the_start_folder()
     startup_call_id = f"startup-{os.getpid()}"
     with call_context(startup_call_id):
         _main_impl(startup_t0)

@@ -39,7 +39,8 @@ from ivy_lsp.core.parsing.parser_session import ParserSession, build_lock_holder
 from ivy_lsp.core.parsing.tiered_extractor import TieredExtractor
 from ivy_lsp.core.workspace.context import WorkspaceContext
 from ivy_lsp.core.workspace.detection import WorkspaceConfig
-from ivy_lsp.lsp.index_builder import IndexBuilder
+from ivy_lsp.infra.progress import progress
+from ivy_lsp.lsp.index_builder import IndexBuilder, IndexJob
 from tests.helpers.build_lock import (
     assert_fixture_asks_for_the_lock,
     build_lock_is_free,
@@ -384,9 +385,8 @@ def _call_entry(entry: str, ws: Path, **kwargs):
     return builder.build_protocol(str(ws / "protocol-testing" / "quic"), **kwargs)
 
 
-@pytest.mark.parametrize("entry", ["build_all", "build_protocol"])
 def test_a_raising_body_still_releases_the_build_lock_and_skips_on_complete(
-    entry, tmp_path, monkeypatch
+    tmp_path, monkeypatch
 ):
     ws = _workspace(tmp_path / "ws")
     calls: list[str] = []
@@ -397,12 +397,52 @@ def test_a_raising_body_still_releases_the_build_lock_and_skips_on_complete(
     _observe_body(monkeypatch, _boom)
 
     with pytest.raises(RuntimeError, match="body failed"):
-        _call_entry(entry, ws, on_complete=lambda: calls.append("on_complete"))
+        _call_entry(
+            "build_protocol", ws, on_complete=lambda: calls.append("on_complete")
+        )
 
     assert build_lock_holder() is None
     # Only a build that returns completes: as before, a raise skips the
     # reload and invalidation.
     assert calls == []
+
+
+def test_a_build_of_every_protocol_returns_what_raised_and_releases_the_lock(
+    tmp_path, monkeypatch
+):
+    ws = _workspace(tmp_path / "ws")
+
+    def _boom(_protocol_dir):
+        raise RuntimeError("body failed")
+
+    _observe_body(monkeypatch, _boom)
+
+    [summary] = _call_entry("build_all", ws)
+
+    assert (summary["protocol"], summary["status"]) == ("quic", "failed")
+    assert summary["errors"] == ["The build failed. RuntimeError: body failed"]
+    assert build_lock_holder() is None
+
+
+def test_a_job_counts_the_protocol_whose_build_raised_as_failed(tmp_path, monkeypatch):
+    ws = _workspace(tmp_path / "ws", ("bgp", "quic"))
+    job = IndexJob(str(ws), ["bgp", "quic"], every=True)
+
+    def _boom(protocol_dir):
+        if protocol_dir.endswith("bgp"):
+            raise RuntimeError("body failed")
+
+    _observe_body(monkeypatch, _boom)
+    config = WorkspaceConfig(workspace_root=str(ws), detected_by="test")
+
+    summaries = IndexBuilder(str(ws), config, workers=1, job=job).build_all()
+    assert [s["status"] for s in job.summaries()] == ["failed", "empty"]
+    job.end(summaries)
+
+    assert progress.get("index:all")["phase"] == "failed"
+    assert job.how_far() == (
+        "1 of 2 protocols done; bgp failed: The build failed. RuntimeError: body failed"
+    )
 
 
 @pytest.mark.parametrize("entry", ["build_all", "build_protocol"])

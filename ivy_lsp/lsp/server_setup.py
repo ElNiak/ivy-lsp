@@ -640,16 +640,24 @@ class ServerSetupMixin(_SetupBase):
         elif ws_ctx is None:
             reason = NO_STORED_INDEX
         else:
-            merge = merge_stored_requirement_graphs(
-                ws_ctx.protocol_indexes, ws_root, tier1_available
-            )
-            if merge.graph is not None:
-                return merge.graph
-            reason = NO_STORED_INDEX
-            if merge.skipped:
-                reason = "a protocol's stored graph cannot be used: " + ", ".join(
-                    merge.skipped
+            try:
+                merge = merge_stored_requirement_graphs(
+                    ws_ctx.protocol_indexes, ws_root, tier1_available
                 )
+            except Exception as exc:
+                # The scan needs nothing of what is stored.
+                logger.warning(
+                    "The stored requirement graphs could not be merged", exc_info=True
+                )
+                reason = f"their merge failed: {type(exc).__name__}: {exc}"
+            else:
+                if merge.graph is not None:
+                    return merge.graph
+                reason = NO_STORED_INDEX
+                if merge.skipped:
+                    reason = "a protocol's stored graph cannot be used: " + ", ".join(
+                        merge.skipped
+                    )
         logger.info("Stored start not taken (%s): scanning the workspace", reason)
         return None
 

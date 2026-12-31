@@ -70,6 +70,7 @@
     "tests/test_ivy_pattern_canonicalisation.py",
     "tests/test_ivy_regex_indentation.py",
     "tests/test_legacy_checks.py",
+    "tests/test_no_code_of_the_workspace_runs.py::test_whoever_starts_worker_processes_keeps_the_start_folder_out",
     "tests/test_no_raw_dict_diagnostics.py",
     "tests/test_outcome_contract_parity.py",
     "tests/test_parity_guard.py",
@@ -84,7 +85,8 @@
     "tests/test_subsystem_log_levels.py::test_every_module_takes_its_logger_from_get_logger",
     "tests/test_test_name_discipline.py",
     "tests/test_tool_description_budget.py",
-    "tests/test_vulture_findings_are_whitelisted.py"
+    "tests/test_vulture_findings_are_whitelisted.py",
+    "tests/test_without_the_mcp_extra.py::test_only_the_mcp_server_imports_the_tools"
   ],
   "pass": ["PATH", "HOME", "LANG", "LC_ALL"],
   "variables": {

@@ -25,11 +25,11 @@ from typing import Any
 from uuid import uuid4
 
 from ivy_lsp.infra.observability import get_logger
+from ivy_lsp.infra.utils.protocol_names import identifier_problem
 from ivy_lsp.mcp.outcome import ERROR, FAIL, INCOMPLETE, PASS, VACUOUS
 from ivy_lsp.mcp.outcome import check_evaluated as _evaluated
 from ivy_lsp.mcp.outcome import compute_verify_outcome as _verify_outcome
 from ivy_lsp.mcp.outcome import isolate_summary as _isolate_summary
-from ivy_lsp.mcp.tools._helpers import identifier_problem
 from ivy_lsp.mcp.tools.workflow_state import (
     _append_journal_entries,
     _read_active_state,

@@ -22,8 +22,10 @@ environment.
 
 *Bootstrap keys* locate the file or are read before it (the workspace roots and
 the log setup), so they are environment-only; a file that sets one is warned
-about and the value ignored. *Plumbing* (``IVY_PID_FILE``, the session
-ids, ``Z3DIR``, ...) stays outside the loader, and so does the starting
+about and the value ignored. So are the keys that name a place for the engine's own
+files (logs, caches, runtime files, stored RFC texts): the file comes with the
+workspace, and someone else may have written it. *Plumbing* (``IVY_PID_FILE``,
+the session ids, ``Z3DIR``, ...) stays outside the loader, and so does the starting
 workspace, read by :func:`starting_workspace` with its own rule.
 
 Individual modules import and use the singleton :func:`get_config` (reading it
@@ -77,12 +79,19 @@ def _builtin_tool_rows() -> dict[str, float]:
 
 
 # Env-only keys, refused in the file. The last three have no ServerConfig field:
-# the log bootstrap reads them straight from the environment.
+# the log bootstrap reads them straight from the environment. Those that name a place
+# would let the author of a workspace choose where the engine writes on the user's disk.
 _BOOTSTRAP_ENV = {
     "workspace_root": "IVY_WORKSPACE_ROOT",
     "workspace_hint": "IVY_LSP_WORKSPACE_HINT",
     "log_level": "IVY_LSP_LOG_LEVEL",
     "profile": "IVY_LSP_PROFILE",
+    "cache_dir": "IVY_LSP_CACHE_DIR",
+    "runtime_dir": "IVY_LSP_RUNTIME_DIR",
+    "debug_log_path": "IVY_LSP_DEBUG_LOG_PATH",
+    "observability_dir": "IVY_OBSERVABILITY_DIR",
+    "rfc_cache_dir": "IVY_LSP_RFC_CACHE_DIR",
+    "rfc_local_dir": "IVY_LSP_RFC_LOCAL_DIR",
     "log_file": "IVY_LSP_LOG_FILE",
     "log_max_bytes": "IVY_LSP_LOG_MAX_BYTES",
     "log_backup_count": "IVY_LSP_LOG_BACKUP_COUNT",
@@ -154,7 +163,7 @@ _KEYS: tuple[_Key, ...] = (
     _Key("prewarm_graph", "bool", "IVY_LSP_PREWARM_GRAPH", False),
     # The workspace index's file cache on disk; see the fields.
     _Key("persistent_cache", "bool", "IVY_LSP_PERSISTENT_CACHE", False),
-    _Key("cache_dir", "opt_str", "IVY_LSP_CACHE_DIR"),
+    _Key("cache_dir", "opt_str", "IVY_LSP_CACHE_DIR", bootstrap=True),
     # Tool timeout scale (the per-tool rows are the ``tool_timeouts`` map)
     _Key("tool_timeout_scale", "float", _TOOL_TIMEOUT_SCALE_ENV, 1.0, floor=0.1),
     _Key("max_raw_output_length", "int", "IVY_LSP_MAX_RAW_OUTPUT_LENGTH", 2000),
@@ -196,13 +205,19 @@ _KEYS: tuple[_Key, ...] = (
     _Key("progress_retention", "float", "IVY_LSP_PROGRESS_RETENTION", 900.0, 0.0),
     # Processes meet here, so the default is one fixed folder: the plugin's hooks
     # look for the port files in /tmp too, unless the same variable moves both.
-    _Key("runtime_dir", "str", "IVY_LSP_RUNTIME_DIR", "/tmp"),  # nosec B108
+    _Key(
+        "runtime_dir",
+        "str",
+        "IVY_LSP_RUNTIME_DIR",
+        "/tmp",  # nosec B108
+        bootstrap=True,
+    ),
     # Ivy install
     _Key("ivy_install.refuse_on_mismatch", "bool", "IVY_LSP_REFUSE_ON_MISMATCH", False),
     _Key("ivy_install.canonical_root", "opt_str", "IVY_CANONICAL_ROOT"),
     # Debug tracing
     _Key("debug_log", "bool", "IVY_LSP_DEBUG_LOG", False),
-    _Key("debug_log_path", "opt_str", "IVY_LSP_DEBUG_LOG_PATH"),
+    _Key("debug_log_path", "opt_str", "IVY_LSP_DEBUG_LOG_PATH", bootstrap=True),
     _Key("trace_all_functions", "bool", "IVY_LSP_TRACE_ALL_FUNCTIONS", False),
     # A profiled run's tool; see ``ivy_lsp.infra.observability.profile``.
     _Key("profile", "opt_str", "IVY_LSP_PROFILE", bootstrap=True),
@@ -216,7 +231,7 @@ _KEYS: tuple[_Key, ...] = (
         True,
         option_env="CLAUDE_PLUGIN_OPTION_OBSERVABILITY_ENABLED",
     ),
-    _Key("observability_dir", "opt_str", "IVY_OBSERVABILITY_DIR"),
+    _Key("observability_dir", "opt_str", "IVY_OBSERVABILITY_DIR", bootstrap=True),
     _Key(
         "observability_log_level",
         "str",
@@ -227,9 +242,9 @@ _KEYS: tuple[_Key, ...] = (
     # Per-subsystem log level overrides (e.g. {"parsing": "DEBUG"})
     _Key("subsystem_levels", "dict", "IVY_LSP_SUBSYSTEM_LEVELS"),
     # RFC service
-    _Key("rfc_cache_dir", "opt_str", "IVY_LSP_RFC_CACHE_DIR"),
+    _Key("rfc_cache_dir", "opt_str", "IVY_LSP_RFC_CACHE_DIR", bootstrap=True),
     _Key("rfc_cache_ttl", "int", "IVY_LSP_RFC_CACHE_TTL", 3600),
-    _Key("rfc_local_dir", "opt_str", "IVY_LSP_RFC_LOCAL_DIR"),
+    _Key("rfc_local_dir", "opt_str", "IVY_LSP_RFC_LOCAL_DIR", bootstrap=True),
     _Key("rfc_offline", "bool", "IVY_LSP_RFC_OFFLINE", False),
     # Diagnostics and output formatting
     _Key("diagnostic_mode", "str", "IVY_LSP_DIAGNOSTIC_MODE", "strict"),
@@ -636,12 +651,8 @@ class ServerConfig:
             else:
                 continue
             # A runtime file directory that is empty or relative would put the
-            # port file in the process's working directory. A null names no directory.
-            if (
-                key.name in _ABSOLUTE_DIR_KEYS
-                and values[key.name] is not None
-                and not os.path.isabs(values[key.name])
-            ):
+            # port file in the process's working directory.
+            if key.name in _ABSOLUTE_DIR_KEYS and not os.path.isabs(values[key.name]):
                 lines.append(
                     (
                         logging.WARNING,
@@ -994,6 +1005,17 @@ STARTING_WORKSPACE_OPTION_ENV = "CLAUDE_PLUGIN_OPTION_STARTING_WORKSPACE"
 #: The characters stripped from each end of a value. Spelt out, and not
 #: ``str.strip()``'s own set, which also takes a no-break space and an em space.
 OUTER_WHITESPACE = " \t\n\r\f\v"
+
+
+def environment_include_paths() -> List[str]:
+    """Return the include paths that the environment names, and no file's.
+
+    Returns:
+        The paths of ``IVY_LSP_INCLUDE_PATHS`` as written, read at each call; none when
+        it is not set, whatever ``.ivy-lsp.yaml`` says.
+    """
+    key = _KEYS_BY_NAME["include_paths"]
+    return _parse_env(key, os.environ.get(key.env, ""))
 
 
 def starting_workspace(environ: Mapping[str, str] | None = None) -> tuple[str, str]:

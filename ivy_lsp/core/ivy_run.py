@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import sys
 from dataclasses import dataclass
 from itertools import dropwhile
@@ -32,6 +33,7 @@ from ivy_lsp.core.environment import detect_z3_dir, ivy_entry_importable
 from ivy_lsp.core.verification import resolve_staging_path, staging_target_for
 from ivy_lsp.infra.observability import LogCategory, get_logger, log_phase, timed_phase
 from ivy_lsp.infra.utils.async_subprocess import ending_with_server, run_ivy_subprocess
+from ivy_lsp.infra.utils.child_python import with_the_library_of_z3s_package
 from ivy_lsp.infra.utils.ivy_output import (
     extract_error_summary,
     parse_check_results,
@@ -145,7 +147,9 @@ class ServerInterpreter:
         """Run *argv* through the engine's subprocess runner.
 
         The run ends by itself once this server dies
-        (:func:`~ivy_lsp.infra.utils.async_subprocess.ending_with_server`).
+        (:func:`~ivy_lsp.infra.utils.async_subprocess.ending_with_server`). It takes
+        no code from *cwd* (:mod:`ivy_lsp.infra.utils.child_python`): Ivy finds the
+        files that a model includes there, and never a module of its own.
 
         The runner reports a kill at the timeout only in its message, so this
         is the one place that message is read.
@@ -161,8 +165,10 @@ class ServerInterpreter:
         Returns:
             How the process ended.
         """
+        interpreter, flag, program, *arguments = argv
+        program = with_the_library_of_z3s_package(program)
         result = await run_ivy_subprocess(
-            ending_with_server(argv),
+            ending_with_server([interpreter, flag, program, *arguments]),
             name=name,
             timeout=timeout,
             cwd=cwd,
@@ -232,6 +238,10 @@ RunResult = TypedDict(
 )
 
 
+#: A file name that a shell takes as one word, and no program takes as an option.
+_PLAIN_NAME = re.compile(r"[\w.][\w.,+@%-]*")
+
+
 @dataclass(frozen=True)
 class RunWorkspace:
     """Where runs stage their files, read when each run starts.
@@ -265,6 +275,18 @@ def _refusal_of(interpreter: Interpreter, runs: Sequence[str]) -> str:
         f"Ivy cannot run here: {', '.join(missing)} {verb} not importable by "
         f"this server's interpreter ({interpreter.executable}), and every Ivy "
         "run starts in that interpreter, so Ivy must be installed into it."
+    )
+
+
+def _name_fault(path: str) -> str | None:
+    """Why a file's name does not go into the line that Ivy gives to a shell."""
+    name = os.path.basename(path)
+    if _PLAIN_NAME.fullmatch(name):
+        return None
+    return (
+        f"Ivy starts the C++ compiler through a shell, and the file name {name!r} has "
+        "a character other than letters, digits and _ - . , + @ %, or begins with one "
+        "of - , + @ %: rename the file"
     )
 
 
@@ -563,7 +585,9 @@ class IvyRunner:
         puts *path* in a layer the server has no folder linking it for -- the
         compiler never runs and the result is a failed run whose
         ``staging_failed`` and ``error_summary`` give the cause; it never
-        raises.
+        raises. So it is for a file whose name, or that of the file a link in its
+        place leads to, has a character that may mean something to a shell: Ivy
+        starts the C++ compiler through one.
 
         Args:
             path: The ``.ivy`` file to compile.
@@ -595,11 +619,14 @@ class IvyRunner:
             if z3_dir:
                 env = {**os.environ, "Z3DIR": z3_dir}
             picked, label = staging_target_for(path, where.staging_dir, where.resolver)
-            folder = prepare_compile_folder(
-                path, picked, label, where.staging_dir, where.resolver
-            )
-            if folder.failure is not None:
-                failed = self._staging_failed(folder.failure, target)
+            failure = _name_fault(path) or _name_fault(picked)
+            if failure is None:
+                folder = prepare_compile_folder(
+                    path, picked, label, where.staging_dir, where.resolver
+                )
+                failure = folder.failure
+            if failure is not None:
+                failed = self._staging_failed(failure, target)
                 self._log_completed(
                     tool,
                     failed,

@@ -9,13 +9,17 @@ Nothing it derives is stored.
 from __future__ import annotations
 
 import errno
+import io
 import os
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import yaml
 
+from ivy_lsp.infra.utils.closed_path import closed_fault
+from ivy_lsp.infra.utils.serialization import dump_record, load_record
 from ivy_lsp.mcp.tools import record_reader as rr
 from tests import record_fixtures as fx
 from tests.helpers.access_denied import deny_entering, deny_listing, deny_reading
@@ -72,6 +76,76 @@ def test_read_home_counts_a_record_yaml_cannot_build(root, value):
     [line] = record.unreadable
     said = kind_said(value)
     assert line.startswith(f"ticket t-000000000002: unreadable: {said}")
+
+
+@pytest.mark.parametrize("held", [None, "t-000000000001", ["t-000000000002"]])
+def test_read_home_leaves_out_a_record_that_is_not_the_one_its_name_says(root, held):
+    """Every reader takes the id for granted, and one record without it ended them."""
+    fx.ticket(root, "t-000000000001")
+    fx.ticket(root, "t-000000000002")
+    path = fx.state(root) / "tickets" / "t-000000000002.yaml"
+    record = yaml.safe_load(path.read_text())
+    record["id"] = held
+    path.write_text(yaml.safe_dump(record))
+
+    read = _read(root)
+
+    assert list(read.tickets) == ["t-000000000001"]
+    assert read.unreadable == (
+        "ticket t-000000000002: unreadable: its 'id' is missing or is not the one in "
+        "the file's name",
+    )
+
+
+@pytest.mark.parametrize("name", ["question", "answer", "rationale"])
+@pytest.mark.parametrize("held", [["a"], {"a": "b"}, 7, True])
+def test_read_home_leaves_out_a_record_whose_texts_are_none(root, name, held):
+    """The dossier and the standing report cut and print them as texts."""
+    fx.determination(root, "d-000000000001")
+    fx.determination(root, "d-000000000002", **{name: held})
+
+    read = _read(root)
+
+    assert list(read.determinations) == ["d-000000000001"]
+    assert read.unreadable == (
+        f"determination d-000000000002: unreadable: its {name!r} is not text",
+    )
+
+
+def test_read_home_takes_a_record_without_an_answer_or_a_rationale(root):
+    fx.determination(root, "d-000000000001", answer=None, rationale=None)
+
+    assert list(_read(root).determinations) == ["d-000000000001"]
+
+
+#: 300 bytes that a dossier would print as ten million lines.
+_BOMB = "a: &a [x, x, x, x, x, x, x, x, x, x]\n" + "".join(
+    f"{name}: &{name} [{', '.join([f'*{before}'] * 10)}]\n"
+    for before, name in zip("abcdef", "bcdefg", strict=True)
+)
+
+
+def test_read_home_leaves_out_a_record_with_an_alias(root):
+    fx.ticket(root, "t-000000000001")
+    path = fx.state(root) / "tickets" / "t-000000000002.yaml"
+    path.write_text("id: t-000000000002\ntext: small\n" + _BOMB)
+
+    read = _read(root)
+
+    assert list(read.tickets) == ["t-000000000001"]
+    [line] = read.unreadable
+    assert "it has a YAML alias (*name), which a record may not hold" in line
+
+
+def test_what_a_record_is_written_with_can_be_read_back():
+    """One object in two places of a record would be written as an alias."""
+    citation = {"kind": "file", "pointer": {"path": "a.ivy"}}
+    record = {"id": "t-000000000001", "citations": [citation, citation]}
+    text = io.StringIO()
+
+    dump_record(record, text)
+
+    assert load_record(io.StringIO(text.getvalue())) == record
 
 
 def test_read_home_names_a_record_it_may_not_read_and_its_remedy(root, monkeypatch):
@@ -525,9 +599,8 @@ def test_store_size_counts_neither_a_folder_nor_a_link_to_nothing(root):
 def test_a_store_behind_a_link_names_the_closed_folder_it_leads_through(
     root, monkeypatch
 ):
-    away = root / "away"
+    away = fx.state(root) / "away"
     (away / "kept").mkdir(parents=True)
-    fx.state(root).mkdir()
     (fx.state(root) / "preserved").symlink_to(away / "kept")
     record = _read(root)
     deny_entering(monkeypatch, away)
@@ -564,7 +637,7 @@ def test_a_store_that_fails_for_another_cause_names_no_remedy(root, monkeypatch)
     ids=["a-lock-on-the-file", "no-path-named"],
 )
 def test_a_refusal_with_no_folder_to_open_is_no_closed_fault(exc):
-    assert rr.closed_fault(exc) is None
+    assert closed_fault(exc) is None
 
 
 @pytest.mark.parametrize("shape", ["a file", "a link to itself", "a link to nothing"])

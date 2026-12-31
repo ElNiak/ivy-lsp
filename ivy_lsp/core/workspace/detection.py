@@ -18,6 +18,7 @@ from typing import Any, Iterable, Iterator, List, NamedTuple, Optional
 
 from ivy_lsp.infra.config import get_config
 from ivy_lsp.infra.observability import get_logger
+from ivy_lsp.infra.utils.brought_links import brought_link_out
 from ivy_lsp.infra.utils.folder_exclusion import (
     excluded_in_one_form,
     is_excluded_path,
@@ -25,6 +26,7 @@ from ivy_lsp.infra.utils.folder_exclusion import (
     path_in_workspace,
     paths_in_one_form,
 )
+from ivy_lsp.infra.utils.shared_folder import may_be_planted
 
 logger = get_logger(__name__)
 
@@ -123,12 +125,74 @@ def _root_of_a_marker(marker_path: str, data: dict) -> str:
 
 
 def _root_on_the_disk(marker_path: str, data: dict) -> str:
-    """Return the root that a marker gives; a ValueError when it is no folder."""
+    """Return the root that a marker gives.
+
+    Raises:
+        ValueError: When it is no folder, and when the marker came with a repository
+            and its root lies outside: every file below the root counts as one of the
+            workspace, and those may be private ones of the user. The folder that
+            holds the marker's ``protocol-testing/`` is a root all the same
+            (:func:`_holder_of_the_protocols`).
+    """
     root = _root_of_a_marker(marker_path, data)
+    offset = data.get("workspace_root_offset")
     if not os.path.isdir(root):
-        offset = data.get("workspace_root_offset")
         raise ValueError(f"workspace_root_offset, {offset!r}, leads to no folder")
+    real = os.path.realpath(root)
+    holder = _holder_of_the_protocols(marker_path)
+    if offset is not None and (holder is None or os.path.realpath(holder) != real):
+        repository = _repository_around(os.path.dirname(os.path.abspath(marker_path)))
+        if repository is not None and not is_excluded_path(real, [repository]):
+            raise ValueError(
+                f"workspace_root_offset, {offset!r}, leads out of the repository of "
+                f"the marker, {repository}"
+            )
     return root
+
+
+def _repository_around(folder: str) -> Optional[str]:
+    """Name the repository that holds a folder, by its real path; None without one.
+
+    It is the outer one for a submodule. A worktree and a clone made with
+    ``--separate-git-dir`` have a ``.git`` file too, and nothing above them is theirs.
+    """
+    found = None
+    while True:
+        if os.path.lexists(os.path.join(folder, ".git")):
+            found = os.path.realpath(folder)
+            if not _is_a_submodule(folder):
+                return found
+        above = os.path.dirname(folder)
+        if above == folder:
+            return found
+        folder = above
+
+
+def _is_a_submodule(folder: str) -> bool:
+    """Whether git keeps the data of *folder* among the submodules of a repository."""
+    try:
+        gitdir = _gitdir_in_the_file(folder)
+    except (OSError, ValueError):
+        return False
+    if gitdir is None or os.path.lexists(os.path.join(gitdir, "commondir")):
+        return False  # A worktree has a commondir, one of a submodule too.
+    _, git, inside = gitdir.partition(f"{os.sep}.git{os.sep}")
+    # A worktree keeps those of its own below ``.git/worktrees/<name>/modules/``.
+    return bool(git) and "modules" in inside.split(os.sep)
+
+
+def _gitdir_in_the_file(folder: str) -> Optional[str]:
+    """Return the folder that a ``.git`` file in *folder* names, or None.
+
+    Raises:
+        OSError: There is no such file, or it cannot be read.
+        ValueError: It is not text.
+    """
+    with open(os.path.join(folder, ".git"), encoding="utf-8") as f:
+        content = f.read().strip()
+    if not content.startswith("gitdir:"):
+        return None
+    return os.path.normpath(os.path.join(folder, content[len("gitdir:") :].strip()))
 
 
 @functools.lru_cache(maxsize=None)
@@ -223,11 +287,16 @@ def _markers_of_the_workspace(workspace_root: str) -> list[str]:
     """Name the markers whose excluded folders are the workspace's.
 
     The root's: the one in it, and one above it that gives this root by its offset.
-    Then each protocol's, by name.
+    Then each protocol's, by name. One that another user may have put there is passed
+    over, as it is for the root (:func:`_passed_over_as_shared`).
     """
     root = os.path.realpath(workspace_root)
     own = os.path.join(workspace_root, _IVYWORKSPACE_FILENAME)
-    markers = [own] if _is_there(own) else []
+    markers = []
+    if _is_there(own) and not _passed_over_as_shared(
+        own, workspace_root, inside=_IVYWORKSPACE_FILENAME
+    ):
+        markers.append(own)
     for folder in Path(root).parents:
         above = os.path.join(folder, _IVYWORKSPACE_FILENAME)
         data = _read_marker(above) if os.path.isfile(above) else None
@@ -235,9 +304,28 @@ def _markers_of_the_workspace(workspace_root: str) -> list[str]:
             gives = data and os.path.realpath(_root_of_a_marker(above, data)) == root
         except (TypeError, ValueError):
             continue  # its offset names no folder, so not this one
-        if gives:
+        if gives and not _passed_over_as_shared(
+            above, str(folder), inside=_IVYWORKSPACE_FILENAME
+        ):
             markers.append(above)
-    return markers + _markers_of_the_protocols(workspace_root)
+    return markers + [
+        marker
+        for marker in _markers_of_the_protocols(workspace_root)
+        if not _is_anothers(marker)
+    ]
+
+
+def _is_anothers(marker_path: str) -> bool:
+    """Ask whether a protocol's marker may be another user's, and warn of it then.
+
+    The root is found by now, so it does not matter whether a folder is open to all:
+    only the owners of the marker and of the folders on the way to it count.
+    """
+    folder = os.path.dirname(marker_path)
+    planted = may_be_planted(folder, inside=_IVYWORKSPACE_FILENAME, named=True)
+    if planted:
+        _warn_of_a_shared_folder(marker_path)
+    return planted
 
 
 def _markers_of_the_protocols(workspace_root: str) -> list[str]:
@@ -500,9 +588,19 @@ def _fault_of_another_root(config: WorkspaceConfig) -> str:
 
 
 def _holder_of_the_protocols(marker_path: str) -> Optional[str]:
-    """Name the folder whose ``protocol-testing/`` holds the marker's folder, if any."""
-    protocols = os.path.dirname(os.path.dirname(os.path.abspath(marker_path)))
+    """Name the folder whose ``protocol-testing/`` holds the marker's folder, if any.
+
+    That is the root of the marker's workspace, whatever repository each part is in.
+    A repository that is ``protocol-testing/`` itself has none: its author chose that
+    name, and ``git clone`` takes it for the folder, wherever the user made the clone.
+    One that the user linked in the place of ``protocol-testing/`` has.
+    """
+    own = os.path.dirname(os.path.abspath(marker_path))
+    protocols = os.path.dirname(own)
     if os.path.basename(protocols) != "protocol-testing":
+        return None
+    is_a_clone = _repository_around(own) == os.path.realpath(protocols)
+    if is_a_clone and not os.path.islink(protocols):
         return None
     return os.path.dirname(protocols)
 
@@ -731,18 +829,89 @@ def _config_of_a_root_marker(
     return config or WorkspaceConfig(root, marker_path=marker_path, marker_fault=fault)
 
 
+#: The folders that the user named as workspace root, by their real paths.
+_named_roots: set[str] = set()
+
+
+def named_by_the_user(folder: str) -> bool:
+    """Whether the user named a folder as the workspace root, or one below it.
+
+    PANTHER holds the folder of its plugin, which is the usual root, and on a disk that
+    shows every folder as open to all it is as open as that one.
+
+    Args:
+        folder: The folder.
+
+    Returns:
+        True for the folder of ``--workspace`` or ``IVY_WORKSPACE_ROOT`` and for each
+        one above it, once the workspace was looked for.
+    """
+    real = os.path.realpath(folder)
+    return any(Path(root).is_relative_to(real) for root in _named_roots)
+
+
+def may_be_another_users(folder: str, below: str = "", *, inside: str) -> bool:
+    """Ask :func:`~ivy_lsp.infra.utils.shared_folder.may_be_planted` of what was found.
+
+    A folder below a root that the user named counts as in that root: the owners of
+    the names from the root down to *inside* are asked.
+
+    Args:
+        folder: The folder that the search came to.
+        below: Where below it the root was found; "" for *folder* itself.
+        inside: What the engine would use in the root, a path from there.
+
+    Returns:
+        True when another user may have put it there.
+    """
+    named = named_by_the_user(folder)
+    if not named:
+        real = os.path.realpath(folder)
+        above = [root for root in _named_roots if Path(real).is_relative_to(root)]
+        if above:
+            named, root = True, max(above, key=len)
+            folder, below = root, os.path.join(os.path.relpath(real, root), below)
+    return may_be_planted(folder, below, inside, named=named)
+
+
+def _passed_over_as_shared(
+    found: str, folder: str, below: str = "", *, inside: str
+) -> bool:
+    """Ask :func:`may_be_another_users` of *found*, and warn of it when it may be."""
+    planted = may_be_another_users(folder, below, inside=inside)
+    if planted:
+        _warn_of_a_shared_folder(found)
+    return planted
+
+
+@functools.lru_cache(maxsize=None)
+def _warn_of_a_shared_folder(found: str) -> None:
+    # Cached, so each is named once however many readers look for the workspace.
+    logger.warning(
+        "%s is passed over: every user of this computer may write to its folder or to "
+        "one above it, so another one may have put it there. To use a folder that "
+        "others may write to, name it in IVY_WORKSPACE_ROOT or --workspace; what other "
+        "users own in such a folder is still refused, with all that is below it, but "
+        "for a real folder of root's",
+        found,
+    )
+
+
 def _walk_up_for_marker(
     start_dir: str, faults: dict[str, _PassedOver], max_depth: int = 10
 ) -> Optional[WorkspaceConfig]:
     """Walk up from *start_dir* to the first ``.ivyworkspace``, a faulty one included.
 
-    Only a marker of an unsupported version is passed over. *faults* is
-    :func:`_config_of_a_root_marker`'s.
+    A marker of an unsupported version is passed over, and one in a folder that every
+    user may write to (:func:`~ivy_lsp.infra.utils.shared_folder.may_be_planted`).
+    *faults* is :func:`_config_of_a_root_marker`'s.
     """
     current = os.path.abspath(start_dir)
     for _ in range(max_depth):
         candidate = os.path.join(current, _IVYWORKSPACE_FILENAME)
-        if _is_there(candidate):
+        if _is_there(candidate) and not _passed_over_as_shared(
+            candidate, current, inside=_IVYWORKSPACE_FILENAME
+        ):
             config = _config_of_a_root_marker(candidate, faults)
             if config is not None:
                 return config
@@ -784,7 +953,12 @@ def _walk_down_for_marker(
         dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
         if marked:
             candidate = os.path.join(dirpath, _IVYWORKSPACE_FILENAME)
-            if candidate in refused:
+            if candidate in refused or _passed_over_as_shared(
+                candidate,
+                start,
+                "" if rel == "." else rel,
+                inside=_IVYWORKSPACE_FILENAME,
+            ):
                 continue
             data = _read_marker(candidate)
             fault = None
@@ -844,14 +1018,9 @@ def _resolve_git_worktree(start_dir: str) -> Optional[str]:
         git_path = os.path.join(current, ".git")
         if os.path.isfile(git_path):
             try:
-                with open(git_path) as f:
-                    content = f.read().strip()
-                if not content.startswith("gitdir:"):
+                gitdir = _gitdir_in_the_file(current)
+                if gitdir is None:
                     break
-                gitdir = content[len("gitdir:") :].strip()
-                if not os.path.isabs(gitdir):
-                    gitdir = os.path.join(current, gitdir)
-                gitdir = os.path.normpath(gitdir)
                 commondir_file = os.path.join(gitdir, "commondir")
                 if not os.path.isfile(commondir_file):
                     break
@@ -1176,17 +1345,35 @@ def _panther_heuristic(
     """
     current = os.path.abspath(start_dir)
     for _ in range(10):
-        candidate = os.path.join(current, *_PANTHER_IVY_SUBPATH)
-        if os.path.isdir(os.path.join(candidate, "protocol-testing")):
+        below = os.path.join(*_PANTHER_IVY_SUBPATH)
+        candidate = os.path.join(current, below)
+        if (
+            os.path.isdir(os.path.join(candidate, "protocol-testing"))
+            and not _passed_over_as_shared(
+                candidate, current, below, inside="protocol-testing"
+            )
+            and not _brought_from_elsewhere(current, below)
+        ):
             return _build_panther_workspace(candidate, faults)
         # Maybe CWD is inside panther_ivy
-        if is_panther_workspace(current):
+        if is_panther_workspace(current) and not _passed_over_as_shared(
+            current, current, inside="protocol-testing"
+        ):
             return _build_panther_workspace(current, faults)
         parent = os.path.dirname(current)
         if parent == current:
             break
         current = parent
     return None
+
+
+def _brought_from_elsewhere(folder: str, below: str) -> bool:
+    """Whether the repository has a link of its own lead out to a root; warns of it."""
+    found = brought_link_out(folder, below)
+    if found is None:
+        return False
+    logger.warning("%s, %s, gives no workspace: it leads out of %s", *found, folder)
+    return True
 
 
 def _gives_the_root(marker_path: str, root: str) -> bool:
@@ -1343,7 +1530,10 @@ def _find_workspace(
             marker_path,
             _is_there(marker_path),
         )
-        if _is_there(marker_path):
+        _named_roots.add(ws)
+        if _is_there(marker_path) and not _passed_over_as_shared(
+            marker_path, ws, inside=_IVYWORKSPACE_FILENAME
+        ):
             config = _config_of_a_root_marker(marker_path, faults)
             if config is not None:
                 config.detected_by = (
@@ -1367,7 +1557,11 @@ def _find_workspace(
         hint_path = os.path.join(abs_start, hint) if not os.path.isabs(hint) else hint
         marker_path = os.path.join(hint_path, _IVYWORKSPACE_FILENAME)
         if _is_there(marker_path):
-            config = _config_of_a_root_marker(marker_path, faults)
+            config = None
+            if not _passed_over_as_shared(
+                marker_path, hint_path, inside=_IVYWORKSPACE_FILENAME
+            ):
+                config = _config_of_a_root_marker(marker_path, faults)
             if config is not None:
                 config.detected_by = "hint"
                 logger.info("Workspace detected via hint: %s", config.workspace_root)
@@ -1392,7 +1586,9 @@ def _find_workspace(
     # 3.5. The start is itself a checkout: its protocols, merged as step 5 does.
     # The walk down would stop at the first protocol's marker.
     refused: list[str] = []
-    if is_panther_workspace(abs_start):
+    if is_panther_workspace(abs_start) and not _passed_over_as_shared(
+        abs_start, abs_start, inside="protocol-testing"
+    ):
         config = _build_panther_workspace(abs_start, faults)
         if config is not None:
             logger.info(
@@ -1448,7 +1644,13 @@ def _find_workspace(
         # was read before it, so that no warning is given twice.
         config = _walk_up_for_marker(main_tree, faults, max_depth=1)
         refused = [os.path.join(main_tree, _IVYWORKSPACE_FILENAME)]
-        if config is None and is_panther_workspace(main_tree):
+        if (
+            config is None
+            and is_panther_workspace(main_tree)
+            and not _passed_over_as_shared(
+                main_tree, main_tree, inside="protocol-testing"
+            )
+        ):
             config = _build_panther_workspace(main_tree, faults)
             refused += _markers_of_the_protocols(main_tree)
         if config is None:

@@ -20,7 +20,7 @@ from ivy_lsp.core.semantic.model import SemanticModel
 from ivy_lsp.core.semantic.readback import (
     ReadbackReading,
     ReadbackRecord,
-    load_readbacks,
+    read_stored_readbacks,
     save_readbacks,
     witness_hash,
 )
@@ -98,7 +98,7 @@ def test_a_null_req_ids_on_disk_does_not_take_coverage_down_with_it(tmp_path):
     """``"req_ids": null`` must not reach the consumers that iterate it.
 
     A ``default_factory`` does not fire for a key that is present and null,
-    and `load_readbacks` reconstructs with ``ReadbackRecord(**value)``,
+    and `read_stored_readbacks` reconstructs with ``ReadbackRecord(**value)``,
     catching only a construction-time ``TypeError`` -- so a null passes the
     forgiving filter intact and then raises ``'NoneType' object is not
     iterable`` in the first reader that walks the list.
@@ -131,11 +131,11 @@ def test_a_null_req_ids_on_disk_does_not_take_coverage_down_with_it(tmp_path):
         )
     )
 
-    records = load_readbacks(str(tmp_path))
+    records = read_stored_readbacks(str(tmp_path))[0]
 
     assert records["w1"].req_ids == []
     # The well-formed sibling still counts: normalising the bad entry must
-    # not cost the good one, which is the whole reason load_readbacks skips
+    # not cost the good one, which is the whole reason that reader skips
     # rather than aborts.
     assert records["w2"].req_ids == ["rfc4271:4.3"]
 
@@ -572,12 +572,14 @@ async def test_an_answer_stored_while_stats_reads_is_read_by_the_repeat(
     app = get_mcp_app(workspace_root=str(bgp_workspace))
 
     def load_then_answer(index_dir):
-        found = load_readbacks(index_dir)
+        found = read_stored_readbacks(index_dir)
         save_readbacks(index_dir, _kept(ok2="matches"))
         return found
 
     with monkeypatch.context() as patched:
-        patched.setattr("ivy_lsp.mcp.tools.readback.load_readbacks", load_then_answer)
+        patched.setattr(
+            "ivy_lsp.mcp.tools.readback.read_stored_readbacks", load_then_answer
+        )
         first = await _bgp(app, "ivy_coverage", "stats")
     second = await _bgp(app, "ivy_coverage", "stats")
 
@@ -621,9 +623,11 @@ def slow_reading(monkeypatch):
         held.begun.set()
         # A reading on the event loop would hold up the test itself: it goes on alone.
         held.freed.append(held.free.wait(10))
-        return load_readbacks(index_dir)
+        return read_stored_readbacks(index_dir)
 
-    monkeypatch.setattr("ivy_lsp.mcp.tools.readback.load_readbacks", load_when_free)
+    monkeypatch.setattr(
+        "ivy_lsp.mcp.tools.readback.read_stored_readbacks", load_when_free
+    )
     yield held
     held.free.set()
 

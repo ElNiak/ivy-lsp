@@ -5,8 +5,8 @@ and fast lint as MCP tools via the Model Context Protocol. Shares the
 same parsing and indexing code as the LSP server.
 
 Usage:
-    python -m ivy_lsp --mcp      # Standalone MCP over stdio
-    python -m ivy_lsp             # LSP + MCP HTTP sidecar (default)
+    ivy_lsp --mcp      # Standalone MCP over stdio
+    ivy_lsp            # LSP + MCP HTTP sidecar (default)
 """
 
 from __future__ import annotations
@@ -41,6 +41,7 @@ from ivy_lsp.infra.utils.folder_exclusion import excluded_in_one_form
 from ivy_lsp.infra.utils.ivy_output import find_ivy_files as _find_ivy_files_raw
 from ivy_lsp.infra.utils.lazy_builder import LazyAsyncBuilder
 from ivy_lsp.infra.utils.linked_folders import named_by_place
+from ivy_lsp.infra.utils.protocol_store import way_out
 from ivy_lsp.mcp import client as sidecar_client
 from ivy_lsp.mcp.context import BuildGenerations, ToolContext
 from ivy_lsp.mcp.model_builder import (
@@ -750,10 +751,10 @@ def _a_later_load_may_take(root: str, protocol: str) -> bool:
     """Say whether a protocol without a loaded index may have one all the same.
 
     Its manifest may have appeared since, may be gone while a build puts the next
-    index in place, or may not have been readable just then. It has none when its
-    manifest is refused, as is the one that this process's own model build leaves for
-    a protocol without an index (``write_protocol_models``), and when a load or a
-    build finds no source of it.
+    index in place, or may not have been readable just then. It has none when a link
+    leads its index elsewhere, when its manifest is refused, as is the one that this
+    process's own model build leaves for a protocol without an index
+    (``write_protocol_models``), and when a load or a build finds no source of it.
 
     Args:
         root: The workspace root.
@@ -767,6 +768,8 @@ def _a_later_load_may_take(root: str, protocol: str) -> bool:
     )
 
     folder = os.path.join(root, "protocol-testing", protocol)
+    if way_out(stored_index_path(folder)) is not None:
+        return False
     manifest = read_manifest(stored_index_path(folder))
     if manifest is not None and stored_index_refusal(manifest, protocol) is not None:
         return False

@@ -11,9 +11,9 @@ See the [main README](../README.md#installation). The installation brings `pygls
 ### Standalone (stdio)
 
 ```bash
-python -m ivy_lsp
-# or
 ivy_lsp
+# or
+python -P -m ivy_lsp
 ```
 
 The server communicates over stdio using JSON-RPC (LSP protocol).

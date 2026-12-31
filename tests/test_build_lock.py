@@ -217,3 +217,17 @@ def test_the_lock_is_released_after_a_failed_write(index_dir, monkeypatch):
         str(index_dir), "model.pickle.gz", {"a": 2}, _LOGGER
     )
     assert _load(index_dir / "model.pickle.gz") == {"a": 2}
+
+
+def test_a_lock_that_is_a_link_is_not_written_through(index_dir, tmp_path, caplog):
+    """A link in the folder can have come with the workspace."""
+    own = tmp_path / "of-the-user"
+    own.write_text("keep me\n")
+    (index_dir / ".build.lock").symlink_to(own)
+
+    assert not serialization.write_locked_pickle(
+        str(index_dir), "model.pickle.gz", {"a": 1}, _LOGGER
+    )
+
+    assert own.read_text() == "keep me\n"
+    assert "Cannot open" in caplog.text

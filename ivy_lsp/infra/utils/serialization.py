@@ -12,6 +12,7 @@ from typing import IO, Any, Callable, Union
 import yaml
 
 from ivy_lsp.infra.observability import get_logger
+from ivy_lsp.infra.utils.protocol_store import in_its_protocol, no_link_opener
 
 _log = get_logger(__name__)
 
@@ -51,6 +52,60 @@ def unreadable_yaml_reason(exc: BaseException) -> str:
     if isinstance(exc, (OSError, yaml.YAMLError)):
         return str(exc)
     return f"{type(exc).__name__}: {exc}"
+
+
+class _RecordLoader(yaml.SafeLoader):
+    """Reads a record, in which no part may stand for another.
+
+    Aliases that name each other make a few hundred bytes of YAML into gigabytes of
+    text as soon as the record is printed. No record needs one.
+    """
+
+    def compose_node(self, parent: Any, index: Any) -> Any:
+        """Refuse an alias, and compose any other node as usual."""
+        if self.check_event(yaml.AliasEvent):
+            raise yaml.composer.ComposerError(
+                None, None, "it has a YAML alias (*name), which a record may not hold"
+            )
+        return super().compose_node(parent, index)
+
+
+class _RecordDumper(yaml.SafeDumper):
+    """Writes a record without an alias where it holds one object twice."""
+
+    def ignore_aliases(self, data: Any) -> bool:
+        """Say that nothing is written as an alias."""
+        return True
+
+
+def load_record(stream: IO[str]) -> Any:
+    """Read the YAML of a record.
+
+    Args:
+        stream: The open file.
+
+    Returns:
+        What it holds.
+
+    Raises:
+        yaml.YAMLError: It is no YAML, or it has an alias. A fault of a value is one
+            of the other :data:`UNREADABLE_YAML_ERRORS`.
+    """
+    loader = _RecordLoader(stream)
+    try:
+        return loader.get_single_data()
+    finally:
+        loader.dispose()
+
+
+def dump_record(record: Any, stream: IO[str]) -> None:
+    """Write a record as :func:`load_record` reads it.
+
+    Args:
+        record: The record.
+        stream: The open file.
+    """
+    yaml.dump(record, stream, Dumper=_RecordDumper, default_flow_style=False)
 
 
 # How long ``write_locked_pickle`` waits for ``.build.lock`` before it skips
@@ -212,7 +267,9 @@ def write_locked_pickle(
     out_path = os.path.join(index_dir, filename)
     lock_path = os.path.join(index_dir, ".build.lock")
     try:
-        lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o644)
+        # The pid goes in, so a link that came with the workspace is not followed.
+        in_its_protocol(index_dir)
+        lock_fd = no_link_opener(lock_path, os.O_RDWR | os.O_CREAT)
     except OSError as exc:
         logger.warning("Cannot open %s to write %s: %s", lock_path, out_path, exc)
         return False

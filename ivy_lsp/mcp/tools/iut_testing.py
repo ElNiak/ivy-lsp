@@ -6,6 +6,7 @@ import copy
 import hashlib
 import json
 import os
+import re
 import shutil
 import tempfile
 import time
@@ -14,6 +15,7 @@ from typing import Any
 
 import yaml
 
+from ivy_lsp.core.workspace.detection import may_be_another_users
 from ivy_lsp.infra.config import get_config
 from ivy_lsp.infra.observability import ensure_call_id, get_logger
 from ivy_lsp.infra.progress import progress
@@ -23,10 +25,10 @@ from ivy_lsp.infra.utils.async_subprocess import (
     unregister_pid,
 )
 from ivy_lsp.infra.utils.ivy_output import last_nonempty_line
+from ivy_lsp.infra.utils.protocol_names import identifier_problem
 from ivy_lsp.mcp import outcome as _outcome
 from ivy_lsp.mcp.context import _validate_path
 from ivy_lsp.mcp.tools import file_not_found, invalid_argument, preserved, whole_result
-from ivy_lsp.mcp.tools._helpers import identifier_problem
 
 logger = get_logger(__name__)
 
@@ -39,9 +41,18 @@ _CONFIG_TEMPLATE = {
 
 _PANTHER_ROOT_SEARCH_LEVELS = 8
 
+# The most that PANTHER takes for a test's ``iterations``.
+_MOST_REPLAYS = 1000
+
 # PANTHER's grades that count against the implementation. NO_VIOLATION_FOUND is
 # its pass; every other grade says the run did not test the implementation.
 _FAILING_GRADES = frozenset({"NON_COMPLIANT", "IUT_CRASH"})
+
+# How the name of a replay's directory ends.
+_REPLAY = re.compile(r"_replay_\d+_of_\d+\Z")
+
+# The verdicts of replays, from the one that decides for them all.
+_WORST_FIRST = ("fail", "timeout", "incomplete", "error", "pass")
 
 # What Ivy's generated tester prints: the first after it finished its test, the
 # second on a message the implementation sent that broke a requirement. The
@@ -214,8 +225,8 @@ def _build_experiment_config(
     return config
 
 
-class _NoTestsInConfigError(ValueError):
-    """A user config lists no tests; the message names only the path."""
+class _UnusableConfigError(ValueError):
+    """A user config that cannot be run; the message quotes only its path."""
 
 
 def _prepare_user_config(config_path: str, test_name: str, timeout: int) -> dict:
@@ -234,7 +245,8 @@ def _prepare_user_config(config_path: str, test_name: str, timeout: int) -> dict
 
     Raises:
         FileNotFoundError: When ``config_path`` is not a file.
-        _NoTestsInConfigError: When the config lists no tests.
+        _UnusableConfigError: When the config lists no tests, or when the
+            ``iterations`` of the first one is no number of replays.
     """
     if not os.path.isfile(config_path):
         raise FileNotFoundError(f"Config file not found: {config_path}")
@@ -243,9 +255,14 @@ def _prepare_user_config(config_path: str, test_name: str, timeout: int) -> dict
 
     tests = config.get("tests", [])
     if not tests:
-        raise _NoTestsInConfigError(f"No tests found in config at {config_path}")
+        raise _UnusableConfigError(f"No tests found in config at {config_path}")
 
     test_entry = tests[0]
+    if _replay_count(test_entry) not in range(1, _MOST_REPLAYS + 1):
+        raise _UnusableConfigError(
+            "'iterations' of the first test is no whole number from 1 to "
+            f"{_MOST_REPLAYS} in config at {config_path}"
+        )
     services = test_entry.get("services", {})
     for svc in services.values():
         svc["timeout"] = timeout
@@ -254,6 +271,14 @@ def _prepare_user_config(config_path: str, test_name: str, timeout: int) -> dict
             impl["test"] = test_name
 
     return config
+
+
+def _replay_count(test: dict) -> int | None:
+    """How many times PANTHER runs a test of a configuration; None when unreadable."""
+    try:
+        return int(test.get("iterations") or 1)
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 def _newest_subdir(base: str, since: float = 0.0) -> str | None:
@@ -330,31 +355,47 @@ def _load_json(path: str) -> Any:
         return None
 
 
-def _first_test_dir(output_dir: str | None) -> Path | None:
-    """The directory of the configuration's first test, the one the tool names.
+def _replay_dirs(output_dir: str | None, config: dict) -> dict[str, Path | None]:
+    """The directory of each run of the configuration's first test, in order.
 
-    PANTHER names each test's directory ``<index>_<test name>``.
+    PANTHER names a test's directory ``<index>_<test name>``. A test with
+    ``iterations: N`` runs N times, each time under a name that ends in
+    ``replay <number> of <N>``, its number padded with zeros and each space an
+    underscore in the directory's name. The index is the same for them all.
 
     Args:
         output_dir: The experiment directory, or None when none was found.
+        config: The experiment configuration PANTHER ran.
 
     Returns:
-        The directory, or None when PANTHER stopped before creating it.
+        A directory for each run that the configuration asks for, by the run's
+        name; None for one that PANTHER stopped before creating. An older PANTHER
+        does not know ``iterations`` and runs the test once: that run alone is then
+        returned.
     """
-    if not output_dir:
-        return None
-    return next((d for d in Path(output_dir).glob("0_*") if d.is_dir()), None)
+    found = sorted(Path(output_dir).glob("0_*")) if output_dir else []
+    found = [d for d in found if d.is_dir()]
+    count = _replay_count(config["tests"][0]) or 1
+    if count == 1 or found and not any(_REPLAY.search(d.name) for d in found):
+        return {"the run": next(iter(found), None)}
+    runs = {}
+    for number in range(1, count + 1):
+        ending = f"_replay_{number:0{len(str(count))}d}_of_{count}"
+        runs[f"replay {number} of {count}"] = next(
+            (d for d in found if d.name.endswith(ending)), None
+        )
+    return runs
 
 
 def _load_grade(test_dir: Path | None) -> dict[str, Any] | None:
-    """Read how PANTHER graded a test, from ``analysis/analysis_results.json``.
+    """Read how PANTHER graded a run, from ``analysis/analysis_results.json``.
 
     The file maps each tester to its ``results``: ``passed``, one row per
     service under ``detailed_results`` whose ``verdict`` is the grade, and
     ``failures``, whose first message is the cause of a grade that is no pass.
 
     Args:
-        test_dir: The test's directory, or None when there is none.
+        test_dir: The run's directory, or None when there is none.
 
     Returns:
         ``passed``, true when every tester passed, and None when PANTHER graded
@@ -406,10 +447,10 @@ def _load_grade(test_dir: Path | None) -> dict[str, Any] | None:
 
 
 def _load_tester_outputs(test_dir: Path | None, config: dict) -> list[str]:
-    """Read the stdout of each tester of the configuration's first test.
+    """Read the stdout of each tester of one run of the configuration's first test.
 
     Args:
-        test_dir: The test's directory, or None when there is none.
+        test_dir: The run's directory, or None when there is none.
         config: The experiment configuration PANTHER ran.
 
     Returns:
@@ -504,6 +545,47 @@ def _refine_verdict(
     return "incomplete", f"{ungraded}, and the tester never printed {_FINISH_LINE}"
 
 
+def _verdict_of_all(
+    runs: dict[str, tuple[str, str | None]], asked: int = 1
+) -> tuple[str, str | None, list[str]]:
+    """Decide one verdict for every replay of a test.
+
+    A violation in one replay is a violation, and a pass needs a pass of each.
+
+    Args:
+        runs: What :func:`_refine_verdict` decided for each replay, by its name.
+        asked: The number of replays that the configuration asks for.
+
+    Returns:
+        The verdict; its cause, which names the replay that decided it; and a line
+        for each replay. A test that runs once keeps its own verdict and cause, and
+        has no lines. Where one run stands for several, it is no pass, and the cause
+        says so; a violation, and a run that the tool stopped, stay what they are.
+    """
+    if len(runs) == 1:
+        [(verdict, cause)] = runs.values()
+        # An error without a cause is one of the tool's own: nothing was run.
+        ran = verdict in ("pass", "incomplete") or verdict == "error" and cause
+        if asked == 1 or not ran:
+            return verdict, cause, []
+        once = (
+            f"this PANTHER ran the test once, not {asked} times: iterations needs a "
+            "newer PANTHER"
+        )
+        more = f". That run: {verdict} ({cause})" if cause else ""
+        return "incomplete", once + more, []
+    lines = {
+        name: f"{name}: {verdict}" + (f" ({cause})" if cause else "")
+        for name, (verdict, cause) in runs.items()
+    }
+    decides = min(runs, key=lambda name: _WORST_FIRST.index(runs[name][0]))
+    verdict, cause = runs[decides]
+    if verdict == "error" and any(word != "error" for word, _ in runs.values()):
+        verdict = "incomplete"  # The run left something, though not of each replay.
+    needs_none = verdict == "pass" or (verdict != "fail" and cause is None)
+    return verdict, None if needs_none else lines[decides], list(lines.values())
+
+
 def _verdict_outcome(result: dict[str, Any]) -> dict:
     """The outcome a finished IUT run's ``verdict`` implies.
 
@@ -512,7 +594,8 @@ def _verdict_outcome(result: dict[str, Any]) -> dict:
     ``fail`` carried ``error: None`` and a protocol test that failed against a
     real implementation reported PASS.
 
-    ``evaluated=1`` counts **the run**, not the properties checked inside it:
+    ``evaluated=1`` counts **the run**, all replays of it together, and not the
+    properties checked inside it:
     the tester exercises many during one test and reports no tally of them, so
     joining the two would assert a number this function cannot demonstrate it
     has. ``witness.granularity`` says so on the wire, where a consumer reading
@@ -626,13 +709,19 @@ def _resolve_panther_root(workspace_root: str) -> str | None:
     Returns:
         The absolute path of the nearest ancestor (starting with
         *workspace_root* itself) that contains a ``panther/plugins``
-        directory, or None when none is found within 8 levels. It never
+        directory, or None when none is found within 8 levels. A folder that every
+        user may write to is passed over, unless the user named it or one below or
+        above it, and so is what another user may have put there
+        (:func:`~ivy_lsp.core.workspace.detection.may_be_another_users`). It never
         returns the start directory as a stand-in: every later lookup is
         rooted here, so a wrong root would only fail somewhere less obvious.
     """
     candidate = os.path.realpath(workspace_root)
     for _ in range(_PANTHER_ROOT_SEARCH_LEVELS):
-        if os.path.isdir(os.path.join(candidate, "panther", "plugins")):
+        inside = os.path.join("panther", "plugins")
+        if os.path.isdir(os.path.join(candidate, inside)) and not may_be_another_users(
+            candidate, inside=inside
+        ):
             return candidate
         parent = os.path.dirname(candidate)
         if parent == candidate:
@@ -662,7 +751,11 @@ def _panther_root_missing_message(workspace_root: str) -> str:
         levels += 1
     return (
         f"PANTHER root not found: no directory containing panther/plugins in "
-        f"{levels} level(s) searched upward from {start}."
+        f"{levels} level(s) searched upward from {start}. A folder that every user of "
+        "this computer may write to is passed over, unless IVY_WORKSPACE_ROOT or "
+        "--workspace names it or a folder below or above it; what other users own in "
+        "such a folder is still refused, with all that is below it, but for a real "
+        "folder of root's."
     )
 
 
@@ -670,12 +763,18 @@ def _resolve_panther_bin(workspace_root: str) -> str | None:
     """Walk up from *workspace_root* looking for ``.venv/bin/panther``.
 
     Returns the absolute path to the binary, or ``None`` if not found
-    within 8 ancestor directories.
+    within 8 ancestor directories. One that another user of the computer may
+    have put there is passed over, as :func:`_resolve_panther_root` does.
     """
     candidate = os.path.realpath(workspace_root)
     for _ in range(_PANTHER_ROOT_SEARCH_LEVELS):
-        panther_bin = os.path.join(candidate, ".venv", "bin", "panther")
-        if os.path.isfile(panther_bin) and os.access(panther_bin, os.X_OK):
+        inside = os.path.join(".venv", "bin", "panther")
+        panther_bin = os.path.join(candidate, inside)
+        if (
+            os.path.isfile(panther_bin)
+            and os.access(panther_bin, os.X_OK)
+            and not may_be_another_users(candidate, inside=inside)
+        ):
             return panther_bin
         parent = os.path.dirname(candidate)
         if parent == candidate:
@@ -703,10 +802,14 @@ def register_iut_testing_tools(mcp: Any, ctx: Any) -> None:
 
         Returns: {verdict: pass|fail|incomplete|timeout|error, outcome — the contract \
 envelope derived from verdict, test_name, iut_name, logs: str, duration_s, output_dir, \
-experiment_summary, error, preserved_output}
+experiment_summary, error, replays, preserved_output}
 
-        incomplete: the run did not test the IUT; error names the cause. pass also
-        needs the tester's test_completed line.
+        incomplete: the run, or one of its replays, did not test the IUT; error \
+names the cause. pass also needs the tester's test_completed line.
+
+        A config_path whose first test has iterations: N is graded over all N \
+replays: a fail in one is a fail, pass needs a pass of each, and replays holds a line \
+for each. timeout covers all replays together, so raise it with N.
 
         The returned texts keep only their tails. preserved_output names the run's \
 whole stdout, stderr and IUT logs, kept as one document in the protocol's \
@@ -811,11 +914,10 @@ framework installed.
                 type(exc).__name__,
             )
             # _prepare_user_config's own messages carry only the path
-            # ("Config file not found: <path>", "No tests found in config
-            # at <path>").
+            # ("Config file not found: <path>", "... in config at <path>").
             if isinstance(exc, FileNotFoundError):
                 return file_not_found(_TOOL, str(exc), key="error")
-            if isinstance(exc, _NoTestsInConfigError):
+            if isinstance(exc, _UnusableConfigError):
                 return invalid_argument(_TOOL, str(exc), key="error")
             # Any other ValueError comes from reading the file: a decode error
             # quotes a byte and its offset, a YAML tag's constructor quotes the
@@ -931,14 +1033,19 @@ framework installed.
         summary = _load_experiment_summary(output_dir)
         iut_logs = _collect_iut_logs(output_dir)
 
-        test_dir = _first_test_dir(output_dir)
         looked_in = output_dir or os.path.join(panther_root, output_base)
-        verdict, cause = _refine_verdict(
-            verdict,
-            _load_grade(test_dir),
-            _load_tester_outputs(test_dir, config),
-            f"no grade and no tester output in {looked_in}: PANTHER exited with "
-            f"code {returncode}",
+        verdict, cause, replays = _verdict_of_all(
+            {
+                name: _refine_verdict(
+                    verdict,
+                    _load_grade(run_dir),
+                    _load_tester_outputs(run_dir, config),
+                    f"no grade and no tester output in {looked_in}: PANTHER exited "
+                    f"with code {returncode}",
+                )
+                for name, run_dir in _replay_dirs(output_dir, config).items()
+            },
+            _replay_count(config["tests"][0]) or 1,
         )
 
         payload = {
@@ -959,6 +1066,8 @@ framework installed.
                 last_nonempty_line(stderr) if verdict in ("error", "timeout") else None
             ),
         }
+        if replays:
+            payload["replays"] = replays
         # A tail longer than its cut names the whole text's length; the whole
         # texts are remembered for the reply's whole result.
         for key, text, keep in (

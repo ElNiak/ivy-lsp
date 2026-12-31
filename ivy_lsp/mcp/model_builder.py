@@ -24,6 +24,8 @@ from ivy_lsp.core.semantic.summaries import (
 )
 from ivy_lsp.infra.observability import get_logger
 from ivy_lsp.infra.observability.core import timed_calls
+from ivy_lsp.infra.utils.closed_path import cannot_be_read
+from ivy_lsp.infra.utils.protocol_store import way_out
 
 logger = get_logger(__name__)
 
@@ -206,24 +208,6 @@ def _index_can_vouch(protocol_dir: str, idx: Any, fault: str | None) -> bool:
     return not os.path.isfile(os.path.join(protocol_dir, ".ivy-index", "manifest.json"))
 
 
-def _cannot_be_read(errors: Iterable[OSError]) -> str:
-    """Name the folders that could not be read, and what opens the closed ones."""
-    from ivy_lsp.mcp.tools.record_reader import closed_fault
-
-    # Folders below one closed folder share its entry.
-    closed: dict[str, str] = {}
-    others = []
-    for error in errors:
-        fault = closed_fault(error)
-        if fault is None:
-            others.append(f"{error.filename} cannot be read: {error.strerror}")
-        else:
-            what, remedy = fault
-            closed[what] = remedy
-    causes = "; ".join([*others, *closed])
-    return ". ".join([causes, *dict.fromkeys(closed.values())])
-
-
 def _merge_protocol_models(
     workspace_context: Any,
     root: str,
@@ -333,7 +317,7 @@ def _merge_protocol_models(
                 logger.warning(
                     "Protocol %s is absent from the semantic model: %s",
                     proto,
-                    _cannot_be_read(scan_errors),
+                    cannot_be_read(scan_errors),
                 )
             continue
         sub_model = _rebuild_protocol_model(proto_dir, files, resolver, exclude_paths)
@@ -608,7 +592,7 @@ def merge_stored_requirement_graphs(
         if found or scan_errors:
             unloaded.append(protocol_dir)
         if scan_errors and not found:
-            closed[os.path.basename(protocol_dir)] = _cannot_be_read(scan_errors)
+            closed[os.path.basename(protocol_dir)] = cannot_be_read(scan_errors)
     if unloaded:
         try:
             # The builder that ivy_index would run.
@@ -1033,6 +1017,10 @@ def write_protocol_models(
         for proto_dir, model in models.items():
             proto = os.path.basename(proto_dir)
             index_dir = os.path.join(proto_dir, ".ivy-index")
+            why = way_out(index_dir)
+            if why is not None:
+                logger.warning("The semantic model of %s is not stored: %s", proto, why)
+                continue
             manifest_path = os.path.join(index_dir, "manifest.json")
             has_manifest = os.path.exists(manifest_path)
 

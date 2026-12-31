@@ -146,7 +146,9 @@ FULL_BUILD_POINTER = (
 
 
 def _full_build_words(proto_dir: str) -> list[str]:
-    return [sys.executable, "-m", "ivy_lsp", "index", os.path.abspath(proto_dir)]
+    # -P: no module of the folder that the user is in stands in for the engine.
+    command = [sys.executable, "-P", "-m", "ivy_lsp", "index"]
+    return [*command, os.path.abspath(proto_dir)]
 
 
 def _mcp_refusal(proto_dir: str) -> str:

@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 import pytest
 
@@ -1826,3 +1827,170 @@ class TestSymlinkCanonicalization:
         assert config.workspace_root == str(
             real_dir.resolve()
         ), f"Expected canonical path {real_dir.resolve()}, got {config.workspace_root}"
+
+
+class TestAMarkersRootStaysInItsRepository:
+    """Someone else may have written the marker, and a root says whose files count."""
+
+    @pytest.fixture
+    def checkout(self, tmp_workspace):
+        checkout = tmp_workspace / "checkout"
+        (checkout / ".git").mkdir(parents=True)
+        return checkout
+
+    @pytest.mark.parametrize("offset", ["..", "../../beside"])
+    def test_a_root_outside_the_repository_is_a_fault(
+        self, tmp_workspace, checkout, caplog, offset
+    ):
+        folder = checkout / "models"
+        (tmp_workspace / "beside").mkdir()
+        offset = offset if offset != ".." else "../.."
+        _exclude(folder, workspace_root_offset=offset)
+
+        config = detect_ivy_workspace(start_dir=str(folder))
+
+        assert config.workspace_root == str(folder)
+        assert "leads out of the repository of the marker" in caplog.text
+
+    @pytest.mark.parametrize("offset", ["..", "."])
+    def test_a_root_inside_it_is_used(self, checkout, offset):
+        folder = checkout / "models"
+        _exclude(folder, workspace_root_offset=offset)
+
+        config = detect_ivy_workspace(start_dir=str(folder))
+
+        root = checkout if offset == ".." else folder
+        assert (config.workspace_root, config.marker_fault) == (str(root), None)
+
+    @pytest.mark.parametrize("linked", [False, True])
+    def test_a_protocol_that_is_a_repository_of_its_own_gives_the_folder_above(
+        self, tmp_workspace, checkout, caplog, linked
+    ):
+        """Its models may stand elsewhere, with a link to them."""
+        (checkout / "panther_ivy.py").write_text("")
+        quic = checkout / "protocol-testing" / "quic"
+        models = tmp_workspace / "models" / "quic" if linked else quic
+        (models / ".git").mkdir(parents=True)
+        layer = {"id": "quic", "include_paths": ["protocol-testing/quic"]}
+        _exclude(models, workspace_root_offset="../..", workspace_layers=[layer])
+        if linked:
+            quic.parent.mkdir()
+            quic.symlink_to(models)
+
+        config = detect_ivy_workspace(start_dir=str(checkout))
+
+        assert config.workspace_root == str(checkout)
+        assert [layer.id for layer in config.workspace_layers] == ["quic"]
+        assert "leads out" not in caplog.text
+
+    def test_a_submodule_may_name_the_repository_that_holds_it(self, checkout):
+        """Its ``.git`` is a file, which no repository can bring along."""
+        module = checkout / "models"
+        module.mkdir()
+        (module / ".git").write_text("gitdir: ../.git/modules/models\n")
+        _exclude(module, workspace_root_offset="..")
+
+        config = detect_ivy_workspace(start_dir=str(module))
+
+        assert (config.workspace_root, config.marker_fault) == (str(checkout), None)
+
+    def test_so_may_a_submodule_of_a_worktree(self, checkout, tmp_workspace):
+        tree = tmp_workspace / "tree"
+        module = tree / "models"
+        module.mkdir(parents=True)
+        _link_worktree(tree, checkout)
+        gitdir = checkout / ".git" / "worktrees" / "tree" / "modules" / "models"
+        (module / ".git").write_text(f"gitdir: {gitdir}\n")
+        _exclude(module, workspace_root_offset="..")
+
+        config = detect_ivy_workspace(start_dir=str(module))
+
+        assert (config.workspace_root, config.marker_fault) == (str(tree), None)
+
+    @pytest.mark.parametrize(
+        "kind", ["a worktree", "a worktree of a submodule", "--separate-git-dir"]
+    )
+    def test_nothing_above_another_checkout_is_its_own(
+        self, checkout, tmp_workspace, caplog, kind
+    ):
+        """Its ``.git`` is a file too, and it may lie inside another repository."""
+        folder = checkout / "held"
+        folder.mkdir()
+        if kind == "--separate-git-dir":
+            (folder / ".git").write_text(f"gitdir: {tmp_workspace}/data/held\n")
+        else:
+            holder = checkout / ".git" / ("" if kind == "a worktree" else "modules/m")
+            gitdir = holder / "worktrees" / "held"
+            gitdir.mkdir(parents=True)
+            (gitdir / "commondir").write_text("../..")
+            (folder / ".git").write_text(f"gitdir: {gitdir}\n")
+        _exclude(folder, workspace_root_offset="..")
+
+        config = detect_ivy_workspace(start_dir=str(folder))
+
+        assert config.workspace_root == str(folder)
+        assert f"leads out of the repository of the marker, {folder}" in caplog.text
+
+    def test_a_clone_named_protocol_testing_gives_no_folder_above_it(
+        self, tmp_workspace, caplog
+    ):
+        """``git clone`` takes the name from the address, so its author chose it."""
+        clone = tmp_workspace / "protocol-testing"
+        (clone / ".git").mkdir(parents=True)
+        _exclude(clone / "bgp", workspace_root_offset="../..")
+
+        config = detect_ivy_workspace(start_dir=str(clone / "bgp"))
+
+        assert config.workspace_root == str(clone / "bgp")
+        assert "leads out of the repository of the marker" in caplog.text
+
+    @pytest.mark.parametrize("folder", ["", "bgp"])
+    def test_nor_does_one_that_the_user_opens_at_another_folder(
+        self, tmp_workspace, folder
+    ):
+        clone = tmp_workspace / "protocol-testing"
+        (clone / ".git").mkdir(parents=True)
+        (tmp_workspace / "private.ivy").write_text("#lang ivy1.7\n")
+        _exclude(clone / "bgp", workspace_root_offset="../..")
+
+        config = detect_ivy_workspace(start_dir=str(clone / folder))
+
+        assert Path(config.workspace_root).is_relative_to(clone)
+
+    def test_protocols_that_the_user_linked_to_a_repository_keep_their_root(
+        self, tmp_workspace, checkout
+    ):
+        models = tmp_workspace / "models"
+        (models / ".git").mkdir(parents=True)
+        layer = {"id": "bgp", "include_paths": ["protocol-testing/bgp"]}
+        _exclude(
+            models / "bgp", workspace_root_offset="../..", workspace_layers=[layer]
+        )
+        (checkout / "protocol-testing").symlink_to(models)
+        (checkout / "panther_ivy.py").write_text("")
+
+        config = detect_ivy_workspace(start_dir=str(checkout))
+
+        assert config.workspace_root == str(checkout)
+        assert [layer.id for layer in config.workspace_layers] == ["bgp"]
+
+
+class TestAPantherThatTheRepositoryLeadsTo:
+    """PANTHER's folder of its plugin is a root wherever it stands."""
+
+    @pytest.mark.parametrize("tracked", [False, True])
+    def test_one_behind_a_link_of_the_users_alone(self, tmp_workspace, tracked, caplog):
+        panther, plugin = tmp_workspace / "panther", tmp_workspace / "elsewhere"
+        _mark_protocol(plugin / "protocol-testing", "bgp")
+        (plugin / "panther_ivy.py").write_text("")
+        place = panther / Path(*_PANTHER_IVY)
+        place.parent.mkdir(parents=True)
+        place.symlink_to(plugin)
+        subprocess.run(["git", "init", "-q", str(panther)], check=True)
+        if tracked:
+            subprocess.run(["git", "add", "-A"], cwd=panther, check=True)
+
+        config = detect_ivy_workspace(start_dir=str(panther))
+
+        assert config.workspace_root == str(panther if tracked else place)
+        assert ("gives no workspace" in caplog.text) is tracked

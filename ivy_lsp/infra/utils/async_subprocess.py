@@ -27,6 +27,7 @@ from ivy_lsp.infra.observability import (
     log_phase,
     timed_phase,
 )
+from ivy_lsp.infra.utils.child_python import child_environment
 
 logger = get_logger(__name__)
 
@@ -458,7 +459,9 @@ async def start_or_terminate(
         cmd: The command and its arguments.
         grace: Seconds between SIGTERM and SIGKILL when it is ended.
         cwd: The working directory.
-        env: The environment; None inherits this process's.
+        env: The environment; None inherits this process's. Either way the command
+            imports nothing from the folder that it runs in
+            (:func:`~ivy_lsp.infra.utils.child_python.child_environment`).
         cleans_up: As :func:`register_pid` takes it: a shutdown asks the command
             to end and does not kill it.
 
@@ -480,7 +483,7 @@ async def start_or_terminate(
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                     cwd=cwd,
-                    env=env,
+                    env=child_environment(env),
                     start_new_session=(sys.platform != "win32"),
                 )
             except BaseException:

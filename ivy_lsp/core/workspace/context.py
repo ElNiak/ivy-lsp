@@ -49,6 +49,7 @@ from ivy_lsp.core.workspace.detection import (
 )
 from ivy_lsp.core.workspace.unsaved_overlay import UnsavedOverlay
 from ivy_lsp.infra.observability import get_logger
+from ivy_lsp.infra.utils.closed_path import cannot_be_read
 from ivy_lsp.infra.utils.folder_exclusion import (
     excluded_folder,
     is_excluded_path,
@@ -58,6 +59,7 @@ from ivy_lsp.infra.utils.folder_exclusion import (
     searched_folders,
 )
 from ivy_lsp.infra.utils.hashing import content_unchanged
+from ivy_lsp.infra.utils.protocol_store import in_its_protocol, way_out
 from ivy_lsp.infra.utils.serialization import StalePickleFormat
 
 logger = get_logger(__name__)
@@ -137,7 +139,8 @@ class WorkspaceContext:
         workspace_config: The full :class:`WorkspaceConfig` from detection.
         protocol_indexes: Mapping of protocol name to :class:`ProtocolIndex`.
         index_refusals: Mapping of protocol name to the reason
-            :meth:`load_indexes` refused the stored index on disk for it.
+            :meth:`load_indexes` refused the stored index on disk for it, or failed
+            to load it.
     """
 
     def __init__(
@@ -190,44 +193,25 @@ class WorkspaceContext:
 
         Populates ``self.protocol_indexes`` in place, one protocol at a time,
         and records in ``self.index_refusals`` why each stored index on disk
-        was refused. Safe to call from a background thread — only writes to
+        was refused, or that its load failed: the load goes on with the next
+        protocol then. Safe to call from a background thread — only writes to
         those two dicts, and marks the load returned as its last step
         (:meth:`indexes_loaded`); a load that raises is never marked.
         """
         for protocol_dir in protocol_directories(self.workspace_root):
             protocol = os.path.basename(protocol_dir)
-            index_dir = stored_index_path(protocol_dir)
-
-            # The source-less test comes before any manifest is read: a
-            # leftover manifest must not make an empty directory a protocol.
-            found, scan_errors = scan_for_ivy_sources(protocol_dir)
-            if not found and not scan_errors:
-                _exclude_empty_directory(protocol, index_dir)
-                continue
-            if not found:
-                # The walk could not see everything, so "no sources" is not
-                # established and nothing may be moved on it. Treat the
-                # directory as having sources and load it as usual. Accepted
-                # degradation: a truly empty directory with an unreadable
-                # subdirectory warns on every load and is never quarantined.
+            try:
+                self._load_stored_index(protocol, protocol_dir)
+            except Exception as exc:
+                # One protocol's fault takes no other protocol's index away.
                 logger.warning(
-                    "Protocol directory %s could not be fully scanned (%s); "
-                    "treating it as having sources, not excluding it",
+                    "Loading the stored index of protocol %s failed; the other "
+                    "protocols are loaded without it",
                     protocol,
-                    "; ".join(str(e) for e in scan_errors),
+                    exc_info=True,
                 )
-
-            if not os.path.isfile(os.path.join(index_dir, "manifest.json")):
-                continue
-
-            idx = self._load_protocol_index(protocol, index_dir, self.index_refusals)
-            if idx is not None:
-                self.protocol_indexes[protocol] = idx
-                logger.info(
-                    "Loaded index for protocol %s (%s, %d symbols files)",
-                    protocol,
-                    idx.staleness.status,
-                    len(idx.symbols),
+                self.index_refusals[protocol] = (
+                    f"its load failed: {type(exc).__name__}: {exc}"
                 )
 
         if not self.protocol_indexes:
@@ -236,6 +220,51 @@ class WorkspaceContext:
                 self.workspace_root,
             )
         self._indexes_loaded.set()
+
+    def _load_stored_index(self, protocol: str, protocol_dir: str) -> None:
+        """Load one protocol's stored index, when it has one and it is not refused."""
+        index_dir = stored_index_path(protocol_dir)
+
+        # Asked first: the next step moves a leftover index aside.
+        why = way_out(index_dir)
+        if why is not None:
+            logger.warning(
+                "The stored index of protocol %s is not loaded: %s", protocol, why
+            )
+            self.index_refusals[protocol] = why
+            return
+
+        # The source-less test comes before any manifest is read: a
+        # leftover manifest must not make an empty directory a protocol.
+        found, scan_errors = scan_for_ivy_sources(protocol_dir)
+        if not found and not scan_errors:
+            _exclude_empty_directory(protocol, index_dir)
+            return
+        if not found:
+            # The walk could not see everything, so "no sources" is not
+            # established and nothing may be moved on it. Treat the
+            # directory as having sources and load it as usual. Accepted
+            # degradation: a truly empty directory with an unreadable
+            # subdirectory warns on every load and is never quarantined.
+            logger.warning(
+                "Protocol directory %s could not be fully scanned (%s); "
+                "treating it as having sources, not excluding it",
+                protocol,
+                "; ".join(str(e) for e in scan_errors),
+            )
+
+        if not os.path.isfile(os.path.join(index_dir, "manifest.json")):
+            return
+
+        idx = self._load_protocol_index(protocol, index_dir, self.index_refusals)
+        if idx is not None:
+            self.protocol_indexes[protocol] = idx
+            logger.info(
+                "Loaded index for protocol %s (%s, %d symbols files)",
+                protocol,
+                idx.staleness.status,
+                len(idx.symbols),
+            )
 
     @classmethod
     def load(cls, start_dir: str) -> "WorkspaceContext":
@@ -859,7 +888,9 @@ def read_stored_manifests(workspace_root: str) -> List[StoredManifest]:
             continue
         index_dir = stored_index_path(protocol_dir)
         manifest = staleness = None
-        if not os.path.isfile(os.path.join(index_dir, "manifest.json")):
+        if (why := way_out(index_dir)) is not None:
+            refusal = why
+        elif not os.path.isfile(os.path.join(index_dir, "manifest.json")):
             refusal = closed_folders(protocol_dir) or NO_STORED_INDEX
         elif (manifest := read_manifest(index_dir)) is None:
             refusal = CORRUPT_MANIFEST
@@ -1013,20 +1044,12 @@ def closed_folders(protocol_dir: str) -> Optional[str]:
     Returns:
         A text that names the folders that could not be read, with the remedy for
         closed ones, when they are why no ``.ivy`` file was found. None when one was
-        found, and when the whole protocol could be read. In an installation without
-        the optional ``mcp`` package the text names no remedy.
+        found, and when the whole protocol could be read.
     """
     found, errors = scan_for_ivy_sources(protocol_dir)
     if found or not errors:
         return None
-    from ivy_lsp.mcp.model_builder import _cannot_be_read
-
-    try:
-        return _cannot_be_read(errors)
-    except ImportError:
-        # Its words come from an MCP tool's module. The Language Server's own load
-        # asks here as well, and it is installed without that package too.
-        return "; ".join(f"{e.filename} cannot be read: {e.strerror}" for e in errors)
+    return cannot_be_read(errors)
 
 
 def has_ivy_sources(protocol_dir: str) -> bool:
@@ -1150,7 +1173,7 @@ def _load_json(path: str) -> Optional[Any]:
     if not os.path.isfile(path):
         return None
     try:
-        with open(path, encoding="utf-8") as f:
+        with open(in_its_protocol(path), encoding="utf-8") as f:
             data = json.load(f)
     except (OSError, ValueError, RecursionError) as exc:
         logger.warning("Failed to load JSON from %s: %s", path, exc)
@@ -1377,7 +1400,7 @@ def _load_pickle(path: str, artifact_name: str, protocol: str) -> Optional[Any]:
         return None
     opened: Optional[os.stat_result] = None
     try:
-        with open(path, "rb") as raw:
+        with open(in_its_protocol(path), "rb") as raw:
             opened = os.fstat(raw.fileno())
             with gzip.GzipFile(fileobj=raw, mode="rb") as f, _classes_kept():
                 loaded = _StoredIndexUnpickler(f).load()

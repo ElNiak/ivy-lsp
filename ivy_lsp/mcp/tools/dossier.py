@@ -35,6 +35,8 @@ from typing import Any
 
 import yaml
 
+from ivy_lsp.infra.utils.git_reads import git_text, repository_of
+from ivy_lsp.infra.utils.workspace_bounds import real_path_in_workspace
 from ivy_lsp.mcp.tools import error_response, invalid_argument
 from ivy_lsp.mcp.tools import pointer_resolver as pr
 from ivy_lsp.mcp.tools import record_reader as rr
@@ -55,7 +57,6 @@ EXPORT_NAME = "dossier.md"
 _CHECKS = ("b1", "b2", "b3", "b4", "b5")
 _NO_FINAL_NEWLINE = " · no final newline"
 _FENCE_RE = re.compile(r"^(`{3,})\n(.*?)^\1$", re.M | re.S)
-_GIT_TIMEOUT_S = 2.0
 _STATUS_TIMEOUT_S = 20.0
 
 
@@ -893,25 +894,14 @@ def _text_or_none(data: bytes) -> str | None:
 # ---------------------------------------------------------------------------
 
 
-def _git(cwd: str, *args: str, timeout: float = _GIT_TIMEOUT_S) -> str:
-    return subprocess.run(
-        ["git", *args],
-        cwd=cwd,
-        capture_output=True,
-        text=True,
-        check=True,
-        timeout=timeout,
-    ).stdout.strip()
-
-
 def _commit_line(top: str) -> str:
     try:
-        commit = _git(top, "rev-parse", "HEAD")
+        commit = git_text(top, "rev-parse", "HEAD")
     except (OSError, subprocess.SubprocessError):
         return "not a checkout"
     try:
         dirty = bool(
-            _git(
+            git_text(
                 top,
                 "status",
                 "--porcelain",
@@ -930,12 +920,12 @@ def _panther_commit(ctx: Any) -> str:
     if not root:
         return "not a checkout"
     try:
-        top = _git(root, "rev-parse", "--show-toplevel")
+        top = git_text(root, "rev-parse", "--show-toplevel")
     except (OSError, subprocess.SubprocessError):
         return "not a checkout"
     for _ in range(8):
         try:
-            outer = _git(top, "rev-parse", "--show-superproject-working-tree")
+            outer = git_text(top, "rev-parse", "--show-superproject-working-tree")
         except (OSError, subprocess.SubprocessError):
             break
         if not outer:
@@ -958,10 +948,8 @@ def _plugin_commit() -> str:
 
 
 def _repo_name(ctx: Any, path: str) -> str:
-    folder = os.path.dirname(os.path.join(getattr(ctx, "root", None) or "", path))
-    while folder and not os.path.isdir(folder):
-        folder = os.path.dirname(folder)
     try:
-        return os.path.basename(_git(folder or ".", "rev-parse", "--show-toplevel"))
-    except (OSError, subprocess.SubprocessError):
+        real = real_path_in_workspace(path, getattr(ctx, "root", None) or "")
+        return os.path.basename(repository_of(real))
+    except (OSError, subprocess.SubprocessError, ValueError):
         return "unknown repository"

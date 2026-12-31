@@ -37,11 +37,11 @@ from pydantic import Field
 
 from ivy_lsp.infra.observability import get_logger
 from ivy_lsp.infra.utils.linked_folders import linked_protocol_folders
+from ivy_lsp.infra.utils.protocol_names import infer_protocol_from_path
 from ivy_lsp.mcp.tools import invalid_argument, safe_tool, whole_result
 from ivy_lsp.mcp.tools._helpers import (
     deep_index_ended_early,
     folder_not_searched,
-    infer_protocol_from_path,
     one_based_line,
     read_req_graph,
     req_graph_unavailable,

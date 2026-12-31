@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import re
 from dataclasses import dataclass
 from http.client import InvalidURL
 from types import SimpleNamespace
@@ -27,6 +26,7 @@ from ivy_lsp.core.semantic.rfc_annotations import (
     load_manifests,
 )
 from ivy_lsp.infra.observability import get_logger
+from ivy_lsp.infra.utils.closed_path import closed_fault
 from ivy_lsp.infra.utils.folder_exclusion import (
     is_excluded_path,
     paths_in_one_form,
@@ -38,6 +38,10 @@ from ivy_lsp.infra.utils.linked_folders import (
     files_at_their_place,
     linked_protocol_folders,
     place_in_workspace,
+)
+from ivy_lsp.infra.utils.protocol_names import (
+    identifier_problem,
+    infer_protocol_from_path,
 )
 from ivy_lsp.mcp import outcome as _outcome
 from ivy_lsp.mcp.tools import (
@@ -113,32 +117,6 @@ def show_entry_line_one_based(entry: Any) -> None:
     """
     if isinstance(entry, dict) and "line" in entry:
         entry["line"] = one_based_line(entry["line"]) if entry.get("file") else 0
-
-
-_IDENTIFIER = re.compile(r"[A-Za-z0-9_-]+")
-
-
-def identifier_problem(argument: str, value: str | None) -> str | None:
-    """Say why *value* is not a protocol identifier, or ``None`` when it is.
-
-    A protocol identifier (``protocol``, ``iut_name``, ``reference_protocol``)
-    is joined into a filesystem path, so the whole value must match
-    ``[A-Za-z0-9_-]+``: no separator, no dot, no whitespace, not empty. The
-    text names the argument and never quotes the value.
-
-    Args:
-        argument: The tool argument's name, as the caller knows it.
-        value: The value to check.
-
-    Returns:
-        The refusal text, or ``None`` for an identifier.
-    """
-    if isinstance(value, str) and _IDENTIFIER.fullmatch(value):
-        return None
-    return (
-        f"Invalid '{argument}': it must be a bare identifier of letters, "
-        "digits, '_' and '-' (no path separators, dots or spaces)."
-    )
 
 
 def validated_identifier_or_error(
@@ -1126,32 +1104,6 @@ async def get_model_if_ready(ctx: Any) -> Any | None:
     return await _read_within_build_wait(ctx.get_model_or_none)
 
 
-_KNOWN_PROTOCOLS = frozenset({"bgp", "quic", "tls", "http", "dns", "tcp"})
-
-
-def infer_protocol_from_path(path: str) -> str | None:
-    """Infer protocol name from a path under ``protocol-testing/``.
-
-    For ``protocol-testing/bgp/bgp_stack/foo.ivy`` returns ``"bgp"``.
-    For ``bgp/bgp_tests/speaker_tests/test.ivy`` returns ``"bgp"``
-    (fallback: first component must be a known protocol name).
-    Returns None if the protocol cannot be determined.
-    """
-    parts = path.replace("\\", "/").split("/")
-    try:
-        idx = parts.index("protocol-testing")
-        # A file that stands directly in protocol-testing/ is in no protocol.
-        if idx + 1 < len(parts) and not parts[idx + 1].endswith(".ivy"):
-            return parts[idx + 1]
-    except ValueError:
-        pass
-    # Fallback: first path component, but only if it's a known protocol
-    # to avoid returning nonsense like "tests" or "src".
-    if parts and parts[0] in _KNOWN_PROTOCOLS:
-        return parts[0]
-    return None
-
-
 def _protocol_folder_of(ctx: Any, path: str) -> str | None:
     """Return the folder of ``protocol-testing/`` that holds a file, or None.
 
@@ -1229,9 +1181,6 @@ def why_unread(exc: Exception) -> str:
         The reason, with no text of a file's own.
     """
     from ivy_lsp.infra.utils.serialization import unreadable_yaml_reason
-
-    # The record's reader imports this module, so it cannot be imported above.
-    from ivy_lsp.mcp.tools.record_reader import closed_fault
 
     fault = closed_fault(exc)
     return f"{fault[0]}. {fault[1]}" if fault else unreadable_yaml_reason(exc)

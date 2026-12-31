@@ -87,6 +87,16 @@ MACHINE_FACTS: dict[Skip, str] = {
         "'PermissionError' in err or 'Operation not permitted' in err",
     ): "a sandbox refuses the process pool",
     Skip(
+        "test_a_record_by_someone_else.py",
+        "test_no_command_of_a_repository_inside_the_workspace_is_run",
+        "not _git_knows_the_setting()",
+    ): "git before 2.38 has no safe.bareRepository, which one of the two cases tests",
+    Skip(
+        "test_a_record_by_someone_else.py",
+        "letter_case_is_one",
+        "not (tmp_path / 'case').exists()",
+    ): "the file system keeps letter case apart, so no link has a second name by it",
+    Skip(
         "test_persistent_file_cache.py",
         "TestABrokenCacheFolderFallsBackToMemory"
         ".test_a_database_that_cannot_be_written",
@@ -97,6 +107,9 @@ MACHINE_FACTS: dict[Skip, str] = {
         "TestABrokenCacheFolderFallsBackToMemory.test_a_folder_that_cannot_be_written",
         "os.geteuid() == 0",
     ): "root writes everywhere, so a folder it cannot write cannot be staged",
+    Skip(
+        "test_shared_folder_files.py", "not_as_root", "os.getuid() == 0"
+    ): "root's folders count for every user, so none of another user can be staged",
     Skip(
         "test_records_footprint.py", "<module>", "sys.platform != 'darwin'"
     ): "the footprint these tests read is a macOS counter",

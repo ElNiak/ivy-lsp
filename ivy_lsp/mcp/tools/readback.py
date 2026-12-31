@@ -28,9 +28,11 @@ from ivy_lsp.core.semantic.readback import (
     AssertionSite,
     ReadbackReading,
     ReadbackRecord,
+    ReadbacksNotUnderstood,
     assertion_sites,
     hold_readbacks,
-    load_readbacks,
+    load_readbacks_to_change,
+    read_stored_readbacks,
     save_readbacks,
     witness_hash,
 )
@@ -190,6 +192,8 @@ def record_readback(
     Raises:
         OSError: If the record cannot be written. A rendering costs a model
             call, so a failed write is never reported as a success.
+        ReadbacksNotUnderstood: If the stored file cannot be read whole. It stays as
+            it is.
     """
     record = ReadbackRecord(
         witness_hash=witness_hash,
@@ -199,7 +203,7 @@ def record_readback(
         req_ids=list(req_ids or []),
     )
     with _sole_writer(index_dir):
-        records = load_readbacks(index_dir)
+        records = load_readbacks_to_change(index_dir)
         records[witness_hash] = record
         save_readbacks(index_dir, records)
     return {"recorded": witness_hash, "total": len(records)}
@@ -229,10 +233,12 @@ def answer_readback(
         LookupError: If *witness_hash* has no read-back with that rendering: another
             one was recorded since, and nobody has compared it.
         OSError: If the record cannot be written.
+        ReadbacksNotUnderstood: If the stored file cannot be read whole. It stays as
+            it is.
     """
     answered_at = datetime.now(timezone.utc).isoformat()
     with _sole_writer(index_dir):
-        records = load_readbacks(index_dir)
+        records = load_readbacks_to_change(index_dir)
         record = records.get(witness_hash)
         if record is None or record.rendering != rendering:
             raise LookupError(
@@ -268,13 +274,19 @@ def read_readbacks(
             a caller that takes the reading's ``tags`` or its ``tagged`` lines.
 
     Returns:
-        The reading, and a warning for each folder and each source that could
-        not be read: a read-back of what it asserts counts as stale.
+        The reading, and a warning for each fault of the stored file, and for each
+        folder and each source that could not be read: a read-back of what it asserts
+        counts as stale.
     """
-    records = load_readbacks(index_dir)
+    records, faults = read_stored_readbacks(index_dir)
+    stored = root_relative(root, os.path.join(index_dir, READBACK_FILENAME))
+    warnings = [
+        f"Stored read-backs not read whole: {stored}: {fault}. What is left out is "
+        "still in the file, and counts nowhere here."
+        for fault in faults
+    ]
     if not records and not always:
-        return ReadbackReading({}, {}), []
-    warnings: list[str] = []
+        return ReadbackReading({}, {}), warnings
     ends = "read-backs of its assertions count as stale"
     ends += ", and its tags cover no requirement here." if always else "."
 
@@ -694,7 +706,7 @@ tag that masking removed.
                         model=model,
                         req_ids=req_ids or list(tags),
                     )
-                except OSError as exc:
+                except (OSError, ReadbacksNotUnderstood) as exc:
                     return error_response(f"Cannot write read-back: {exc}")
 
             if mode == "answer":
@@ -726,7 +738,7 @@ tag that masking removed.
                         f"{exc}. Call mode=report again and ask the user about the "
                         "rendering that it shows now.",
                     )
-                except OSError as exc:
+                except (OSError, ReadbacksNotUnderstood) as exc:
                     return error_response(f"Cannot write the answer: {exc}")
 
             if not formula_text.strip():

@@ -664,14 +664,16 @@ class TestPortFile:
             opened.append(str(path))
             raise OSError("recorded, not opened")
 
-        monkeypatch.setattr(sidecar, "open", _refuse, raising=False)
-        monkeypatch.setattr(client, "open", _refuse, raising=False)
+        monkeypatch.setattr(os, "open", _refuse)
 
-        assert sidecar._write_port_file(ws, 4242) == (
-            f"/tmp/ivy-mcp-{_ws_hash(ws)}.port"
-        )
+        name = f"ivy-mcp-{_ws_hash(ws)}.port"
+        assert sidecar._write_port_file(ws, 4242) == f"/tmp/{name}"
         assert client.read_port_file(ws_hash=_ws_hash(ws)) is None
-        assert opened == [f"/tmp/ivy-mcp-{_ws_hash(ws)}.port"] * 2
+        written, read = opened
+        # The write goes through a new file beside the name.
+        assert os.path.dirname(os.path.realpath(written)) == os.path.realpath("/tmp")
+        assert os.path.basename(written).startswith(f".{name}.")
+        assert read == f"/tmp/{name}"
 
 
 class TestSessionFiles:
@@ -709,11 +711,11 @@ class TestSessionFiles:
         get_config()  # read before the recorder below refuses every file
         read: list[Path] = []
 
-        def _record(self, *args, **kwargs):
-            read.append(self)
+        def _record(path, *args, **kwargs):
+            read.append(Path(path))
             raise OSError("recorded, not read")
 
-        monkeypatch.setattr(Path, "read_text", _record)
+        monkeypatch.setattr(os, "open", _record)
 
         assert get_session_id() is None
         session_files = [path for path in read if path.name.startswith("ivy-session-")]

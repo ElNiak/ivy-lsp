@@ -584,6 +584,20 @@ async def test_an_own_build_leaves_the_index_in_use_of_another_protocol(how, tmp
             manifest.chmod(0o644)
 
 
+async def test_an_index_that_a_link_now_leads_out_is_kept_in_use_no_longer(tmp_path):
+    """No later load takes it, so the copy from before would stay for good."""
+    workspace = _BareWorkspace(tmp_path.resolve() / "ws", "a", "b")
+    app = workspace.serve()
+    assert await _in_use(app) == ["a", "b"]
+    store = workspace.manifest("b").parent
+    store.rename(tmp_path / "outside")
+    store.symlink_to(tmp_path / "outside")
+
+    await _ask(app, "ivy_index", protocol="a", force=True)
+
+    assert await _in_use(app) == ["a"]
+
+
 @pytest.mark.parametrize("load", ["own build", "own cut build", "look"])
 async def test_the_next_model_is_not_made_from_a_kept_index_that_is_out_of_date(
     load, tmp_path, monkeypatch

@@ -20,6 +20,7 @@ from ivy_lsp.infra.utils.private_files import (
     PrivateRotatingFileHandler,
     make_private_folder,
 )
+from ivy_lsp.infra.utils.shared_folder import OwnRotatingFileHandler
 
 logger = logging.getLogger(__name__)
 
@@ -123,8 +124,17 @@ class DebugTracer:
 
     _MAX_OUTPUT_LEN = 2000
 
-    def __init__(self, log_path: str) -> None:
-        """Initialize the tracer with a rotating log file at *log_path*."""
+    def __init__(self, log_path: str, *, in_shared_folder: bool = False) -> None:
+        """Initialize the tracer with a rotating log file at *log_path*.
+
+        Args:
+            log_path: The trace file.
+            in_shared_folder: Others can foresee the path and write to its folder,
+                so a link or another user's file there is refused.
+
+        Raises:
+            OSError: The file cannot be opened, or is refused.
+        """
         self._logger = logging.getLogger("ivy_lsp.debug_trace")
         self._logger.propagate = False
         self._logger.setLevel(logging.DEBUG)
@@ -134,7 +144,10 @@ class DebugTracer:
             self._logger.removeHandler(h)
             h.close()
 
-        handler = PrivateRotatingFileHandler(
+        handler_type = (
+            OwnRotatingFileHandler if in_shared_folder else PrivateRotatingFileHandler
+        )
+        handler = handler_type(
             log_path,
             maxBytes=5 * 1024 * 1024,  # 5 MB
             backupCount=2,
@@ -335,6 +348,7 @@ def init_tracer(
     """
     global _tracer
 
+    in_shared_folder = False
     if log_path is None:
         from ivy_lsp.infra.observability.session import (
             get_session_id,
@@ -359,12 +373,13 @@ def init_tracer(
             key = (workspace_root or "default").encode()
             h = hashlib.sha256(key).hexdigest()[:8]
             # One fixed path per workspace, so the trace is found again after a
-            # restart. Others on the machine can foresee it, which is accepted:
-            # it is written only while tracing is on, and never read back.
+            # restart. Others on the machine can foresee it, so the file is opened
+            # only when it is this user's own.
             log_path = f"/tmp/ivy-lsp-debug-{h}.log"  # nosec B108
+            in_shared_folder = True
 
     try:
-        _tracer = DebugTracer(log_path)
+        _tracer = DebugTracer(log_path, in_shared_folder=in_shared_folder)
     except OSError as exc:
         _tracer = None
         logger.warning(

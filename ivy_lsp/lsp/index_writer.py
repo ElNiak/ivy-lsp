@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from ivy_lsp.infra.observability import get_logger
+from ivy_lsp.infra.utils.protocol_store import in_its_protocol
 from ivy_lsp.lsp.library_index import LIBRARY_CONTRIBUTIONS, LIBRARY_DECLARATIONS
 
 logger = get_logger(__name__)
@@ -75,7 +76,8 @@ def write_index_artifacts(
             None.
 
     Raises:
-        IndexNotWritten: A file could not be written or could not take its place.
+        IndexNotWritten: A file could not be written or could not take its place, or a
+            link leads *index_dir* elsewhere.
     """
     from ivy_lsp.infra.utils.serialization import _fsync_directory
 
@@ -94,6 +96,7 @@ def write_index_artifacts(
     at = ".ivy-index/"
     before = "The stored index from before is kept, if there was one."
     try:
+        in_its_protocol(index_dir)
         index.mkdir(parents=True, exist_ok=True)
         new = Path(tempfile.mkdtemp(dir=index, prefix=".new-"))
         for at, content in [*artifacts.items(), ("manifest.json", manifest)]:

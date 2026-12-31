@@ -726,12 +726,37 @@ async def test_an_act_on_an_unreadable_ticket_is_refused(tool, value):
     assert path.read_bytes() == b"text: " + value
 
 
+async def test_an_act_on_a_ticket_with_an_alias_is_refused(tool):
+    fn, tmp = tool
+    tid = await _open(fn)
+    path = _state(tmp) / "tickets" / f"{tid}.yaml"
+    path.write_text(path.read_text() + "more: [&a x, *a]\n")
+    before = path.read_text()
+
+    result = await _act(fn, "close", ticket_id=tid, word="done")
+
+    assert result["success"] is False
+    assert "a YAML alias (*name), which a record may not hold" in result["message"]
+    assert path.read_text() == before
+
+
+async def test_an_act_on_a_ticket_that_holds_another_id_is_refused(tool):
+    """A person may have copied the file; its journal row would name the other one."""
+    fn, tmp = tool
+    tid = await _open(fn)
+    path = _state(tmp) / "tickets" / "t-000000000009.yaml"
+    path.write_text((_state(tmp) / "tickets" / f"{tid}.yaml").read_text())
+    result = await _act(fn, "close", ticket_id="t-000000000009", word="done")
+    assert result["success"] is False
+    assert "its 'id' is missing or is not the one in" in result["message"]
+
+
 async def test_an_act_on_a_ticket_behind_a_link_to_nothing_is_refused(tool):
     fn, tmp = tool
     tid = await _open(fn)
     link = _state(tmp) / "tickets" / f"{tid}.yaml"
     link.rename(tmp / "kept")
-    link.symlink_to(tmp / "gone")
+    link.symlink_to("gone")
 
     result = await _act(fn, "note", ticket_id=tid, text="x")
 

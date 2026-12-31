@@ -695,27 +695,29 @@ async def test_get_journal_names_a_journal_it_cannot_reach(bgp_tool):
 
 
 @pytest.mark.asyncio
-async def test_a_state_folder_reached_by_a_link_may_have_no_journal(bgp_tool):
+async def test_no_journal_is_read_in_a_state_folder_reached_by_a_link(bgp_tool):
+    """A store leads into itself alone, wherever else in the protocol the link goes."""
     tool_fn, state_dir = bgp_tool
     state_dir.symlink_to(state_dir.rename(state_dir.with_name("real")))
 
     result = await tool_fn(action="get_journal", protocol="bgp")
 
-    assert result["success"] is True, result
-    assert result["total"] == 0
+    assert result["success"] is False, result
+    assert "leads out of the protocol's own .panther-ivy" in result["message"]
 
 
 @pytest.mark.asyncio
-async def test_an_append_lands_in_a_state_folder_reached_by_a_link(bgp_tool):
+async def test_no_append_lands_in_a_state_folder_reached_by_a_link(bgp_tool):
     tool_fn, state_dir = bgp_tool
     real = state_dir.rename(state_dir.with_name("real"))
     state_dir.symlink_to(real)
 
     result = await _append(tool_fn)
 
-    assert result["success"] is True, result
+    assert result["success"] is False, result
+    assert "put in its place what it leads to" in result["message"]
     assert state_dir.is_symlink()
-    assert len(yaml.safe_load(_journal(real).read_text())) == 1
+    assert list(real.iterdir()) == []
 
 
 @pytest.mark.asyncio

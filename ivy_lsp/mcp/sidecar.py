@@ -35,6 +35,8 @@ from ivy_lsp.infra.observability.session import (
     claude_process_state,
     pinned_session_id,
 )
+from ivy_lsp.infra.utils.serialization import write_atomic
+from ivy_lsp.infra.utils.shared_folder import read_own_text
 from ivy_lsp.mcp.client import list_session_slots, port_file_path, session_slot_path
 from ivy_lsp.mcp.sdk_requirement import require_mcp_sdk
 
@@ -237,14 +239,13 @@ def _bind_loopback_port() -> socket.socket:
 def _write_port(path: str, port: int) -> OSError | None:
     """Write *port*, alone, to *path* and flush it to disk.
 
+    A new file takes the name's place, so a link there is replaced, not followed.
+
     Returns:
         ``None`` when the file was written, else the error that stopped it.
     """
     try:
-        with open(path, "w") as f:
-            f.write(str(port))
-            f.flush()
-            os.fsync(f.fileno())
+        write_atomic(path, str(port))
     except OSError as exc:
         return exc
     return None
@@ -384,9 +385,9 @@ def _remove_port_file(path: str, port: int) -> bool:
     of one workspace writes the same workspace slot and the last writer wins,
     and a later host of the same Claude Code process rewrites the session
     slot, so a removal unlinks a file only while it still holds this
-    sidecar's port; the read-then-unlink race is accepted. The file is read
-    as bytes, so a corrupt file cannot raise ``UnicodeDecodeError`` past the
-    ``OSError`` handler.
+    sidecar's port; the read-then-unlink race is accepted. A corrupt file is
+    read without ``UnicodeDecodeError``, which would pass the ``OSError``
+    handler. A link and another user's file stay.
 
     Runs inside the signal handler, so it never logs.
 
@@ -399,9 +400,7 @@ def _remove_port_file(path: str, port: int) -> bool:
         unreadable, or named another port.
     """
     try:
-        with open(path, "rb") as f:
-            data = f.read()
-        if data.strip() != str(port).encode():
+        if read_own_text(path).strip() != str(port):
             return False
         os.unlink(path)
     except OSError:

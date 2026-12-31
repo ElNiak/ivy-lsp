@@ -3,9 +3,9 @@
 A **compile folder** mirrors the folder a compile opens its file through -- the
 server's layer folder, its flat root, or the file's own folder, as
 :func:`ivy_lsp.core.verification.staging_target_for` picks it: one link per
-entry, to the entry's real path, and an empty ``build/``. The compiler runs
-there and writes its C++ and its binary into that ``build/``; the folder goes
-when the compile ends, whatever ends it. So no compile writes Ivy's include
+entry but a library of Z3, to the entry's real path, and an empty ``build/``. The
+compiler runs there and writes its C++ and its binary into that ``build/``; the folder
+goes when the compile ends, whatever ends it. So no compile writes Ivy's include
 folder or the model tree, two compiles of one file never share a folder, and a
 relink of the layer folders while a compile runs changes nothing it reads.
 ``CONTEXT.md`` holds the term.
@@ -124,6 +124,10 @@ def prepare_compile_folder(
         for item in os.scandir(source):
             target = os.path.realpath(item.path)
             if item.name == _BUILD or target == own:
+                continue
+            # The compiler asks Z3's package in a process of its own, which would load
+            # this file: it looks in the current folder first.
+            if item.name.casefold().startswith("libz3."):
                 continue
             os.symlink(target, os.path.join(path, item.name))
         os.mkdir(os.path.join(path, _BUILD))
